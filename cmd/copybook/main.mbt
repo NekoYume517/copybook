@@ -490,7 +490,7 @@ fn warn_sync_layout(layout : @lib.RecordLayout) -> Unit {
 
 ///|
 /// 子命令：layout
-fn cmd_layout(opts : Options) -> Int32 {
+fn cmd_layout(opts : Options, out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -509,13 +509,13 @@ fn cmd_layout(opts : Options) -> Int32 {
     diag("copybook has zero record length (no fields)")
     return EXIT_DATA
   }
-  println(@lib.render_layout(layout))
+  out(@lib.render_layout(layout))
   EXIT_OK
 }
 
 ///|
 /// 子命令：decode
-fn cmd_decode(opts : Options) -> Int32 {
+fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -593,14 +593,20 @@ fn cmd_decode(opts : Options) -> Int32 {
     }
     Ok(rows) =>
       if as_table {
-        println(@lib.render_table(layout, rows))
+        out(@lib.render_table(layout, rows))
         EXIT_OK
       } else {
         // render_jsonl 的每行已自带 \n，println 会再补一个换行 →
         // 5 条记录导出成 6 行（尾部多一个空行）。去掉尾部的单个换行
         // 再 println，保证恰好 N 条记录 N 行。
         let text = @lib.render_jsonl(layout, rows)
-        println(if text.length() > 0 { text[:text.length() - 1] } else { text })
+        out(
+          if text.length() > 0 {
+            text[:text.length() - 1].to_owned()
+          } else {
+            text
+          },
+        )
         EXIT_OK
       }
   }
@@ -608,7 +614,7 @@ fn cmd_decode(opts : Options) -> Int32 {
 
 ///|
 /// 子命令：encode
-fn cmd_encode(opts : Options) -> Int32 {
+fn cmd_encode(opts : Options, out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -720,7 +726,7 @@ fn cmd_encode(opts : Options) -> Int32 {
 
 ///|
 /// 子命令：verify（往返自检）
-fn cmd_verify(opts : Options) -> Int32 {
+fn cmd_verify(opts : Options, out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -927,40 +933,41 @@ let argv_prefix : Int32 = 1
 let argv_prefix : Int32 = 2
 
 ///|
-fn main {
-  let all = @env.args()
-  let args : Array[String] = Array::new(capacity=all.length())
-  // index 0 放「程序自身」：wasm/wasm-gc 取 `all[0]`，js 取 `all[1]`（`all[0]` 是 node）。
-  for i = argv_prefix - 1; i < all.length(); i = i + 1 {
-    args.push(all[i])
-  }
+/// CLI 的**全部主体**，抽出成可调用的函数（第三十七轮，DEMO 回放锁）。
+///
+/// 抽出来的唯一理由是让 `docs/DEMO.md` 里贴的输出块能被**真的回放**：
+/// 判据要拿「这条命令实际写出了什么」与文档逐字节比，而不是拿源码子串
+/// 与文档比（§34.3.2 吃过一次「号称真跑、实际搜文本」的亏）。
+///
+/// 两个出口都是参数，而不是写死的 `println` / `diag`：
+///   - `out`  : 正常输出（`cmd_layout` / `cmd_decode` / `cmd_verify` 的正文）
+///   - `warn` : 诊断（用法错误、数据错误、警告、`verify` 的结论行）
+///
+/// 生产路径 `main` 传的就是 `println` 与 `diag`，语义与抽取前**逐字节相同**：
+/// 命令分发、选项白名单校验、退出码全部原样。返回值就是 `main` 要交给
+/// `@sys.exit` 的那个码（抽取前是 `@sys.exit(code)`）。
+fn run_cli(
+  args : Array[String],
+  out : (String) -> Unit,
+  warn : (String) -> Unit,
+) -> Int32 {
   // args[0] 是可执行文件路径
   if args.length() < 2 {
-    diag(usage_text())
-    @sys.exit(EXIT_USAGE)
+    warn(usage_text())
+    return EXIT_USAGE
   }
   let sub = args[1]
   if sub == "--help" || sub == "-h" || sub == "help" {
-    println(usage_text())
-    @sys.exit(EXIT_OK)
+    out(usage_text())
+    return EXIT_OK
   }
   let rest = args[2:]
   let opts = match parse_options(rest) {
     Ok(o) => o
     Err(msg) => {
-      diag("error: \{msg}")
-      diag(usage_text())
-      @sys.exit(EXIT_USAGE)
-      Options::{
-        copybook: None,
-        data: None,
-        json: None,
-        out: None,
-        format: "",
-        record_length: None,
-        float_mode: @lib.Hfp,
-        given: [],
-      }
+      warn("error: \{msg}")
+      warn(usage_text())
+      return EXIT_USAGE
     }
   }
   // **子命令级选项白名单**（NEW-8，2026-11-04 审计）。
@@ -981,21 +988,34 @@ fn main {
     if wrong.length() > 0 {
       let wrong_text = wrong.join(", ")
       let allowed_text = allowed.join(", ")
-      diag("error: option(s) \{wrong_text} not accepted by '\{sub}'")
-      diag("error: '\{sub}' accepts: \{allowed_text}")
-      @sys.exit(EXIT_USAGE)
+      warn("error: option(s) \{wrong_text} not accepted by '\{sub}'")
+      warn("error: '\{sub}' accepts: \{allowed_text}")
+      return EXIT_USAGE
     }
   }
-  let code = match sub {
-    "layout" => cmd_layout(opts)
-    "decode" => cmd_decode(opts)
-    "encode" => cmd_encode(opts)
-    "verify" => cmd_verify(opts)
+  match sub {
+    "layout" => cmd_layout(opts, out)
+    "decode" => cmd_decode(opts, out)
+    "encode" => cmd_encode(opts, out)
+    "verify" => cmd_verify(opts, out)
     other => {
-      diag("error: unknown subcommand '\{other}'")
-      diag(usage_text())
+      warn("error: unknown subcommand '\{other}'")
+      warn(usage_text())
       EXIT_USAGE
     }
   }
-  @sys.exit(code)
+}
+
+///|
+fn main {
+  let all = @env.args()
+  let args : Array[String] = Array::new(capacity=all.length())
+  // index 0 放「程序自身」：wasm/wasm-gc 取 `all[0]`，js 取 `all[1]`（`all[0]` 是 node）。
+  for i = argv_prefix - 1; i < all.length(); i = i + 1 {
+    args.push(all[i])
+  }
+  // 主体在 `run_cli`；生产路径仍写 stdout / stderr，退出码原样交给 `@sys.exit`。
+  // 注意 `diag` 之外的警告/错误**全部**已经把出口收敛到 `diag()`（CB-28），
+  // 所以这里把 `warn` 绑到 `diag` 就够了，不会漏掉某条诊断。
+  @sys.exit(run_cli(args, println, diag))
 }

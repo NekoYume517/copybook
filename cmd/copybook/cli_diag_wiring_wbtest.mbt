@@ -57,12 +57,12 @@ fn cb28_opts(cpy : String, format : String) -> Options {
 ///|
 /// 跑一个子命令，返回 (退出码, 捕获到的诊断行)。
 fn cb28_run(
-  f : (Options) -> Int32,
+  f : (Options, (String) -> Unit) -> Int32,
   opts : Options,
   cpy : String,
 ) -> (Int32, Array[String]) {
   let prev = diag_capture_begin()
-  let code = f(opts)
+  let code = f(opts, test_out)
   let lines = diag_capture_end(prev)
   @fs.remove_file(cpy) catch {
     _ => ()

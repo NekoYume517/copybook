@@ -92,7 +92,10 @@ test "CB-30: 删掉旁路键 → 硬拒绝、不产出文件，警告不再说�
     _ => fail("write stripped")
   }
   let prev = diag_capture_begin()
-  let code = cmd_encode(cb30_opts("_cb30_stripped.jsonl", "_cb30_rt.dat"))
+  let code = cmd_encode(
+    cb30_opts("_cb30_stripped.jsonl", "_cb30_rt.dat"),
+    test_out,
+  )
   let lines = diag_capture_end(prev)
   // 1a) 退出码必须非 0（拒绝，不是「成功但丢了几个字节」）
   assert_true(code != 0)
@@ -109,7 +112,7 @@ test "CB-30: 删掉旁路键 → 硬拒绝、不产出文件，警告不再说�
   assert_true(cb30_any(lines, "no carrier"))
   // 3) 反向：保留旁路键 → exit 0 且逐字节相同
   let prev2 = diag_capture_begin()
-  let code2 = cmd_encode(cb30_opts("_cb30_ok.jsonl", "_cb30_rt2.dat"))
+  let code2 = cmd_encode(cb30_opts("_cb30_ok.jsonl", "_cb30_rt2.dat"), test_out)
   let lines2 = diag_capture_end(prev2)
   inspect(code2, content="0")
   let back : Bytes = @fs.read_file_to_bytes("_cb30_rt2.dat") catch { _ => b"" }

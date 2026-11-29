@@ -53,7 +53,7 @@ fn cb221_verify(
     float_mode: @lib.Hfp,
     given: [],
   }
-  let code = cmd_verify(opts)
+  let code = cmd_verify(opts, test_out)
   @fs.remove_file(cpy) catch {
     _ => ()
   }
@@ -99,7 +99,7 @@ fn cb221_verify_diag(
     given: [],
   }
   let prev = diag_capture_begin()
-  let code = cmd_verify(opts)
+  let code = cmd_verify(opts, test_out)
   let lines = diag_capture_end(prev)
   @fs.remove_file(cpy) catch {
     _ => ()

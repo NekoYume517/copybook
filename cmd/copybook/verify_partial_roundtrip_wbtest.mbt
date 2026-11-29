@@ -92,7 +92,7 @@ test "CB-19-4: record-length 大于布局时结论不说 byte-identical roundtri
   assert_true(msg.contains("first 4"))
   assert_true(msg.contains("trailing 4"))
   // 退出码契约不变（NEW-8c 已锁定 0）
-  inspect(cmd_verify(cb4_opts(cpy, dat, Some(8))), content="0")
+  inspect(cmd_verify(cb4_opts(cpy, dat, Some(8)), test_out), content="0")
   cb4_drop(cpy, dat)
 }
 
@@ -106,8 +106,8 @@ test "CB-19-4: record-length 等于布局时结论保持原样" {
     verify_conclusion(4, 4, 2),
     "verify: 2 record(s) OK, byte-identical roundtrip",
   )
-  inspect(cmd_verify(cb4_opts(cpy, dat, Some(4))), content="0")
-  inspect(cmd_verify(cb4_opts(cpy, dat, None)), content="0")
+  inspect(cmd_verify(cb4_opts(cpy, dat, Some(4)), test_out), content="0")
+  inspect(cmd_verify(cb4_opts(cpy, dat, None), test_out), content="0")
   cb4_drop(cpy, dat)
 }
 

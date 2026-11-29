@@ -65,7 +65,7 @@ test "NEW-8c: cmd_verify 的 --record-length 小于布局长度报用法错误" 
   let dat = "_cb2_probe.dat"
   cb2_write_probe(cpy, dat, b"\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8")
   // 修复前：record_length 被丢弃，8%4==0 → exit 0；修复后：N<布局 → exit 2
-  inspect(cmd_verify(cb2_opts(cpy, dat, Some(2))), content="2")
+  inspect(cmd_verify(cb2_opts(cpy, dat, Some(2)), test_out), content="2")
   cb2_cleanup(cpy, dat)
 }
 
@@ -77,7 +77,7 @@ test "NEW-8c: cmd_verify 按 --record-length 切分并校验余数" {
   // （修复前按 4 切分也是余数错误，但门槛数字是 4 —— 与下一条 N=8
   // 整除时的 OK 路径共同锁定「真的按 8 在切」）
   cb2_write_probe(cpy, dat, b"\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8\xC9")
-  inspect(cmd_verify(cb2_opts(cpy, dat, Some(8))), content="1")
+  inspect(cmd_verify(cb2_opts(cpy, dat, Some(8)), test_out), content="1")
   cb2_cleanup(cpy, dat)
 }
 
@@ -90,6 +90,6 @@ test "NEW-8c: cmd_verify 在 N 覆盖数据长度时按 N 校验并成功" {
   // 修复前：--record-length 8 被丢弃，9 字节样例报 "record length 4"；
   // 本条与上条一起把「按 N 切」钉死。
   cb2_write_probe(cpy, dat, b"\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8")
-  inspect(cmd_verify(cb2_opts(cpy, dat, Some(8))), content="0")
+  inspect(cmd_verify(cb2_opts(cpy, dat, Some(8)), test_out), content="0")
   cb2_cleanup(cpy, dat)
 }

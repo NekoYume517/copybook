@@ -171,7 +171,7 @@ test "CB-20-1: 有 SYNC 的布局 verify 仍 exit 0（警告不是拒绝）" {
     float_mode: @lib.Hfp,
     given: [],
   }
-  inspect(cmd_verify(opts), content="0")
+  inspect(cmd_verify(opts, test_out), content="0")
   // 声明的确被算进去（否则上一条 exit 0 说明不了「出声了」）
   let lay = @lib.compile_layout(
     @lib.parse_copybook(

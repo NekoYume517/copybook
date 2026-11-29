@@ -76,7 +76,7 @@ test "CB-27 CLI 级：decode 写出的 JSONL 能被 encode 吃回，且落盘字
     _ => ()
   }
   // encode 侧：真的读那个文件
-  let code = cmd_encode(cb27_opts(cpy, dat, Some(js), Some(out)))
+  let code = cmd_encode(cb27_opts(cpy, dat, Some(js), Some(out)), test_out)
   inspect(code, content="0")
   let written = @fs.read_file_to_bytes(out) catch { _ => b"" }
   assert_eq(written, record)

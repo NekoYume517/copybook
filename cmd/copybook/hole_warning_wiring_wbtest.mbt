@@ -78,10 +78,10 @@ fn cb213_run(
   }
   let prev = diag_capture_begin()
   let code = match sub {
-    "decode" => cmd_decode(opts)
-    "encode" => cmd_encode(opts)
-    "verify" => cmd_verify(opts)
-    "layout" => cmd_layout(opts)
+    "decode" => cmd_decode(opts, test_out)
+    "encode" => cmd_encode(opts, test_out)
+    "verify" => cmd_verify(opts, test_out)
+    "layout" => cmd_layout(opts, test_out)
     _ => abort("cb213_run: unknown sub \{sub}")
   }
   let lines = diag_capture_end(prev)
