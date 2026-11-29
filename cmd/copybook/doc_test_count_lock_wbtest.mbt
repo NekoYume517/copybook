@@ -160,16 +160,22 @@ fn cb_quoted_totals(doc : String) -> Array[Int32] raise {
 }
 
 ///|
-test "docs: DEMO 里每一处测试条数都等于源码树真实条数" {
+test "docs: DEMO 与 PLAN 里每一处测试条数都等于源码树真实条数" {
   let actual = cb_test_block_count() catch { _ => -1 }
   // 哨兵：树里确实有几百条测试，所以一个坏掉的读取器不能以 `0 == 0` 混过。
   assert_true(actual > 150)
-  let quoted : Array[Int32] = cb_quoted_totals("docs/DEMO.md") catch { _ => [] }
-  // 至少抽到一处，否则下面的循环是空转。
-  assert_true(quoted.length() > 0)
-  for n in quoted {
-    if n != actual {
-      fail("docs/DEMO.md quotes \{n} tests somewhere, the tree has \{actual}")
+  // **CB-29（2026-11-29）**：这把锁此前只扫 `docs/DEMO.md`，于是 `PLAN.md` 顶部
+  // 状态行的「799 测试全绿」一路漂到 826 仍无人红 —— 与 §34.2.2「计数锁只认
+  // 一处，另一处漂了它仍然绿」是同一个形状。两个文件用同一套识别规则、同一
+  // 个期望值；`PLAN.md` 里的历史叙述（带日期、不带 `测试全绿`）照旧不进来。
+  for doc in ["docs/DEMO.md", "PLAN.md"] {
+    let quoted : Array[Int32] = cb_quoted_totals(doc) catch { _ => [] }
+    // 至少抽到一处，否则下面的循环是空转。
+    assert_true(quoted.length() > 0)
+    for n in quoted {
+      if n != actual {
+        fail("\{doc} quotes \{n} tests somewhere, the tree has \{actual}")
+      }
     }
   }
 }
