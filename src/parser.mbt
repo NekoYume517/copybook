@@ -785,6 +785,15 @@ fn parse_entry_clauses(
     }
 
     // ---- SIGN [IS] [LEADING|TRAILING] [SEPARATE] ----
+    //
+    // **顺序自由**（CB-32）：IBM Enterprise COBOL 的 SIGN 子句语法是
+    // `SIGN [IS] [LEADING|TRAILING] [SEPARATE]`，文档同时写明
+    // 「LEADING/TRAILING 与 SEPARATE 的先后不拘」（GnuCOBOL、Micro Focus
+    // 同样接受），实际主机侧的 copybook 里 `SIGN IS SEPARATE LEADING` 与
+    // `SIGN IS LEADING SEPARATE` 两种写法都在流通。旧实现只吃「位置动词
+    // 在前」一种，`SEPARATE LEADING` 会被下一轮子句扫描当成意料之外的
+    // 关键字 —— 一份完全合法的 copybook 直接解析失败（误报）。
+    // 两个子句各自最多出现一次，剩下的 `SEPARATE` 仍由下面的独立分支接住。
     if p.at_keyword("SIGN") {
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
@@ -793,14 +802,22 @@ fn parse_entry_clauses(
       // 无法区分，靠它判「叶子优先」会让 `SIGN IS TRAILING` 的叶子
       // 仍被组里的 LEADING 覆盖（实测 F1F2C3 解不出）。
       sign_declared = true
-      if p.eat_keyword("LEADING") {
-        sign_leading = true
-      } else {
-        let _ = p.eat_keyword("TRAILING")
-        sign_leading = false
-      }
-      if p.eat_keyword("SEPARATE") {
-        sign_separate = true
+      let mut saw_where = false
+      let mut saw_separate = false
+      let mut keep_going = true
+      while keep_going {
+        if !saw_where && p.eat_keyword("LEADING") {
+          sign_leading = true
+          saw_where = true
+        } else if !saw_where && p.eat_keyword("TRAILING") {
+          sign_leading = false
+          saw_where = true
+        } else if !saw_separate && p.eat_keyword("SEPARATE") {
+          sign_separate = true
+          saw_separate = true
+        } else {
+          keep_going = false
+        }
       }
       continue
     }
