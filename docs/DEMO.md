@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 826 个测试，全绿
+moon test      # 827 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 826, passed: 826, failed: 0.
+Total tests: 827, passed: 827, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里

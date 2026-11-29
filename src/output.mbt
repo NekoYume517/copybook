@@ -321,11 +321,13 @@ pub fn render_jsonl(
     }
     // **尾部字节旁路**（CB-9）：REDEFINES 视图可以比主视图长（布局层把记录
     // 延长到 max(主, 视图)），而宽容解码对解不出的重定义视图置 Null、encode
-    // 又跳过 Null 视图——于是「只有重定义视图覆盖」的尾部字节没有任何载体，
-    // 重编码时被 Writer 初始的 0x40 静默改写（`12 3C FF EE` → `12 3C 40 40`）。
-    // 与 __nibbles 同一手法：用保留键 `__tail_hex` 把这段字节以十六进制带出，
-    // encode 前由 parse_jsonl_row 还原。全 0x40（未赋值工作存储区惯例）不携带
-    // 信息，跳过——普通记录的 JSONL 输出保持不变。
+    // 又跳过 Null 视图——于是「只有重定义视图覆盖」的尾部字节没有任何载体。
+    // 不管它的话，重编码要么把它们写成 Writer 初值 0x40（`12 3C FF EE` →
+    // `12 3C 40 40`），要么在 CB-20-3 之后**直接拒绝**（缺载体的行不再被
+    // 静默修补）；两条都不是保真。与 __nibbles 同一手法：用保留键
+    // `__tail_hex` 把这段字节以十六进制带出，encode 前由 parse_jsonl_row 还原。
+    // 全 0x40 的形态**也带出**（CB-27）：不带的话 decode 自己的输出会被
+    // encode 当成「被人删了键」而拒收。
     let tail = layout_tail_gap_bytes(layout, row)
     if tail is Some((hex, gaps)) {
       obj["__tail_hex"] = Json::string(hex)
@@ -335,11 +337,11 @@ pub fn render_jsonl(
       obj["__tail_gap"] = gap_intervals_json(gaps)
     }
     // **中部空洞旁路**（P1-2）：FILLER 占字节但不进输出（布局层契约），
-    // 这段字节在字段值里没有载体，重编码时会被 Writer 初始的 0x40 静默
-    // 替换（C1 C2 C3 C4 C5 C6 → C1 C2 40 40 C5 C6，verify 自身 exit 1）。
-    // 与 __tail_hex 同一手法：`__filler_hex` 按偏移序携带空洞字节，
-    // parse_jsonl_row / encode_record 回填。全 0x40 不携带——普通记录
-    // （无 FILLER 或 FILLER 全空格）的 JSONL 输出保持不变。
+    // 这段字节在字段值里没有载体。不管它的话，重编码要么写成 Writer 初值
+    // 0x40（C1 C2 C3 C4 C5 C6 → C1 C2 40 40 C5 C6，verify 自身 exit 1），
+    // 要么在 CB-20-3 之后直接拒绝。与 __tail_hex 同一手法：`__filler_hex`
+    // 按偏移序携带空洞字节，parse_jsonl_row / encode_record 回填。
+    // 全 0x40 的形态**也带出**（CB-27），理由同上一条。
     let filler = layout_filler_gap_bytes(layout, row)
     if filler is Some((hex, gaps)) {
       obj["__filler_hex"] = Json::string(hex)
@@ -567,8 +569,15 @@ pub fn layout_hole_warning(gaps : Array[(Int32, Int32)]) -> String {
     sb.write_string("[\{s},\{e})")
   }
   ignore(total)
+  // **文案必须描述现在真实发生的事（CB-30，2026-11-29）**：旧句子写的是
+  // 「those bytes silently become 0x40 … so the damaged record still looks
+  // valid」—— 那是 CB-20-3 之前的行为（当时的 encoder 会静默补空格）。
+  // 现在「缺载体」是**硬拒绝**：`encode` 报 InvalidBypass、exit 1、**不产出
+  // 文件**。方向正好相反，用户按旧文案会去下游找「哪几个字节变空格了」，
+  // 而真正的事实是「根本没生成文件」。警告负责预测，就不许预测一个已经
+  // 不存在的行为。
   sb.write_string(
-    ": no field in the copybook covers these bytes. They survive only through the bypass keys (__tail_hex / __filler_hex / __record_bytes) carrying them out of decode; once that side channel is gone (hand-written JSONL, a tool that strips __ keys, values fed to another system) those bytes silently become 0x40. That is a space character in EBCDIC, so the damaged record still looks valid.",
+    ": no field in the copybook covers these bytes. They survive only through the bypass keys (__tail_hex / __filler_hex / __record_bytes) carrying them out of decode, so keep those keys. If they are gone (hand-written JSONL, a tool that strips __ keys, values fed to another system), `encode` REFUSES that row (InvalidBypass, exit 1, no output file is written) instead of patching the bytes with 0x40 — 0x40 is a valid EBCDIC space, so a patched record would look correct downstream.",
   )
   sb.to_string()
 }

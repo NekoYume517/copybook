@@ -1944,7 +1944,7 @@ pub fn encode_record(
       if report.missing > 0 {
         return Err(
           InvalidBypass(
-            "__record_bytes does not cover every remaining hole byte: \{report.missing} byte(s) have no source and would silently become 0x40 (got \{bs.length()} byte(s) for a \{layout.byte_length}-byte layout)",
+            "__record_bytes does not cover every remaining hole byte: \{report.missing} byte(s) have no source, so this row is REFUSED instead of being patched with 0x40 (got \{bs.length()} byte(s) for a \{layout.byte_length}-byte layout)",
           ),
         )
       }
@@ -2128,7 +2128,7 @@ pub fn encode_record(
               if !filler_snapshot_complete(layout, spec, current) {
                 return Err(
                   InvalidBypass(
-                    "__filler_gap omits a static FILLER/layout gap: truncated geometry would silently fill its bytes with 0x40",
+                    "__filler_gap omits a static FILLER/layout gap: those bytes have no source, so this row is REFUSED instead of being patched with 0x40",
                   ),
                 )
               }
@@ -2210,7 +2210,7 @@ pub fn encode_record(
         }
         return Err(
           InvalidBypass(
-            "hole bytes have no carrier: \{report.missing} byte(s) at\{where_bits} would silently become 0x40. Neither a field value nor a snapshot covers them; give the decode snapshot back (\{hint}), or set a value that covers them",
+            "hole bytes have no carrier: \{report.missing} byte(s) at\{where_bits} have no source, so this row is REFUSED instead of being patched with 0x40. Neither a field value nor a snapshot covers them; keep the keys decode wrote (\{hint}), or set a value that covers them",
           ),
         )
       }

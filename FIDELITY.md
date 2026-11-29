@@ -104,8 +104,8 @@ IBM HFP 没有 IEEE 那种「负零是特殊值」的语义，但**符号位仍�
 | 浮点格式（HFP / IEEE） | `RecordLayout.float_mode` | 数值完全错误 |
 | 字段宽度与偏移 | `FieldLayout`（布局层算出） | 记录错位 |
 | `FILLER` 占位 | 布局层推进游标，但不进输出 | 后续字段全部偏移错 |
-| **REDEFINES 尾部空洞**（只有重定义视图覆盖、且该视图解不出的字节） | `__tail_hex` + `__tail_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | `FF EE` 被静默改写成 `40 40`；或编辑后快照被写到错误偏移 |
-| **FILLER 中部空洞**（FILLER 区与叶子字段之间的裂缝） | `__filler_hex` + `__filler_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | `C3 C4` 被静默改写成 `40 40` |
+| **REDEFINES 尾部空洞**（只有重定义视图覆盖、且该视图解不出的字节） | `__tail_hex` + `__tail_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | 这一行被**拒绝**（`InvalidBypass`，`exit 1`，不产出文件）；编辑后快照被写到错误偏移 |
+| **FILLER 中部空洞**（FILLER 区与叶子字段之间的裂缝） | `__filler_hex` + `__filler_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | 同上：拒绝，而不是把 `C3 C4` 补成 `40 40`（CB-20-3 之前才是静默补空格） |
 | **`JUSTIFIED RIGHT` 的对齐方向** | `PicClause.justified_right` | 右对齐字段被写成左对齐：`"AB"` 落盘成 `C1 C2 40 40 40`（应 `40 40 40 C1 C2`），主机读出的值变成 `"AB   "` |
 | **`JUSTIFIED RIGHT` 的尾随空格**（补齐在左侧，尾随 0x40 / `00 20` 是数据） | 右侧 `FieldLayout` 不裁切：`decode` 对 JR 字段不 trim | `40 C1 C2 40 40` 被读成 `" AB"` 再右对齐重排成 `40 40 40 C1 C2`（L1 违约，2026-11-21 修复）；NATIONAL 同形 |
 
