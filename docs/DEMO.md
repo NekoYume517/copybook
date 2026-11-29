@@ -24,7 +24,7 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 799 个测试，全绿
+moon test      # 822 个测试，全绿
 moon build --target wasm
 ```
 
