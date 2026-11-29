@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 827 个测试，全绿
+moon test      # 832 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 827, passed: 827, failed: 0.
+Total tests: 832, passed: 832, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -101,6 +101,12 @@ moon run cmd/copybook -- decode --copybook examples/customer.cpy --data examples
 moon run cmd/copybook -- encode --copybook examples/customer.cpy --json out.jsonl --out roundtrip.dat
 ```
 
+预期（`encode` 那一条的输出）：
+
+```
+encoded 5 record(s), 270 bytes -> roundtrip.dat
+```
+
 然后比较两个文件：
 
 ```bash
@@ -158,10 +164,53 @@ moon run cmd/copybook -- decode --copybook examples/customer.cpy --data examples
 ```bash
 # OCCURS 展开：103 字节 = 10 + 3 + 5 × 18
 moon run cmd/copybook -- layout --copybook examples/order.cpy
+```
 
+预期：
+
+```
+RECORD: ORDER-LINES                              LENGTH: 103 bytes
+
+OFFSET  LENGTH  OCCURS  TYPE              NAME
+     0      10       1  9(10) DISPLAY     ORDER-LINES.ORDER-ID
+    10       3       1  9(3) DISPLAY      ORDER-LINES.LINE-COUNT
+    13      12       1  X(12) DISPLAY     ORDER-LINES.LINES.SKU(1)
+    25       2       1  S9(4) COMP        ORDER-LINES.LINES.QTY(1)
+    27       4       1  S9(5)V99 COMP-3   ORDER-LINES.LINES.PRICE(1)
+    31      12       1  X(12) DISPLAY     ORDER-LINES.LINES.SKU(2)
+    43       2       1  S9(4) COMP        ORDER-LINES.LINES.QTY(2)
+    45       4       1  S9(5)V99 COMP-3   ORDER-LINES.LINES.PRICE(2)
+    49      12       1  X(12) DISPLAY     ORDER-LINES.LINES.SKU(3)
+    61       2       1  S9(4) COMP        ORDER-LINES.LINES.QTY(3)
+    63       4       1  S9(5)V99 COMP-3   ORDER-LINES.LINES.PRICE(3)
+    67      12       1  X(12) DISPLAY     ORDER-LINES.LINES.SKU(4)
+    79       2       1  S9(4) COMP        ORDER-LINES.LINES.QTY(4)
+    81       4       1  S9(5)V99 COMP-3   ORDER-LINES.LINES.PRICE(4)
+    85      12       1  X(12) DISPLAY     ORDER-LINES.LINES.SKU(5)
+    97       2       1  S9(4) COMP        ORDER-LINES.LINES.QTY(5)
+    99       4       1  S9(5)V99 COMP-3   ORDER-LINES.LINES.PRICE(5)
+```
+
+```bash
 # REDEFINES：29 字节，两个字段共享 offset 14
 moon run cmd/copybook -- layout --copybook examples/redefines.cpy
 ```
+
+预期：
+
+```
+RECORD: ACCOUNT-MASTER                           LENGTH: 29 bytes
+
+OFFSET  LENGTH  OCCURS  TYPE              NAME
+     0      12       1  9(12) DISPLAY     ACCOUNT-MASTER.ACCT-NO
+    12       2       1  X(2) DISPLAY      ACCOUNT-MASTER.ACCT-TYPE
+    14       6       1  S9(9)V99 COMP-3   ACCOUNT-MASTER.LIMIT-AMT
+    14       6       1  X(6) DISPLAY      ACCOUNT-MASTER.ALT-VIEW.RAW-BYTE
+    20       9       1  9(9) DISPLAY      ACCOUNT-MASTER.SSN
+```
+
+> 这两块输出由 `cmd/copybook/demo_replay_wbtest.mbt` **逐字节回放**锁住：
+> 判据真的跑 `layout`、比 stdout、并把「回放了 11 块」当断言 —— 少一块就红。
 
 `order.cpy` 的关键验证点：`QTY PIC S9(4) COMP` 按 IBM 规则占 **2 字节**，整条记录为 103 字节。
 

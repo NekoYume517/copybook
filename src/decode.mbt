@@ -122,7 +122,19 @@ pub fn Decimal::to_string(self : Decimal) -> String {
   let sign = if self.negative { "-" } else { "" }
   // 负 scale（尾随 P 缩放位）：值 = 系数 × 10^|scale|，十进制右移补零。
   // `9(3)PP` 存 123 → scale=-2 → "12300"。
+  //
+  // **系数为 0 时值恒为 0，不补零**（CB-31）：`9(3)P(2)` 存 000 是
+  // `0 × 10^2 = 0`，旧实现在这里也照常补两个零，产出 `"00"` —— 那既不是
+  // 合法 JSON 数字（`{"R.A":00}`），数值上也错。后果是 `decode --format
+  // jsonl` 的输出连自己的 `encode` 都吃不下（`line 1: invalid JSON`），
+  // 而 `verify` 仍然报 byte-identical —— 一条自洽的假绿通道。
+  // 正 scale 的零值不走这里：`9(3)V99` 存 0 渲染成 `0.00` 是既有契约
+  // （`Decimal::to_string 各种形态` 锁着 `-0.00`），小数位是存储宽度，
+  // 尾随 P 只是隐式缩放，不占位。
   if self.scale < 0 {
+    if self.coefficient == 0L {
+      return "\{sign}0"
+    }
     let sb = StringBuilder()
     sb.write_string(sign)
     sb.write_string(int64_abs_string(self.coefficient))
