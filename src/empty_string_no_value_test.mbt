@@ -52,7 +52,7 @@ fn esnv_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
 
 ///|
 fn esnv_hex(b : Bytes, from : Int32, to : Int32) -> String {
-  let sb = StringBuilder::new()
+  let sb = StringBuilder()
   for i = from; i < to; i = i + 1 {
     let v = b[i].to_int()
     if v < 16 {
