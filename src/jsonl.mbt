@@ -89,9 +89,17 @@ pub fn parse_jsonl_row(
       // 多个展开元素只算一个 owner。
       let name_owners : Map[String, Array[String]] = Map([])
       let field_paths : Map[String, Bool] = Map([])
+      // 去下标后的**基路径集合**（CB-33）：`R.A` 本身不是任何字段的完整
+      // 路径（展开出来的键是 `R.A(1)`），但它作为「裸路径」是合法的取值
+      // 写法（`field_value` 的第 2 条路径，`occurs_bare_path_test` 锁着）。
+      // 认键时要认它，否则 `{"R.A":5}` 会被当成笔误。
+      let base_paths : Map[String, Bool] = Map([])
       for field in layout.fields {
         field_paths[field.path] = true
         let (base, _) = split_index_suffix(field.path)
+        if field.path != base {
+          base_paths[base] = true
+        }
         let owners = match name_owners.get(field.name) {
           Some(a) => a
           None => {
@@ -129,6 +137,36 @@ pub fn parse_jsonl_row(
         match ambiguity_of(k) {
           Some(msg) => return Err(msg)
           None => ()
+        }
+        // **认不出的普通键必须报错**（CB-33，2026-11-30 第三十七轮）。
+        //
+        // 旧实现在这里只挡「歧义」，认不出的键走宽容分支：encode 只按
+        // `layout.fields` 逐字段取值，多余键从头到尾没人读，于是
+        //   {"T.A":"AB","T.G(1).A":"CD"}
+        // 里的第二项被**无声丢弃**，exit 0，对应字节落成 0x40 —— 一个
+        // 看起来完全合法的 EBCDIC 空格。这不是虚构的场景，而是本仓自己
+        // 两套命名约定撞出来的日常事故：嵌套 OCCURS 写 `G(1).A`、组级
+        // OCCURS 写 `G.A(1)`；用户按前一种直觉写组级 OCCURS 的键时，
+        // 一份写错的 JSONL 会被当成「字段为空」的正常记录落盘。
+        //
+        // 与 README「绝不静默修正」同族，也与同一文件里 CB-A4 已做过一次
+        // 的裁决同族：`__nibbles['X']` 指向不存在的字段要报错，凭的是
+        // 「decode 写出的键恒为布局内字段」。普通键同理 —— 只是它还要
+        // 容纳三条**合法**的宽容路径（都已在 `field_value` 里实现并被
+        // `occurs_bare_path_test` 锁着），所以判据是「三条路径一条也指不到
+        // 字段」：
+        //   1. 完整路径 `R.A(1)`；
+        //   2. 裸名 `{"A": ...}` —— COBOL 惯用写法；
+        //   3. 裸路径 `{"R.A": ...}` —— 只服务第一项（`only_first_indices`），
+        //      对应 `base_paths`（某个字段完整路径去掉下标后的形态）。
+        // 三个都不在内的键，encode 从头到尾不会读它，只可能是笔误或用错
+        // 了 OCCURS 的命名约定。
+        if !field_paths.contains(k) &&
+          !name_owners.contains(k) &&
+          !base_paths.contains(k) {
+          return Err(
+            "unknown field key '\{k}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
+          )
         }
       }
       // 字节保真的旁路信息：`{"__nibbles": {"字段路径": {"sign": 12, "pad": 15}}}`
