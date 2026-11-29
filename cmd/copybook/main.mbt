@@ -399,12 +399,68 @@ fn read_binary_file(path : String) -> Bytes? {
 /// `layout` 不调它：报告里已有 `HOLES:` 机读行，重复打到 stderr 会让
 /// `2>&1` 合并后出现两遍。
 ///
+
+///|
+/// 诊断信息的**可替换出口**（31.8-4 收口，2026-11-29）。
+///
+/// `hole_warning_wiring_wbtest.mbt` 与 `sync_inert_wording_wbtest.mbt` 此前都
+/// 写着「行为级：真跑 `cmd_verify`，用 stderr 捕获」，但两条都没有真做：
+/// MoonBit 没有**可替换的 stderr sink**，`eprintln` 一写出去测试就看不见了，
+/// 于是两条都退成了「断言退出码 + 源码里有某个子串」—— 而源码子串正是
+/// CB-20-1 证明过会全绿放过的那种判据。
+///
+/// 出路不是加 `process` 依赖去起子进程（那会改 `cmd` 包的依赖面，且 CI 上
+/// `moon test` 内再 `moon run` 有递归构建的坑），而是把**这一个出口**做成
+/// 可替换的：`diag()` 默认 `eprintln`，测试期间换成收集器。只有走 `diag`
+/// 的输出能被看见，所以本函数刻意只给「警告」类诊断用 —— 其余 `eprintln`
+/// 是用法/数据错误，测试它们没有收益，改它们只会扩大改动面。
+///
+/// `None` = 真写 stderr（生产路径）。`Some(buf)` = 追加到 buf 且**不**写 stderr。
+let diag_sink : Ref[Array[String]?] = { val: None, }
+
+///|
+/// 写一条诊断。生产路径就是 `eprintln`；测试通过 `diag_capture_begin()` 捕获。
+///
+/// **这一行是本机制唯一测不到的地方**（变异实测，2026-11-29）：把 `None =>`
+/// 分支改成 `()`（静默丢弃），820 条测试全绿 —— 因为收集器开着时永远走
+/// `Some` 分支，而生产路径 `eprintln` 在包内看不见。所以 `None => eprintln(text)`
+/// 这一句由 `hole_warning_wiring_wbtest` 的源码级断言守着（它要求这个字面
+/// 存在），而不是由行为级守着。真要行为级守住它得起子进程（`x/process`），
+/// 那是另一条路，收益不值依赖面。
+fn diag(text : String) -> Unit {
+  match diag_sink.val {
+    Some(buf) => buf.push(text)
+    None => eprintln(text)
+  }
+}
+
+///|
+/// 开始捕获；返回此前的 sink（嵌套时用 `diag_capture_end(prev)` 还原）。
+pub fn diag_capture_begin() -> Array[String]? {
+  let prev = diag_sink.val
+  diag_sink.val = Some([])
+  prev
+}
+
+///|
+/// 结束捕获并取出全部诊断行（含空行，按写出顺序）。
+pub fn diag_capture_end(prev : Array[String]?) -> Array[String] {
+  let out = match diag_sink.val {
+    Some(buf) => buf
+    None => []
+  }
+  diag_sink.val = prev
+  out
+}
+
+///|
 /// 判据与 `@lib.layout_static_gaps` 同源（后者又复用 `filler_gaps` /
 /// `primary_tail_gaps`，与 `gap_carrier_report` 是同一对底层函数）。
+/// 输出走 `diag()`，所以 `hole_warning_wiring_wbtest` 能真的看见它。
 fn warn_layout_holes(layout : @lib.RecordLayout) -> Unit {
   let gaps = @lib.layout_static_gaps(layout)
   if gaps.length() > 0 {
-    eprintln(@lib.layout_hole_warning(gaps))
+    diag(@lib.layout_hole_warning(gaps))
   }
 }
 
@@ -418,10 +474,10 @@ fn warn_layout_holes(layout : @lib.RecordLayout) -> Unit {
 fn warn_sync_layout(layout : @lib.RecordLayout) -> Unit {
   let sync = layout.sync_summary()
   if sync.affected_leaves > 0 {
-    eprintln(@lib.layout_sync_warning(sync.affected_leaves))
+    diag(@lib.layout_sync_warning(sync.affected_leaves))
   }
   if sync.inert_groups.length() > 0 {
-    eprintln(@lib.layout_sync_inert_warning(sync.inert_groups))
+    diag(@lib.layout_sync_inert_warning(sync.inert_groups))
   }
 }
 

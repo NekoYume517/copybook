@@ -75,15 +75,72 @@ test "CB-22-1: warn_sync_layout 不许手写 inert 文案（必须调权威函�
 }
 
 ///|
+/// 同 `cb221_verify`，但返回 (退出码, 它写出的全部诊断行)。
+fn cb221_verify_diag(
+  cpy_text : Bytes,
+  data : Bytes,
+  cpy : String,
+  dat : String,
+) -> (Int32, Array[String]) {
+  @fs.write_bytes_to_file(cpy, cpy_text) catch {
+    _ => ()
+  }
+  @fs.write_bytes_to_file(dat, data) catch {
+    _ => ()
+  }
+  let opts : Options = {
+    copybook: Some(cpy),
+    data: Some(dat),
+    json: None,
+    out: None,
+    format: "jsonl",
+    record_length: None,
+    float_mode: @lib.Hfp,
+    given: [],
+  }
+  let prev = diag_capture_begin()
+  let code = cmd_verify(opts)
+  let lines = diag_capture_end(prev)
+  @fs.remove_file(cpy) catch {
+    _ => ()
+  }
+  @fs.remove_file(dat) catch {
+    _ => ()
+  }
+  (code, lines)
+}
+
+///|
 test "CB-22-1: 权威函数与 CLI 的 inert 文案逐字一致" {
   // 权威实现的输出就是 CLI 必须打出的那一条。
   let canonical = @lib.layout_sync_inert_warning(["R.G"])
   assert_true(canonical.contains("R.G"))
   assert_true(canonical.contains("no effect on this layout"))
-  // CLI 源码里那句必须**逐字来自**权威函数（源码级判据的另一半：
-  // 只断言「不含手写版」不够，还要证明它确实接上了）。
-  let src = @fs.read_file_to_string("cmd/copybook/main.mbt")
-  assert_true(src.contains("eprintln(@lib.layout_sync_inert_warning("))
+  // **行为级**（31.8-4 收口，2026-11-29）：真跑 `cmd_verify`，看它写出了什么。
+  // 此前这里是 `src.contains("eprintln(@lib.layout_sync_inert_warning("))`——
+  // 只看源码里有没有那个子串，于是「函数接上了、但走的是另一个出口」或
+  // 「子串在注释里」都看不见。现在收集器里必须恰好出现权威文案那一行。
+  let (code, lines) = cb221_verify_diag(
+    b"01 R.\n    05 G SYNC.\n    05 A PIC X(1).\n", b"\xC1", "_cb221.cpy", "_cb221.dat",
+  )
+  inspect(code, content="0")
+  let hits = lines.filter(fn(l) { l.contains("no effect on this layout") })
+  inspect(hits.length(), content="1")
+  inspect(hits[0], content=canonical)
+}
+
+///|
+test "CB-22-1: 无空声明时 verify 不打 inert 文案（不误伤）" {
+  // 与上一条成对：有则恰好一条，无则恰好零条。只测前一半的话，一条
+  // 「永远打」的警告也能过。
+  let (code, lines) = cb221_verify_diag(
+    b"01 R.\n    05 A PIC X(1).\n", b"\xC1", "_cb221_clean.cpy", "_cb221_clean.dat",
+  )
+  inspect(code, content="0")
+  inspect(
+    lines.filter(fn(l) { l.contains("no effect on this layout") }).length(),
+    content="0",
+  )
 }
 
 ///|

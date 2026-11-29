@@ -2,6 +2,9 @@
 package "NekoYume517/copybook/cmd/copybook"
 
 // Values
+pub fn diag_capture_begin() -> Array[String]?
+
+pub fn diag_capture_end(Array[String]?) -> Array[String]
 
 // Errors
 

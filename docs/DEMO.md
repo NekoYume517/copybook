@@ -8,7 +8,7 @@
 # MoonBit 工具链
 curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
 export PATH="$HOME/.moon/bin:$PATH"
-moon version   # 期望 0.1.20261012 或更新
+moon version   # 需要 1.0：moon 0.1.20261126 / moonc v1.0.0-rc1
 ```
 
 Windows：
@@ -31,8 +31,9 @@ moon build --target wasm
 预期输出（`moon test`）：
 
 ```
-Total tests: 799, passed: 799, failed: 0.
+Total tests: 820, passed: 820, failed: 0.
 ```
+
 
 ## 二、看字节布局（这是项目最有说服力的输出）
 
