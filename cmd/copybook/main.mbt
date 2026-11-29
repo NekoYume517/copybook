@@ -411,9 +411,16 @@ fn read_binary_file(path : String) -> Bytes? {
 ///
 /// 出路不是加 `process` 依赖去起子进程（那会改 `cmd` 包的依赖面，且 CI 上
 /// `moon test` 内再 `moon run` 有递归构建的坑），而是把**这一个出口**做成
-/// 可替换的：`diag()` 默认 `eprintln`，测试期间换成收集器。只有走 `diag`
-/// 的输出能被看见，所以本函数刻意只给「警告」类诊断用 —— 其余 `eprintln`
-/// 是用法/数据错误，测试它们没有收益，改它们只会扩大改动面。
+/// 可替换的：`diag()` 默认 `eprintln`，测试期间换成收集器。
+///
+/// **CB-28（2026-11-29 第三十五轮）：全 CLI 的诊断都走这个出口**，不再只限
+/// 警告。第一版刻意只给警告用，理由是「其余 `eprintln` 是用法/数据错误，测
+/// 它们没有收益」—— 这个理由经不起数：`main.mbt` 里裸 `eprintln` 共 47 处
+/// （用法错误 18、数据错误 25、提示/成功结论 4），其中「`verify` 的结论行」
+/// 与「`verify` 的数据错误行」恰恰是脚本和文档直接依赖的判据（README/DEMO
+/// 引用 `verify: N record(s) OK, byte-identical roundtrip`），而它们在改造前
+/// 只能靠源码子串断言。改造成本 = 同一个文件里 47 处 `eprintln(` → `diag(`，
+/// 零库层 API 变更、零行为变更（默认分支仍然写 stderr）。
 ///
 /// `None` = 真写 stderr（生产路径）。`Some(buf)` = 追加到 buf 且**不**写 stderr。
 let diag_sink : Ref[Array[String]?] = { val: None, }
@@ -487,19 +494,19 @@ fn cmd_layout(opts : Options) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
-      eprintln("layout: --copybook is required")
+      diag("layout: --copybook is required")
       return EXIT_USAGE
     }
   }
   let layout = match load_layout(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
-      eprintln(msg)
+      diag(msg)
       return EXIT_DATA
     }
   }
   if layout.byte_length == 0 {
-    eprintln("copybook has zero record length (no fields)")
+    diag("copybook has zero record length (no fields)")
     return EXIT_DATA
   }
   println(@lib.render_layout(layout))
@@ -512,14 +519,14 @@ fn cmd_decode(opts : Options) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
-      eprintln("decode: --copybook is required")
+      diag("decode: --copybook is required")
       return EXIT_USAGE
     }
   }
   let data_path = match opts.data {
     Some(p) => p
     None => {
-      eprintln("decode: --data is required")
+      diag("decode: --data is required")
       return EXIT_USAGE
     }
   }
@@ -528,25 +535,25 @@ fn cmd_decode(opts : Options) -> Int32 {
     "jsonl" => false
     "table" => true
     other => {
-      eprintln("decode: unknown --format '\{other}' (expected jsonl or table)")
+      diag("decode: unknown --format '\{other}' (expected jsonl or table)")
       return EXIT_USAGE
     }
   }
   let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
-      eprintln(msg)
+      diag(msg)
       return EXIT_DATA
     }
   }
   if layout.byte_length == 0 {
-    eprintln("copybook has zero record length (no fields)")
+    diag("copybook has zero record length (no fields)")
     return EXIT_DATA
   }
   let data = match read_binary_file(data_path) {
     Some(b) => b
     None => {
-      eprintln("decode: cannot read data file '\{data_path}'")
+      diag("decode: cannot read data file '\{data_path}'")
       return EXIT_DATA
     }
   }
@@ -555,7 +562,7 @@ fn cmd_decode(opts : Options) -> Int32 {
     None => layout.byte_length
   }
   if rec_len < layout.byte_length {
-    eprintln(
+    diag(
       "decode: --record-length \{rec_len} is smaller than the layout length \{layout.byte_length}",
     )
     return EXIT_USAGE
@@ -565,7 +572,7 @@ fn cmd_decode(opts : Options) -> Int32 {
   // 填充的合法用法，但静默截尾会让「8 字节数据每条丢 1 字节」无迹可查——
   // 明确警告一次（不改变退出码：解码本身仍逐条成功）。
   if rec_len > layout.byte_length {
-    eprintln(
+    diag(
       "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)",
     )
   }
@@ -574,14 +581,14 @@ fn cmd_decode(opts : Options) -> Int32 {
   // 空文件不是「成功解码了 0 条记录」，而是没有数据可解。
   // 静默返回 0 会让调用方（尤其是脚本）误以为文件正常。
   if data.length() == 0 {
-    eprintln(
+    diag(
       "decode: data file '\{data_path}' is empty (expected \{rec_len}-byte records)",
     )
     return EXIT_DATA
   }
   match @lib.decode_records(layout, data, rec_len) {
     Err(e) => {
-      eprintln("decode: " + e.to_display())
+      diag("decode: " + e.to_display())
       EXIT_DATA
     }
     Ok(rows) =>
@@ -605,33 +612,33 @@ fn cmd_encode(opts : Options) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
-      eprintln("encode: --copybook is required")
+      diag("encode: --copybook is required")
       return EXIT_USAGE
     }
   }
   let json_path = match opts.json {
     Some(p) => p
     None => {
-      eprintln("encode: --json is required")
+      diag("encode: --json is required")
       return EXIT_USAGE
     }
   }
   let out_path = match opts.out {
     Some(p) => p
     None => {
-      eprintln("encode: --out is required")
+      diag("encode: --out is required")
       return EXIT_USAGE
     }
   }
   let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
-      eprintln(msg)
+      diag(msg)
       return EXIT_DATA
     }
   }
   if layout.byte_length == 0 {
-    eprintln("copybook has zero record length (no fields)")
+    diag("copybook has zero record length (no fields)")
     return EXIT_DATA
   }
   warn_sync_layout(layout)
@@ -639,11 +646,11 @@ fn cmd_encode(opts : Options) -> Int32 {
   let text = match read_text_file(json_path) {
     Some(Ok(t)) => t
     Some(Err(msg)) => {
-      eprintln("encode: \{msg}")
+      diag("encode: \{msg}")
       return EXIT_DATA
     }
     None => {
-      eprintln("encode: cannot read json file '\{json_path}'")
+      diag("encode: cannot read json file '\{json_path}'")
       return EXIT_DATA
     }
   }
@@ -674,9 +681,9 @@ fn cmd_encode(opts : Options) -> Int32 {
       Ok(m) => rows.push(m)
       Err(msg) => {
         // 报错带行号与原因；若这一行开头带 BOM 而其余都正常，说明是编码问题
-        eprintln("encode: line \{i + 1}: \{msg}")
+        diag("encode: line \{i + 1}: \{msg}")
         if line.length() > 0 && (line.get_char(0) : Char?) == Some('\u{FEFF}') {
-          eprintln(
+          diag(
             "encode: line \{i + 1} starts with a UTF-8 BOM (U+FEFF); save the file as plain UTF-8 without BOM",
           )
         }
@@ -687,25 +694,25 @@ fn cmd_encode(opts : Options) -> Int32 {
   // 空 JSONL 与 decode 的空数据文件对称：写 0 字节并报成功会让脚本
   // 误以为转换完成，实际什么都没发生。
   if rows.length() == 0 {
-    eprintln("encode: input contains no records")
+    diag("encode: input contains no records")
     return EXIT_DATA
   }
   let bytes = match @lib.encode_records(layout, rows) {
     Ok(b) => b
     Err(e) => {
-      eprintln("encode: " + e.to_display())
+      diag("encode: " + e.to_display())
       return EXIT_DATA
     }
   }
   match write_binary_file(out_path, bytes) {
     Ok(_) => {
-      eprintln(
+      diag(
         "encoded \{rows.length()} record(s), \{bytes.length()} bytes -> \{out_path}",
       )
       EXIT_OK
     }
     Err(msg) => {
-      eprintln("encode: \{msg}")
+      diag("encode: \{msg}")
       EXIT_DATA
     }
   }
@@ -717,26 +724,26 @@ fn cmd_verify(opts : Options) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
-      eprintln("verify: --copybook is required")
+      diag("verify: --copybook is required")
       return EXIT_USAGE
     }
   }
   let data_path = match opts.data {
     Some(p) => p
     None => {
-      eprintln("verify: --data is required")
+      diag("verify: --data is required")
       return EXIT_USAGE
     }
   }
   let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
-      eprintln(msg)
+      diag(msg)
       return EXIT_DATA
     }
   }
   if layout.byte_length == 0 {
-    eprintln("copybook has zero record length (no fields)")
+    diag("copybook has zero record length (no fields)")
     return EXIT_DATA
   }
   // **SYNC 警告要排在结论之前**（CB-20-1）：`verify` 的成功结论是
@@ -750,7 +757,7 @@ fn cmd_verify(opts : Options) -> Int32 {
   let data = match read_binary_file(data_path) {
     Some(b) => b
     None => {
-      eprintln("verify: cannot read data file '\{data_path}'")
+      diag("verify: cannot read data file '\{data_path}'")
       return EXIT_DATA
     }
   }
@@ -764,13 +771,13 @@ fn cmd_verify(opts : Options) -> Int32 {
   // 时又碰巧 exit 0。消费方式与 decode 完全同款：
   // N < 布局 → 用法错误；N > 布局 → 警告尾字节并按 N 切分。
   if rec_len < layout.byte_length {
-    eprintln(
+    diag(
       "verify: --record-length \{rec_len} is smaller than the layout length \{layout.byte_length}",
     )
     return EXIT_USAGE
   }
   if rec_len > layout.byte_length {
-    eprintln(
+    diag(
       "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are NOT checked against any field",
     )
   }
@@ -787,20 +794,20 @@ fn cmd_verify(opts : Options) -> Int32 {
   // 零长度布局（如只有 `01 EMPTY.`）没有任何字段，除零会以运行时栈崩溃的
   // 方式暴露。空布局意味着「没有任何数据契约」，verify 对它无事可做。
   if rec_len == 0 {
-    eprintln("verify: layout has zero length (no fields); nothing to verify")
+    diag("verify: layout has zero length (no fields); nothing to verify")
     return EXIT_DATA
   }
   // 空文件不是「成功校验了 0 条记录」，而是没有数据可校验——与 decode
   // 的空数据分支（main.mbt decode 侧）同一措辞与退出码，避免脚本把
   // 「verify: 0 record(s) OK」误读为文件正常。
   if data.length() == 0 {
-    eprintln(
+    diag(
       "verify: data file '\{data_path}' is empty (expected \{rec_len}-byte records)",
     )
     return EXIT_DATA
   }
   if data.length() % rec_len != 0 {
-    eprintln(
+    diag(
       "verify: data length \{data.length()} is not a multiple of record length \{rec_len}",
     )
     return EXIT_DATA
@@ -816,16 +823,14 @@ fn cmd_verify(opts : Options) -> Int32 {
         // 会把排查方向指错。EncodeFailed 自带的文案已含 "encode failed"。
         match e {
           @lib.EncodeFailed(_) =>
-            eprintln("verify: record \{checked}: " + e.to_display())
+            diag("verify: record \{checked}: " + e.to_display())
           _ =>
-            eprintln(
-              "verify: record \{checked}: decode failed: " + e.to_display(),
-            )
+            diag("verify: record \{checked}: decode failed: " + e.to_display())
         }
         return EXIT_DATA
       }
       Ok(Some(off)) => {
-        eprintln("verify: record \{checked}: byte mismatch at offset \{off}")
+        diag("verify: record \{checked}: byte mismatch at offset \{off}")
         return EXIT_DATA
       }
       Ok(None) => ()
@@ -833,7 +838,7 @@ fn cmd_verify(opts : Options) -> Int32 {
     checked = checked + 1
     pos = pos + rec_len
   }
-  eprintln(verify_conclusion(layout.byte_length, rec_len, checked))
+  diag(verify_conclusion(layout.byte_length, rec_len, checked))
   EXIT_OK
 }
 
@@ -931,7 +936,7 @@ fn main {
   }
   // args[0] 是可执行文件路径
   if args.length() < 2 {
-    eprintln(usage_text())
+    diag(usage_text())
     @sys.exit(EXIT_USAGE)
   }
   let sub = args[1]
@@ -943,8 +948,8 @@ fn main {
   let opts = match parse_options(rest) {
     Ok(o) => o
     Err(msg) => {
-      eprintln("error: \{msg}")
-      eprintln(usage_text())
+      diag("error: \{msg}")
+      diag(usage_text())
       @sys.exit(EXIT_USAGE)
       Options::{
         copybook: None,
@@ -976,8 +981,8 @@ fn main {
     if wrong.length() > 0 {
       let wrong_text = wrong.join(", ")
       let allowed_text = allowed.join(", ")
-      eprintln("error: option(s) \{wrong_text} not accepted by '\{sub}'")
-      eprintln("error: '\{sub}' accepts: \{allowed_text}")
+      diag("error: option(s) \{wrong_text} not accepted by '\{sub}'")
+      diag("error: '\{sub}' accepts: \{allowed_text}")
       @sys.exit(EXIT_USAGE)
     }
   }
@@ -987,8 +992,8 @@ fn main {
     "encode" => cmd_encode(opts)
     "verify" => cmd_verify(opts)
     other => {
-      eprintln("error: unknown subcommand '\{other}'")
-      eprintln(usage_text())
+      diag("error: unknown subcommand '\{other}'")
+      diag(usage_text())
       EXIT_USAGE
     }
   }
