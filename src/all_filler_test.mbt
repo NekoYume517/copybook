@@ -79,12 +79,18 @@ test "NEW-1: 手写的 __filler_hex 在全 FILLER 布局上也生效" {
 }
 
 ///|
-test "NEW-1: 全 0x40 的 FILLER 记录不写旁路键（未赋值存储惯例）" {
+test "CB-27: 全 0x40 的 FILLER 记录也写旁路键，decode 输出才可被 encode 吃回" {
   let layout = all_filler_layout()
   let rec : Bytes = b"\x40\x40\x40\x40"
   let rows = decode_records(layout, rec, layout.byte_length).unwrap()
   let jsonl = render_jsonl(layout, rows)
-  assert_false(jsonl.contains("__filler_hex"))
+  // 旧契约（NEW-1）是「全 0x40 不携带」；那样导出的 JSONL 自己不能被 encode
+  // 接受（缺载体 → InvalidBypass），CLI 的 decode → encode 因此 exit 1。
+  assert_true(jsonl.contains("\"__filler_hex\":\"40404040\""))
+  assert_eq(
+    encode_record(layout, parse_jsonl_row(layout, jsonl).unwrap()).unwrap(),
+    rec,
+  )
   // 往返仍然一致（全空格就是 Writer 的初值）
   assert_eq(roundtrip_check(layout, rec).unwrap(), None)
 }

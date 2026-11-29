@@ -166,7 +166,27 @@ decode 的合法输出。回归：`src/jsonl_sign_unsigned_field_test.mbt`。
 `src/jsonl_gap_geometry_test.mbt`（几何：decode 写出区间、两种编辑形态、
 旧 JSONL 行为不变、损坏几何报错）。
 
-`FILLER` 那条值得单独说：它**占字节但不产值**，所以解码结果里没有它。字节保真由两条旁路承载（P1-2 修复后）：`verify`（内存路径）通过宽容解码附带的 `__record_bytes` 把 FILLER 区原样写回；`decode → JSONL → encode` 路径通过 `__filler_hex`（中部 FILLER 区，与 `__tail_hex` 同一手法，全 `0x40` 空格填充不携带）把这段字节带回编码器。JSONL 输出里仍然**不出现** FILLER 字段——旁路键是保留键，不是字段。
+`FILLER` 那条值得单独说：它**占字节但不产值**，所以解码结果里没有它。字节保真由两条旁路承载（P1-2 修复后）：`verify`（内存路径）通过宽容解码附带的 `__record_bytes` 把 FILLER 区原样写回；`decode → JSONL → encode` 路径通过 `__filler_hex`（中部 FILLER 区，与 `__tail_hex` 同一手法）把这段字节带回编码器。JSONL 输出里仍然**不出现** FILLER 字段——旁路键是保留键，不是字段。
+
+**全 `0x40` 的空洞也写旁路键（CB-27，2026-11-29）**：此前 `__filler_hex` /
+`__tail_hex` 对「全空格」的空洞不写（理由是「未赋值工作存储区惯例，不携带
+信息」）。这条规则与下面那段 CB-20-3 叠在一起就自相矛盾：encode 把「没有载体」
+判成**数据缺失**并报错，而 decode 的合法输出恰恰不带这个键 —— 于是
+
+```text
+05 A PIC X(2).  05 FILLER PIC X(2).  05 B PIC X(2).     数据 C1 C2 40 40 C5 C6
+$ copybook decode --copybook fill.cpy --data fill.dat          # exit 0
+{"R.A":"AB","R.B":"EF"}
+$ copybook encode --copybook fill.cpy --json out.jsonl --out rt.dat
+encode: invalid bypass key: hole bytes have no carrier: 2 byte(s) at [2,4) ...   # exit 1
+```
+
+而同一份数据 `copybook verify` 报 `byte-identical roundtrip`（内存路径有
+`__record_bytes`）。FILLER 区填空格是真实 copybook 的常态，所以「JSONL 路径的
+L1」在实际数据上一直是假的。现在空洞字节一律带出，于是「缺这个键」重新成为
+一个确定信号：只可能来自删键 / 手写 / 过滤。回归：`src/filler_fidelity_test.mbt`、
+`src/redefines_tail_test.mbt`、`src/gap_combo_test.mbt`、`src/all_filler_test.mbt`
+（四条都断言「键在 + 往返逐字节一致」）。
 
 **旁路键被整块摘掉时不再静默补空格（CB-20-3，2026-11-28）**：`0x40` 是合法
 空格，所以「缺快照就写 `0x40`」产出的记录在字节层面看着正常，下游无法发现
@@ -264,7 +284,7 @@ IBM HFP 的 `COMP-2` 尾数是 **56 位**，比 IEEE `Double` 的 53 位多 3 �
 
 ### 5.5 REDEFINES 尾部空洞
 
-重定义视图可以比主视图长（布局层把记录延长到 `max(主视图, 视图)`）。超出主视图的字节只有重定义视图覆盖；当该视图解不出（置 `Null`）时，这些字节由 `__tail_hex` 旁路携带：`render_jsonl` 以小写十六进制写出（全 `0x40` 空格填充除外——那是「未赋值工作存储区」惯例），并把区间写进 `__tail_gap`；`parse_jsonl_row` / `encode_record` 按区间做绝对位置回填（没有区间时退化为 2026-11-12 之前的长度匹配行为）。主视图字段之间的**中部**空洞（FILLER、手工布局裂缝）由 `__filler_hex` + `__filler_gap` 按同一规则携带（P1-2），见第 3 节 FILLER 说明。
+重定义视图可以比主视图长（布局层把记录延长到 `max(主视图, 视图)`）。超出主视图的字节只有重定义视图覆盖；当该视图解不出（置 `Null`）时，这些字节由 `__tail_hex` 旁路携带：`render_jsonl` 以小写十六进制写出（全 `0x40` 的空洞**也写**，CB-27 —— 见 5.4 那段，不写会让 decode 的输出无法被 encode 吃回），并把区间写进 `__tail_gap`；`parse_jsonl_row` / `encode_record` 按区间做绝对位置回填（没有区间时退化为 2026-11-12 之前的长度匹配行为）。主视图字段之间的**中部**空洞（FILLER、手工布局裂缝）由 `__filler_hex` + `__filler_gap` 按同一规则携带（P1-2），见第 3 节 FILLER 说明。
 
 
 ## 6. 怎么自己验证

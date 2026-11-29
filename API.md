@@ -387,10 +387,17 @@ JSON 字面量**，按 IEEE 754 文本约定输出带引号字符串 `"Infinity"
 |---|---|---|
 | `__nibbles` | 每个 zoned / packed 字段的符号与填充半字节 | 存在半字节信息时 |
 | `__float_hex` | COMP-1 / COMP-2 字段的原始字节 | `Double` 存不下尾数（56 位 vs 53 位）时 |
-| `__tail_hex` | 尾部空洞（只有重定义视图覆盖、且该视图解不出的字节），小写 hex | 空洞非全 `0x40` 时 |
+| `__tail_hex` | 尾部空洞（只有重定义视图覆盖、且该视图解不出的字节），小写 hex | 有尾部空洞时（**全 `0x40` 也写**，CB-27） |
 | `__tail_gap` | 上段字节的**区间**：`[[6,10]]`（左闭右开） | 与 `__tail_hex` 成对 |
-| `__filler_hex` | 中部空洞（FILLER 区 / 叶子间裂缝）字节 | 同上 |
+| `__filler_hex` | 中部空洞（FILLER 区 / 叶子间裂缝）字节 | 同上（**全 `0x40` 也写**，CB-27） |
 | `__filler_gap` | 中部空洞的区间 | 与 `__filler_hex` 成对 |
+
+> **CB-27（2026-11-29）**：`__tail_hex` / `__filler_hex` 原先对「全 `0x40`」的
+> 空洞不写（未赋值工作存储区惯例），但那条规则与本节的「缺键 = 数据缺失 ⇒
+> `InvalidBypass`」叠起来，正好把 `decode` 自己的合法输出判成非法输入：
+> `decode > out.jsonl && encode --json out.jsonl` 在 FILLER 区填空格的记录上
+> `exit 1`（同一份数据 `verify` 却报 byte-identical）。现在空洞字节一律写出，
+> 「缺键」才真正只可能来自删键/手写/过滤。
 
 **兼容性（B1，2026-11-12）**：`__tail_gap` / `__filler_gap` 是输出格式的
 扩展。旧 JSONL 没有这两个键时，`encode_record` 的行为与扩展前**逐字一致**

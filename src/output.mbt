@@ -130,10 +130,27 @@ fn gap_intervals_json(gaps : Array[(Int32, Int32)]) -> Json {
 ///
 /// **同时返回区间几何**（B1）：只有字节序列时 encode 无法把快照映射回原偏移。
 ///
-/// 返回 `None` 的情形：没有尾部空洞 / 空洞字节全为 0x40（未赋值工作存储区
-/// 惯例，不携带信息）/ 没有原始字节信息（手写 JSON、非 decode 来源——
-/// encode 会按惯例写 0x40）。全 0x00 **会**带出：0x00 与 0x40 字节不同，
-/// 静默改写同样是数据损坏。
+/// 返回 `None` 的情形：没有尾部空洞 / 没有原始字节信息（手写 JSON、非 decode
+/// 来源）。
+///
+/// **全 0x40 也带出**（CB-27，2026-11-29 第三十五轮）：此前的「未赋值工作存储
+/// 区惯例，不携带」与本项目自己的 encode 判据（CB-20-3：空洞无载体 → 报错）
+/// 直接冲突 —— `render_jsonl` 不发的键，`parse_jsonl_row` + `encode_record`
+/// 一律当成「被人为删掉」，于是 **decode 自己的输出无法被 encode 吃回去**：
+///
+/// ```text
+/// $ copybook decode --copybook fill.cpy --data fill.dat     # 05 FILLER PIC X(2)，数据 C1 C2 40 40 C5 C6
+/// {"R.A":"AB","R.B":"EF"}
+/// $ copybook encode --copybook fill.cpy --json out.jsonl --out rt.dat
+/// encode: invalid bypass key: hole bytes have no carrier: 2 byte(s) at [2,4) ...   exit 1
+/// ```
+///
+/// 同一份数据 `verify` 却报 `byte-identical roundtrip`（内存路径有
+/// `__record_bytes`）—— 两条路径互相矛盾。而 FILLER 区填空格是真实 copybook
+/// 的常态，所以「JSONL 路径的 L1」在实际数据上从来就不成立。
+///
+/// 现在空洞字节一律带出（含全 0x40），于是「JSONL 里缺这个键」重新变回一个
+/// **确定**的信号：只可能来自删键/手写/过滤，而不是 decode 的合法输出。
 fn layout_tail_gap_bytes(
   layout : RecordLayout,
   row : Map[String, CellValue],
@@ -158,20 +175,16 @@ fn layout_tail_gap_bytes(
     ignore(s)
   }
   let sb = StringBuilder()
-  let mut uniform_space = true
   let mut any = false
   for (s, e) in gaps {
     for i = s; i < e; i = i + 1 {
       let v = record[i].to_int()
-      if v != 0x40 {
-        uniform_space = false
-      }
       any = true
       sb.write_string(hex_lower((v >> 4) & 0xF))
       sb.write_string(hex_lower(v & 0xF))
     }
   }
-  if !any || uniform_space {
+  if !any {
     return None
   }
   Some((sb.to_string(), gaps))
@@ -181,8 +194,10 @@ fn layout_tail_gap_bytes(
 /// 中部空洞旁路（P1-2）：FILLER 占据的区间（或手工布局的裂缝）不属于
 /// 任何字段，decode 结果里没有承载，JSONL 必须把它带出去才能字节保真。
 /// 与 layout_tail_gap_bytes 同一手法：区间并集 → 从 `__record_bytes`
-/// 取字节 → 小写十六进制；全 0x40（未赋值工作存储区惯例）不携带。
+/// 取字节 → 小写十六进制。
 /// **同时返回区间几何**（B1），理由同上。
+///
+/// 全 0x40 也带出，理由与 `layout_tail_gap_bytes` 同一段（CB-27）。
 fn layout_filler_gap_bytes(
   layout : RecordLayout,
   row : Map[String, CellValue],
@@ -203,20 +218,16 @@ fn layout_filler_gap_bytes(
     ignore(s)
   }
   let sb = StringBuilder()
-  let mut uniform_space = true
   let mut any = false
   for (s, e) in gaps {
     for i = s; i < e; i = i + 1 {
       let v = record[i].to_int()
-      if v != 0x40 {
-        uniform_space = false
-      }
       any = true
       sb.write_string(hex_lower((v >> 4) & 0xF))
       sb.write_string(hex_lower(v & 0xF))
     }
   }
-  if !any || uniform_space {
+  if !any {
     return None
   }
   Some((sb.to_string(), gaps))

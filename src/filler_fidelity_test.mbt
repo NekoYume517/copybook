@@ -5,7 +5,12 @@
 // 数据 C1 C2 C3 C4 C5 C6 —— FILLER 区的 C3 C4 往返后变 40 40，
 // `copybook verify` 自身 exit 1（byte mismatch at offset 2）。
 // JSONL 契约保持：输出里不出现 FILLER 字段，旁路信息走保留键 __filler_hex
-// （与 __tail_hex 同一手法；全 0x40 的未赋值惯例不携带、不输出）。
+// （与 __tail_hex 同一手法）。
+//
+// **CB-27（2026-11-29 第三十五轮）改了「全 0x40 不携带」这一条**：见本文件
+// 第二个用例。旧契约让 `decode` 的合法输出在 `encode` 那里被当成「缺载体」
+// 拒绝，于是 `decode > out.jsonl && encode --json out.jsonl` 在 FILLER 区
+// 填空格的记录上 exit 1（实测），而同一份数据 `verify` 报 byte-identical。
 
 ///|
 test "filler: interior FILLER bytes survive the JSONL roundtrip (P1-2)" {
@@ -37,31 +42,37 @@ test "filler: interior FILLER bytes survive the JSONL roundtrip (P1-2)" {
 }
 
 ///|
-test "filler: all-space FILLER emits no bypass key and still roundtrips (P1-2)" {
+test "filler: all-space FILLER is carried too, so decode output is encodable (CB-27)" {
   let layout = compile_layout(
     parse_copybook(
       "01 R.\n  05 A PIC X(2).\n  05 FILLER PIC X(2).\n  05 B PIC X(2).\n",
     ),
   )
-  // 全 0x40：未赋值工作存储区惯例，不携带信息（与 __tail_hex 同规）
+  // 全 0x40：真实 copybook 里 FILLER 区的**常态**（未赋值工作存储区）。
   let record = bs([0xC1, 0xC2, 0x40, 0x40, 0xC5, 0xC6])
   let row = decode_record(layout, record).unwrap()
   let text = render_jsonl(layout, [row])
-  assert_false(text.contains("__filler_hex"))
-  // **CB-20-3（2026-11-28 第二十轮审计）**：这条记录的空洞字节也恰好是
-  // 0x40，旧写法「结果碰巧相等」掩盖了「根本没有快照」这件事。缺快照时
-  // encode 必须报错（空洞字节会静默变 0x40，与原始值无关）。
+  // CB-27 之前的契约是「不携带」，于是这一段字节在 JSONL 上无迹可寻，
+  // 而 encode 的缺载体判据（CB-20-3）必须拒绝无迹可寻的空洞 ——
+  // 两个各自正确的判据叠起来，恰好把 decode 自己的输出判成非法输入。
+  assert_true(text.contains("\"__filler_hex\":\"4040\""))
+  assert_true(text.contains("\"__filler_gap\":[[2,4]]"))
+  // 1) decode → JSONL → encode：逐字节一致（这才是 L1 在 JSONL 路径上的判据）
   let parsed = parse_jsonl_row(layout, text).unwrap()
-  match encode_record(layout, parsed) {
-    Err(InvalidBypass(detail)) => assert_true(detail.contains("no carrier"))
-    Ok(_) => fail("缺 __filler_hex 时不得静默补 0x40")
-    Err(e) => fail("应当是 InvalidBypass，实际 \{e.to_display()}")
-  }
-  // 内存路径（`__record_bytes`）照旧逐字节保真
+  assert_eq(encode_record(layout, parsed).unwrap(), record)
+  // 2) 内存路径（`__record_bytes`）照旧逐字节保真
   assert_eq(encode_record(layout, row).unwrap(), record)
   match roundtrip_check(layout, record) {
     Ok(None) => ()
     _ => fail("space filler roundtrip must be byte-identical")
+  }
+  // 3) CB-20-3 的保护不能被这一次放宽吃掉：**手工**去掉快照的行仍然必须报错
+  //    （它的形态与旧 decode 输出相同，但现在是「只有人删过键才会长这样」）。
+  let bare = parse_jsonl_row(layout, "{\"R.A\":\"AB\",\"R.B\":\"EF\"}").unwrap()
+  match encode_record(layout, bare) {
+    Err(InvalidBypass(detail)) => assert_true(detail.contains("no carrier"))
+    Ok(_) => fail("删掉 __filler_hex 的行不得静默补 0x40")
+    Err(e) => fail("应当是 InvalidBypass，实际 \{e.to_display()}")
   }
 }
 

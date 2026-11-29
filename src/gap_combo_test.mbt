@@ -44,26 +44,33 @@ test "gap combo: interior FILLER gap + REDEFINES tail gap, both non-space (CB-15
 }
 
 ///|
-test "gap combo: interior FILLER non-space + all-space tail (CB-15)" {
+test "gap combo: interior FILLER non-space + all-space tail (CB-15 / CB-27)" {
   let layout = twogap_layout()
-  // 尾部全 0x40 → 不携带 __tail_hex，只有 __filler_hex
+  // 尾部全 0x40：CB-27 之后**也**走 __tail_hex（否则 decode 的输出不可编码）
   let record = bs([0xC1, 0xC2, 0xC3, 0xC4, 0x12, 0x3C, 0x40, 0x40])
   let row = decode_record(layout, record).unwrap()
   let text = render_jsonl(layout, [row])
   assert_true(text.contains("\"__filler_hex\":\"c3c4\""))
-  assert_false(text.contains("__tail_hex"))
-  // **CB-21-1（2026-11-29）**：`__filler_hex` 覆盖的只是中部洞 `[2,4)`；
-  // 尾部洞 `[6,8)` 既没有值也没有载体 —— 旧写法 `encode(...).unwrap()`
-  // 之所以一直绿，是因为那段尾部**恰好是 0x40**（驻点样本），静默写 0x40
-  // 与原记录逐字节相同。收敛后它必须报错（真的少了两个字节的来源）。
+  assert_true(text.contains("\"__tail_hex\":\"4040\""))
+  assert_true(text.contains("\"__tail_gap\":[[6,8]]"))
+  // **CB-21-1**（2026-11-29）之后这里曾断言「尾部洞无值无载体 → 必须报错」。
+  // 那条断言是对的判据配错了样本：它喂的是 **decode 自己的输出**，于是
+  // 「合法输出」与「被人删了键的行」被判成同一件事，CLI 的
+  // `decode > out.jsonl && encode --json out.jsonl` 在填空格的记录上 exit 1。
+  // CB-27 把两条洞都带出后，decode 的输出可编码，而**手工**删键的行仍报错。
   let parsed = parse_jsonl_row(layout, text).unwrap()
-  match encode_record(layout, parsed) {
+  assert_eq(encode_record(layout, parsed).unwrap(), record)
+  // 内存路径（decode 的结果直接喂回）仍然是逐字节保真
+  assert_eq(encode_record(layout, row).unwrap(), record)
+  // 判据没被放宽：同一段尾部洞，去掉 __tail_hex 之后必须拒绝
+  let stripped = parse_jsonl_row(
+    layout, "{\"R.A\":\"AB\",\"R.M\":123,\"R.B.RAW\":null,\"__filler_hex\":\"c3c4\",\"__filler_gap\":[[2,4]]}",
+  ).unwrap()
+  match encode_record(layout, stripped) {
     Err(InvalidBypass(detail)) => assert_true(detail.contains("no carrier"))
     Ok(_) => fail("尾部洞 [6,8) 无值无载体，不得静默写 0x40")
     Err(e) => fail("应当是 InvalidBypass，实际 \{e.to_display()}")
   }
-  // 内存路径（decode 的结果直接喂回）仍然是逐字节保真
-  assert_eq(encode_record(layout, row).unwrap(), record)
 }
 
 ///|
