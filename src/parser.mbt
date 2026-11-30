@@ -1747,6 +1747,16 @@ fn expand_pic(
   while i < src.length() {
     let c = src[i]
     if c == '(' {
+      // A repetition group applies once to the immediately preceding symbol.
+      // Reject a second group attached to an already expanded symbol rather
+      // than silently replacing the previous repetition count.
+      if i > 0 && src[i - 1] == ')' {
+        raise SyntaxError(
+          line,
+          column,
+          "PIC '\{text}' has adjacent repetition groups; COBOL repetition may follow only one symbol",
+        )
+      }
       if out.length() == 0 {
         raise SyntaxError(
           line,

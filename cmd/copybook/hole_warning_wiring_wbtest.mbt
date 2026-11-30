@@ -201,7 +201,10 @@ test "CB-21-3: 警告类诊断必须走 diag()，不许直接 eprintln（否则�
   // 只看 `fn diag(` 的函数体，不看整个文件：`main.mbt` 的注释里为了解释这个
   // 变异，原样引用了 `None => ()`，整文件搜索会撞上注释（第一版正是这么红的）。
   let body = cb_diag_body(src)
-  assert_true(body.contains("None => eprintln(text)"))
+  // 2026-12-01：生产分支多了一道 `diag_enabled` 闸（wasm-gc 没有独立 stderr，
+  // 写机读正文时要把诊断压下去）。`eprintln(text)` 必须仍在这道闸里面。
+  assert_true(body.contains("diag_enabled.val"))
+  assert_true(body.contains("eprintln(text)"))
   assert_false(body.contains("None => ()"))
   inspect(body.contains("eprintln"), content="true")
 }

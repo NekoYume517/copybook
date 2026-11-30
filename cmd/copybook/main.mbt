@@ -426,6 +426,68 @@ fn read_binary_file(path : String) -> Bytes? {
 let diag_sink : Ref[Array[String]?] = { val: None, }
 
 ///|
+/// 后端有没有**独立的 stderr**。
+///
+/// wasm-gc 没有：core 的 `console.mbt` 写着 `eprintln` “Currently not
+/// supported on Wasm-gc backend, will fallback to standard output”，于是
+/// `decode` 的 JSONL 正文里会混进一行 `warning: ...`，下游解析器当场
+/// 报 invalid JSON（2026-12-01 复现：`copybook decode > out.jsonl` 之后
+/// 用自家 `encode` 读回，报 line 1 invalid JSON）。
+#cfg(target="wasm-gc")
+fn backend_has_stderr() -> Bool {
+  false
+}
+
+///|
+#cfg(not(target="wasm-gc"))
+fn backend_has_stderr() -> Bool {
+  true
+}
+
+///|
+/// 一条诊断该不该真的写出去。
+///
+/// 判据只有两条：后端能不能分开两条流、这条命令的正文是不是机读产物。
+/// 没有独立 stderr 又正在写 JSONL 时，宁可丢掉这行提示，也不让它把正文
+/// 变成非 JSON —— 提示是冗余信息（`layout` 的 `HOLES:` 行已经机读地
+/// 报告过同一件事），被污染的正文则会让下游直接失败。
+fn should_emit_diag(has_stderr : Bool, machine_output : Bool) -> Bool {
+  has_stderr || !machine_output
+}
+
+///|
+/// 诊断总闸：`main` 在跑命令前按上面的判据设定。
+let diag_enabled : Ref[Bool] = { val: true, }
+
+///|
+/// 这条命令行是不是在写机读正文。
+///
+/// 只有 `decode` 会产出机读记录：默认 `--format jsonl`，显式
+/// `--format csv` 也是机读，`--format table` 才是给人看的。`--json` 形态
+/// 一并算机读。其余子命令（`layout` / `verify` / `encode`）的正文是报告与
+/// 结论，丢掉诊断反而会少信息。
+fn machine_output_from_args(args : Array[String]) -> Bool {
+  let mut sub = ""
+  let mut format = "jsonl"
+  let mut i = 1
+  while i < args.length() {
+    let a = args[i]
+    if sub == "" && a.length() > 0 && a[0] != '-' {
+      sub = a
+    } else if a == "--json" {
+      return true
+    } else if a == "--format" && i + 1 < args.length() {
+      format = args[i + 1]
+      i = i + 1
+    } else if a.has_prefix("--format=") {
+      format = a[9:a.length()].to_owned()
+    }
+    i = i + 1
+  }
+  sub == "decode" && (format == "jsonl" || format == "csv")
+}
+
+///|
 /// 写一条诊断。生产路径就是 `eprintln`；测试通过 `diag_capture_begin()` 捕获。
 ///
 /// **这一行是本机制唯一测不到的地方**（变异实测，2026-11-29）：把 `None =>`
@@ -437,7 +499,7 @@ let diag_sink : Ref[Array[String]?] = { val: None, }
 fn diag(text : String) -> Unit {
   match diag_sink.val {
     Some(buf) => buf.push(text)
-    None => eprintln(text)
+    None => if diag_enabled.val { eprintln(text) }
   }
 }
 
@@ -1017,5 +1079,12 @@ fn main {
   // 主体在 `run_cli`；生产路径仍写 stdout / stderr，退出码原样交给 `@sys.exit`。
   // 注意 `diag` 之外的警告/错误**全部**已经把出口收敛到 `diag()`（CB-28），
   // 所以这里把 `warn` 绑到 `diag` 就够了，不会漏掉某条诊断。
+  //
+  // wasm-gc 没有独立 stderr（`eprintln` 落回 stdout）。写机读正文时把像素
+  // 关掉，否则 `decode > out.jsonl` 的文件第一行就是 `warning: ...`。
+  diag_enabled.val = should_emit_diag(
+    backend_has_stderr(),
+    machine_output_from_args(args),
+  )
   @sys.exit(run_cli(args, println, diag))
 }
