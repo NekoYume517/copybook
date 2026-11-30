@@ -326,8 +326,17 @@ fn demo_anchor(lines : Array[String]) -> Array[String] {
 /// （它们从仓根读）。这样写全部落进私有目录、仓根一个字节都不碰，读仍走
 /// 仓根相对路径、不用复制 `examples/*`，清理只需删私有目录本身。
 struct DemoReplayDir {
-  /// 相对仓根的私有目录路径（固定）
+  /// 相对仓根的私有目录路径（**写**目标 + 自造产物）
   path : String
+  /// 这次回放的**读基准**（`""` = 真实仓根）。
+  ///
+  /// CB-34d：哨兵判据需要在一个「与回放作用域重叠、但又不是真实仓根」的地方
+  /// 放用户文件。做法是建一个沙盒目录，把 `examples/*` 的只读输入复制进去，
+  /// 再把 `root` 指到那里 —— 于是回放读沙盒、写私有目录，
+  /// **真实仓根一个字节都不碰**；而若 `demo_rewrite_args` 哪天坏掉
+  /// （不再把写重定向到私有目录），写就会落到 `root` 这个沙盒上，
+  /// 哨兵立刻被撞坏 → 判据红。这样既有牙齿，又不拿真实文件当实验品。
+  root : String
 }
 
 ///|
@@ -349,7 +358,79 @@ fn demo_replay_dir_new() -> DemoReplayDir {
   @fs.create_dir(path) catch {
     _ => ()
   }
-  DemoReplayDir::{ path, }
+  DemoReplayDir::{ path, root: "", }
+}
+
+///|
+/// 沙盒目录：**替身仓根**，给哨兵判据用。
+///
+/// 里面放两样东西：
+///   * `examples/` 下的只读输入（复制自真实仓根 —— 它们很小，四个文件合计
+///     不到 20 KB；复制换来的是「回放全程不读真实仓根」）；
+///   * 判据自己的哨兵文件（由调用方写，**二进制**，不经过任何文本编解码）。
+///
+/// 回放时 `root` 指向它，`path` 仍是 `_build/copybook_demo_replay` ——
+/// 读写都在 `_build/` 下，真实仓根不参与。
+const DEMO_SANDBOX_DIR : String = "_build/copybook_demo_sandbox"
+
+///|
+/// 建（并清空）沙盒目录 + 复制只读输入。
+///
+/// 复制的输入清单是 `docs/DEMO.md` 里所有 `--copybook` / `--data` 指向的
+/// **真实存在**的文件：`examples/customer.cpy`、`examples/customer.dat`、
+/// `examples/order.cpy`、`examples/redefines.cpy`。
+/// `nope.cpy` 是 DEMO 故意引用的不存在文件（测错误路径），**不复制** ——
+/// 复制了反而会把「找不到文件」这条行为测没了。
+fn demo_sandbox_dir_new() -> DemoReplayDir {
+  let root = DEMO_SANDBOX_DIR
+  @fs.create_dir("_build") catch {
+    _ => ()
+  }
+  @fs.remove_dir(root) catch {
+    _ => ()
+  }
+  @fs.create_dir(root) catch {
+    _ => ()
+  }
+  @fs.create_dir("\{root}/examples") catch {
+    _ => ()
+  }
+  for
+    name in [
+      "examples/customer.cpy", "examples/customer.dat", "examples/order.cpy", "examples/redefines.cpy",
+    ] {
+    let bytes = @fs.read_file_to_bytes(name) catch {
+      _ => abort("sandbox: cannot read input \{name}")
+    }
+    @fs.write_bytes_to_file("\{root}/\{name}", bytes) catch {
+      _ => abort("sandbox: cannot copy input \{name}")
+    }
+  }
+  let path = DEMO_REPLAY_DIR
+  @fs.remove_dir(path) catch {
+    _ => ()
+  }
+  @fs.create_dir(path) catch {
+    _ => ()
+  }
+  DemoReplayDir::{ path, root, }
+}
+
+///|
+/// 沙盒里的文件路径（哨兵就写在这里，**字节级**读写，不经文本编解码）。
+fn demo_sandbox_file(d : DemoReplayDir, name : String) -> String {
+  "\{d.root}/\{name}"
+}
+
+///|
+/// 删掉沙盒与私有目录。两者都在 `_build/` 下，不碰仓根。
+fn demo_sandbox_cleanup(d : DemoReplayDir) -> Unit {
+  @fs.remove_dir(d.path) catch {
+    _ => ()
+  }
+  @fs.remove_dir(d.root) catch {
+    _ => ()
+  }
 }
 
 ///|
@@ -374,7 +455,8 @@ fn demo_dir_cleanup(d : DemoReplayDir) -> Unit {
 ///   * `--data <p>`：若文件名是回放自造的产物（`empty.dat` / `short.dat` /
 ///     `out.jsonl`），改指私有目录里 `demo_prepare` 造好的那份；其余
 ///     `--data examples/...` 是仓根只读输入，原样保留。
-///   * `--copybook <p>` 等其余：原样（从仓根读）。
+///   * `--copybook <p>` 等其余：**读**输入，按 `d.root` 加前缀
+///     （`root` 为空时就是原样走仓根）。
 fn demo_rewrite_args(d : DemoReplayDir, args : Array[String]) -> Array[String] {
   let out : Array[String] = []
   let mut i = 0
@@ -389,19 +471,34 @@ fn demo_rewrite_args(d : DemoReplayDir, args : Array[String]) -> Array[String] {
       i = i + 1
       let v = args[i]
       // 回放自造的输入文件（DEMO 里由 `> empty.dat` 之类产出）改指私有目录；
-      // 其余 `--data`（`examples/customer.dat`）是仓根只读输入，原样保留。
+      // 其余 `--data`（`examples/customer.dat`）是**只读输入**，按沙盒加前缀。
       let base = demo_basename(v)
       if base == "empty.dat" || base == "short.dat" || base == "out.jsonl" {
         out.push(demo_dir_file(d, base))
       } else {
-        out.push(v)
+        out.push(demo_read_path(d, v))
       }
-    } else {
-      // `--copybook` 等只读输入：原样
+      // `--copybook` 等只读输入：按沙盒加前缀
+    } else if a == "--copybook" && i + 1 < args.length() {
+      i = i + 1
+      out.push(demo_read_path(d, args[i]))
     }
     i = i + 1
   }
   out
+}
+
+///|
+/// 只读输入的实际路径：`root` 非空（沙盒模式）时加前缀，空则原样（真实仓根）。
+///
+/// 不存在于沙盒的文件（`nope.cpy`）**照样加前缀** —— 那正是 DEMO 要测的
+/// 「文件不存在」这条路径，前缀加不加都不存在，行为一致。
+fn demo_read_path(d : DemoReplayDir, p : String) -> String {
+  if d.root.length() == 0 {
+    p
+  } else {
+    "\{d.root}/\{p}"
+  }
 }
 
 ///|
@@ -489,7 +586,12 @@ fn demo_prepare(d : DemoReplayDir) -> Unit {
 /// 硬写别的名字，剥完仍然不等）。
 /// 换句话说：剥的是**目录**，文件名与全部措辞仍逐字节锁着。
 fn demo_strip_dir(d : DemoReplayDir, s : String) -> String {
-  s.replace(old="\{d.path}/", new="")
+  let a = s.replace(old="\{d.path}/", new="")
+  if d.root.length() == 0 {
+    a
+  } else {
+    a.replace(old="\{d.root}/", new="")
+  }
 }
 
 ///|
@@ -636,83 +738,89 @@ test "docs: DEMO 里删掉一个输出块会让块数断言红" {
 }
 
 ///|
-/// CB-34 的**哨兵判据**：回放**不许**删/改仓根已有的同名用户文件。
+/// CB-34 的**哨兵判据**：回放**不许**删/改"用户目录"里已有的同名文件。
 ///
-/// 上一版把 `out.jsonl` / `roundtrip.dat` / `empty.dat` / `short.dat` 直接
-/// 造在仓根再无条件 `remove_file`，于是 `moon test` 会把用户自己的同名文件
-/// 删掉（外部复测实测四个文件全没了）。这条判据把「回放前先在仓根放四个
-/// 带标记的同名文件，回放后它们必须原样还在」写成断言 —— 一旦回放又去碰
-/// 仓根，这里立刻红。
+/// ## 三轮才收口的历史（这条判据自己出过两次事，值得留着）
 ///
-/// 判据写的是**行为**（文件在不在、内容变没变），不是「用了哪个目录」这个
-/// 实现细节：换任何隔离方案，只要不碰仓根，它就绿。
-test "docs: DEMO 回放不删不覆盖仓根已有的同名用户文件（CB-34）" {
+/// 1. `b0e2b47` 的回放把产物造在**真实仓根**再无条件删 → 用户文件全没。
+/// 2. `e3ff5d5` 把回放隔离到 `_build/`，但**这条判据自己**为了占名字，
+///    在真实仓根覆盖再删除用户文件 → 同一形状，肇事者从回放换成了判据。
+/// 3. `7e36e77` 加了「备份 → 占用 → 恢复」，但备份/恢复走的是
+///    `read_file_to_string` / `write_string_to_file`（**UTF-8 文本**）——
+///    二进制用户文件被这一趟往返改坏：270 字节的 `roundtrip.dat` 变成 268/271，
+///    3 字节的 `E1 E2 E3` 变成一个 `?`。**纯文本 `out.jsonl` 没事**，
+///    所以只看 jsonl 的验证会漏。测试仍然全绿。
+///
+/// ## 现在这条判据的形态（CB-34d）
+///
+/// **完全不碰真实仓根**：建一个沙盒目录 `_build/copybook_demo_sandbox/`，
+/// 把 `examples/*` 的只读输入复制进去，让回放的**读基准**指向它（`d.root`），
+/// 哨兵也放在那里。
+///
+/// 而且哨兵是**字节**（不是 `String`）—— 里面故意塞入非 UTF-8 序列
+/// （`0xE1 0xE2 0xE3`、`0x00`、`0xFF`）。任何"把文件当文本读进来再写回去"
+/// 的实现都会在它上面翻车，这正是第 3 代踩到的那个坑。
+///
+/// 判据仍有牙齿：若 `demo_rewrite_args` 哪天不再把**写**重定向到私有目录，
+/// 写就会落到读基准（= 沙盒），哨兵立刻被撞坏 → 红。
+/// 只是这次的"实验品"是沙盒里的替身，而不是真实文件。
+test "docs: DEMO 回放不删不覆盖用户目录里已有的同名文件（CB-34）" {
   let text = @fs.read_file_to_string("docs/DEMO.md") catch { _ => "" }
   assert_true(text.length() > 0)
   let blocks = demo_parse_blocks(text)
   assert_eq(blocks.length(), DEMO_EXPECTED_BLOCKS)
 
-  // 在**仓根**放四个带唯一标记的同名文件 —— 模拟用户自己的文件。
-  let sentinels : Array[(String, String)] = [
-    ("out.jsonl", "USER-SENTINEL-out-jsonl-DO-NOT-TOUCH"),
-    ("roundtrip.dat", "USER-SENTINEL-roundtrip-DO-NOT-TOUCH"),
-    ("empty.dat", "USER-SENTINEL-empty-DO-NOT-TOUCH"),
-    ("short.dat", "USER-SENTINEL-short-DO-NOT-TOUCH"),
+  // 沙盒 = 替身仓根。读写都在 `_build/` 下，真实仓根不参与。
+  let d = demo_sandbox_dir_new()
+
+  // 四个哨兵，**字节级**，故意含非 UTF-8 与零字节。
+  let sentinels : Array[(String, Bytes)] = [
+    ("out.jsonl", b"{\"A\":\"AB\"}\n"),
+    (
+      "roundtrip.dat",
+      Bytes::from_array([
+        b'\x00', b'\xE1', b'\xE2', b'\xE3', b'\xFF', b'\xD9', b'\x00', b'\xC1', b'\xC2',
+        b'\xC3', b'\x40', b'\x80', b'\xFE',
+      ]),
+    ),
+    ("empty.dat", Bytes::from_array([b'\xE1', b'\xE2', b'\xE3'])),
+    ("short.dat", Bytes::from_array([b'\xFF', b'\x00', b'\xD9'])),
   ]
-  // **先备份**仓根原有内容（CB-34c）：这条测试为了测「回放不得碰用户文件」，
-  // 自己必须先占住这四个名字 —— 于是它自己也会覆盖、也会删。若仓根本来就有
-  // 同名文件（真实用户文件），不备份就等于**测试自己是新的破坏者**。
-  // 实测踩到过：隔离版回放已经不碰仓根了，但这条测试把用户的四个文件
-  // 覆盖成哨兵再删掉 —— `moon test` 全绿而文件没了，与原缺陷同一个形状，
-  // 只是肇事者从回放换成了判据本身。
-  let backups : Array[(String, String?)] = []
-  for pair in sentinels {
-    let (name, _) = pair
-    let prev = try {
-      if @fs.path_exists(name) {
-        Some(@fs.read_file_to_string(name))
-      } else {
-        None
-      }
-    } catch {
-      _ => None
-    }
-    backups.push((name, prev))
-  }
   for pair in sentinels {
     let (name, body) = pair
-    @fs.write_string_to_file(name, body) catch {
-      _ => fail("cannot create sentinel \{name}")
+    @fs.write_bytes_to_file(demo_sandbox_file(d, name), body) catch {
+      _ => abort("cannot create sentinel \{name}")
     }
   }
-  // 回放（隔离版）。无论成败，仓根哨兵都不该被动过。
-  let _ = demo_replay_isolated(blocks)
-  // 先**读回**再恢复再断言（CB-34b/c）：如果按「读回 → 断言 → 清理」写，
-  // 一旦断言 fail 就跳过恢复，哨兵留在仓根、用户文件也回不来 ——
-  // 那正是这条测试要防的那类越界副作用。所以把「恢复」提到断言之前：
-  // 读回结果先攥在手里，仓根立刻恢复原状，然后才用那些结果去 fail。
-  let survivors : Array[(String, String?)] = []
+  // 回放：**完整流程**（prepare + replay），与 `demo_replay_isolated` 一致。
+  // 只调裸 `demo_replay` 是不够的：`demo_prepare` 会把 `out.jsonl` / `short.dat`
+  // / `empty.dat` 重造到写目标里 —— 那正是「回放会写同名文件」的主要来源，
+  // 漏了它这条判据就是空转的（实测：只调 `demo_replay` 时，即便把写目标与
+  // 读基准设成同一个目录，哨兵也不会被撞，测试照样绿）。
+  demo_prepare(d)
+  let _ = demo_replay(d, blocks)
+  // 读回（字节），随后立刻清理沙盒，**然后**才断言 —— 顺序与 CB-34b 一致：
+  // 断言一旦 fail 就跳过它后面的一切，这里已经没有"需要恢复"的东西了
+  // （沙盒整个删掉即可），所以清理放在断言前才不会留下垃圾。
+  let survivors : Array[(String, Bytes?)] = []
   for pair in sentinels {
     let (name, _) = pair
-    let got = Some(@fs.read_file_to_string(name)) catch { _ => None }
+    let got = Some(@fs.read_file_to_bytes(demo_sandbox_file(d, name))) catch {
+      _ => None
+    }
     survivors.push((name, got))
   }
-  // 恢复仓根：原本有内容就写回那份内容，原本没有才删。
-  for pair in backups {
-    let (name, prev) = pair
-    match prev {
-      Some(text) => @fs.write_string_to_file(name, text) catch { _ => () }
-      None => @fs.remove_file(name) catch { _ => () }
-    }
-  }
-  // 现在断言：还在、内容一字不差。
+  demo_sandbox_cleanup(d)
+  // 断言：还在、字节一字不差。
   for i, pair in sentinels {
     let (name, body) = pair
     match survivors[i].1 {
-      None => fail("CB-34: replay DELETED the user's existing \{name}")
+      None => fail("CB-34: replay DELETED the sentinel \{name}")
       Some(got) =>
         if got != body {
-          fail("CB-34: replay OVERWROTE the user's existing \{name}")
+          fail(
+            "CB-34: replay MODIFIED the sentinel \{name} (\{body.length()} B -> \{got.length()} B). A ``text`` round-trip would do exactly this to non-UTF-8 bytes.",
+          )
         }
     }
   }
