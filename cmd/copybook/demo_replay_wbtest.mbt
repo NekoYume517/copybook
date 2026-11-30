@@ -659,6 +659,26 @@ test "docs: DEMO 回放不删不覆盖仓根已有的同名用户文件（CB-34�
     ("empty.dat", "USER-SENTINEL-empty-DO-NOT-TOUCH"),
     ("short.dat", "USER-SENTINEL-short-DO-NOT-TOUCH"),
   ]
+  // **先备份**仓根原有内容（CB-34c）：这条测试为了测「回放不得碰用户文件」，
+  // 自己必须先占住这四个名字 —— 于是它自己也会覆盖、也会删。若仓根本来就有
+  // 同名文件（真实用户文件），不备份就等于**测试自己是新的破坏者**。
+  // 实测踩到过：隔离版回放已经不碰仓根了，但这条测试把用户的四个文件
+  // 覆盖成哨兵再删掉 —— `moon test` 全绿而文件没了，与原缺陷同一个形状，
+  // 只是肇事者从回放换成了判据本身。
+  let backups : Array[(String, String?)] = []
+  for pair in sentinels {
+    let (name, _) = pair
+    let prev = try {
+      if @fs.path_exists(name) {
+        Some(@fs.read_file_to_string(name))
+      } else {
+        None
+      }
+    } catch {
+      _ => None
+    }
+    backups.push((name, prev))
+  }
   for pair in sentinels {
     let (name, body) = pair
     @fs.write_string_to_file(name, body) catch {
@@ -667,20 +687,22 @@ test "docs: DEMO 回放不删不覆盖仓根已有的同名用户文件（CB-34�
   }
   // 回放（隔离版）。无论成败，仓根哨兵都不该被动过。
   let _ = demo_replay_isolated(blocks)
-  // 先**读回**再清理再断言（CB-34b）：如果按「读回 → 断言 → 清理」写，
-  // 一旦断言 fail 就跳过清理，四个哨兵会留在仓根，让下一次 `git status`
-  // 变脏 —— 那正是这条测试要防的那类越界副作用。所以把「清理」提到断言之前：
-  // 读回结果先攥在手里，仓根立刻恢复干净，然后才用那些结果去 fail。
+  // 先**读回**再恢复再断言（CB-34b/c）：如果按「读回 → 断言 → 清理」写，
+  // 一旦断言 fail 就跳过恢复，哨兵留在仓根、用户文件也回不来 ——
+  // 那正是这条测试要防的那类越界副作用。所以把「恢复」提到断言之前：
+  // 读回结果先攥在手里，仓根立刻恢复原状，然后才用那些结果去 fail。
   let survivors : Array[(String, String?)] = []
   for pair in sentinels {
     let (name, _) = pair
     let got = Some(@fs.read_file_to_string(name)) catch { _ => None }
     survivors.push((name, got))
   }
-  // 这里之后仓根已无本测试创建的文件。
-  for pair in sentinels {
-    @fs.remove_file(pair.0) catch {
-      _ => ()
+  // 恢复仓根：原本有内容就写回那份内容，原本没有才删。
+  for pair in backups {
+    let (name, prev) = pair
+    match prev {
+      Some(text) => @fs.write_string_to_file(name, text) catch { _ => () }
+      None => @fs.remove_file(name) catch { _ => () }
     }
   }
   // 现在断言：还在、内容一字不差。
