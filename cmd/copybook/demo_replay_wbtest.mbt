@@ -291,17 +291,222 @@ fn demo_anchor(lines : Array[String]) -> Array[String] {
 }
 
 ///|
-/// 逐块回放：跑命令，比 stdout / 诊断 / 退出码。
+/// 回放用的**私有工作目录**（CB-34，2026-11-30 第二轮）。
+///
+/// ## 为什么必须隔离
+///
+/// 上一版把 `empty.dat` / `short.dat` / `out.jsonl` 直接造在**仓根**（相对
+/// 路径落到当前工作目录），再无条件 `remove_file` 掉 —— 于是 `moon test`
+/// 会**删掉/覆盖用户在仓根自己的同名文件**。外部复测实测：跑完测试通过，
+/// 但 `out.jsonl`、`roundtrip.dat`、`empty.dat`、`short.dat` 四个文件没了，
+/// 其中前两个是用户的。这是测试在越权改用户的工作区，必须根治。
+///
+/// ## 为什么是 `_build/copybook_demo_replay/`（固定路径）而不是系统临时目录
+///
+/// 1. `moonbitlang/x/fs` **没有** `mkdtemp` / `getcwd` 原语（只有
+///    `create_dir` / `remove_dir` / `is_dir` / `path_exists`），拼系统临时目录
+///    要么加依赖、要么读 `%TEMP%` 环境变量 —— 前者为一个名字不值，后者在
+///    wasm 后端下不保证有。
+/// 2. `_build/` 已被 `.gitignore` 忽略，放这里**天然不会污染 `git status`**，
+///    且是**固定路径**（可重现、CI 上可清理、不跨会话累积随机目录）——
+///    与 lincheck 的 `_build/lincheck_cli_test/` 同一套做法。
+/// 3. 固定路径 + 每次进来先 `remove_dir` 清空，同一次 `moon test` 里三个
+///    测试先后各跑一次也不会互相看到对方的残留。
+///
+/// ## 路径怎么回指仓根
+///
+/// `run_cli` 的实参里写的是 `docs/DEMO.md`、`examples/customer.cpy` 这种
+/// **仓根相对路径**，而 `@fs` 与 CLI 的读文件都是**相对当前工作目录**解析的
+/// （没有 cwd 参数，`@fs` 也没有 chdir）。所以**不能**真的把进程 cwd 切走
+/// （MoonBit 没有可靠的可重入 chdir，且会影响同进程其他测试）。
+///
+/// 做法是（方案 A）：把**要写**的实参值（`--out` / `--json`，以及 `--data`
+/// 指向回放自造产物的那两个）改写成 `_build/copybook_demo_replay/<name>`，
+/// 把**只读输入**（`--copybook examples/...`、`--data examples/...`）原样保留
+/// （它们从仓根读）。这样写全部落进私有目录、仓根一个字节都不碰，读仍走
+/// 仓根相对路径、不用复制 `examples/*`，清理只需删私有目录本身。
+struct DemoReplayDir {
+  /// 相对仓根的私有目录路径（固定）
+  path : String
+}
+
+///|
+/// 私有回放目录的固定相对路径。改这里要同步改 `demo_prepare` /
+/// `rewrite_args` 里对文件名的假设（它们都经由 `d.file(...)`，所以只改这一处）。
+const DEMO_REPLAY_DIR : String = "_build/copybook_demo_replay"
+
+///|
+/// 建/清空私有回放目录。`path_exists` 再 `create_dir`，不假设目录已存在
+/// （`_build` 可能被 `rm -rf` 过）；已存在则先删，防上次崩溃残留。
+fn demo_replay_dir_new() -> DemoReplayDir {
+  let path = DEMO_REPLAY_DIR
+  @fs.create_dir("_build") catch {
+    _ => ()
+  }
+  @fs.remove_dir(path) catch {
+    _ => ()
+  }
+  @fs.create_dir(path) catch {
+    _ => ()
+  }
+  DemoReplayDir::{ path, }
+}
+
+///|
+/// 把回放目录里的文件名拼成仓根相对路径（`_build/copybook_demo_replay/<name>`）。
+fn demo_dir_file(d : DemoReplayDir, name : String) -> String {
+  "\{d.path}/\{name}"
+}
+
+///|
+/// 删掉整个私有目录（含里面所有文件）。**只删这个目录**，绝不碰仓根。
+fn demo_dir_cleanup(d : DemoReplayDir) -> Unit {
+  @fs.remove_dir(d.path) catch {
+    _ => ()
+  }
+}
+
+///|
+/// 把一条 DEMO 命令的实参改写成「写进私有目录、读仍走仓根」。
+///
+/// 规则（只改**值**是路径的选项，且只改那些会**写**的）：
+///   * `--out <p>` / `--json <p>`：写目标 → 私有目录里的同名文件；
+///   * `--data <p>`：若文件名是回放自造的产物（`empty.dat` / `short.dat` /
+///     `out.jsonl`），改指私有目录里 `demo_prepare` 造好的那份；其余
+///     `--data examples/...` 是仓根只读输入，原样保留。
+///   * `--copybook <p>` 等其余：原样（从仓根读）。
+fn demo_rewrite_args(d : DemoReplayDir, args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    out.push(a)
+    if (a == "--out" || a == "--json") && i + 1 < args.length() {
+      // 写目标：改指私有目录里的同名文件
+      i = i + 1
+      out.push(demo_dir_file(d, demo_basename(args[i])))
+    } else if a == "--data" && i + 1 < args.length() {
+      i = i + 1
+      let v = args[i]
+      // 回放自造的输入文件（DEMO 里由 `> empty.dat` 之类产出）改指私有目录；
+      // 其余 `--data`（`examples/customer.dat`）是仓根只读输入，原样保留。
+      let base = demo_basename(v)
+      if base == "empty.dat" || base == "short.dat" || base == "out.jsonl" {
+        out.push(demo_dir_file(d, base))
+      } else {
+        out.push(v)
+      }
+    } else {
+      // `--copybook` 等只读输入：原样
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// 取路径的最后一段（不引入 `@path` 依赖，只为几个固定文件名）。
+fn demo_basename(p : String) -> String {
+  let cs = p.to_array()
+  let mut start = 0
+  for i = 0; i < cs.length(); i = i + 1 {
+    if cs[i] == '/' || cs[i] == '\\' {
+      start = i + 1
+    }
+  }
+  p[start:].to_owned()
+}
+
+///|
+/// 在私有目录里造出回放需要的产物文件（**全部落进 `d`，不碰仓根**）。
+///
+/// DEMO 第 5/7 节里 `empty.dat` / `short.dat` / `out.jsonl` 是**上一行命令
+/// 的产物**（shell 重定向 `> empty.dat`），而 shell 重定向不进 CLI 的实参表。
+/// 不补出它们，回放看到的是 `cannot read data file 'empty.dat'` —— 一条与
+/// 文档无关的差异。这里把它们造在私有目录，文件内容与 DEMO 说明一致。
+fn demo_prepare(d : DemoReplayDir) -> Unit {
+  // 0 字节：`> empty.dat` 之后 decode 看到的就是空文件
+  @fs.write_bytes_to_file(
+    demo_dir_file(d, "empty.dat"),
+    Bytes::make(0, b'\x00'),
+  ) catch {
+    _ => ()
+  }
+  // 20 字节：DEMO 说 "got 20"，内容无关紧要（只测长度），用 EBCDIC 'A'
+  let short : Array[Byte] = []
+  for i = 0; i < 20; i = i + 1 {
+    short.push(b'\xC1')
+  }
+  @fs.write_bytes_to_file(
+    demo_dir_file(d, "short.dat"),
+    Bytes::from_array(short),
+  ) catch {
+    _ => ()
+  }
+  // `encode --json out.jsonl` 的输入：由 decode 那一步在 shell 里产出。
+  // 这里直接跑同一条 decode 生成它（与 DEMO 第 5 节的命令逐字相同），
+  // 输出落到私有目录的 out.jsonl。
+  let outs : Array[String] = []
+  let prev = diag_capture_begin()
+  let _ = run_cli(
+    [
+      "cmd/copybook", "decode", "--copybook", "examples/customer.cpy", "--data",
+      "examples/customer.dat", "--format", "jsonl",
+    ],
+    s => outs.push(s),
+    _ => (),
+  )
+  let _ = diag_capture_end(prev)
+  if outs.length() > 0 {
+    @fs.write_string_to_file(demo_dir_file(d, "out.jsonl"), outs.join("")) catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+/// 把一行输出里的私有回放目录前缀剥掉，**之后**才与 DEMO 比对。
+///
+/// ## 为什么必须剥
+///
+/// 回放为了不碰仓根，把 `--out` / `--json` / 那两个自造 `--data` 的值改写成
+/// `_build/copybook_demo_replay/<name>`（见 `demo_rewrite_args`）。而 CLI 的
+/// 诊断会原样引用那个路径：
+///
+///     encoded 5 record(s), 270 bytes -> _build/copybook_demo_replay/roundtrip.dat
+///     decode: data file '_build/copybook_demo_replay/empty.dat' is empty (...)
+///
+/// 而 `docs/DEMO.md` 写的是裸文件名（`-> roundtrip.dat`、`'empty.dat'`）。
+/// 不剥就会报「diagnostics differ」，差异只在隔离目录这层**实现手段**上，
+/// 与文档承诺的行为无关。
+///
+/// ## 剥掉会不会让判据变松
+///
+/// 会松掉一部分，但松的正好是「文档**不该**承诺的那部分」：DEMO 从没写过
+/// 「输出路径必须是 `roundtrip.dat`（相对仓根）」。真正该锁的是「消息里引用
+/// 的是**用户传的那个 `--out` 值**」—— 而这一点在改写之后依然被逐字节比对
+/// （因为前缀剥掉后剩下的 `roundtrip.dat` 就是 DEMO 里的那个名字，若 CLI 改成
+/// 硬写别的名字，剥完仍然不等）。
+/// 换句话说：剥的是**目录**，文件名与全部措辞仍逐字节锁着。
+fn demo_strip_dir(d : DemoReplayDir, s : String) -> String {
+  s.replace(old="\{d.path}/", new="")
+}
+
+///|
+/// 逐块回放：跑命令，比 stdout / 诊断 / 退出码。所有**写**都落进 `d`。
 ///
 /// 返回 (回放块数, 失败描述列表)。**两者都返回**：调用方必须自己断言块数，
 /// 这样「块被删光」与「块都通过」不可区分 —— 判据才能证伪。
-fn demo_replay(blocks : Array[DemoBlock]) -> (Int32, Array[String]) {
+fn demo_replay(
+  d : DemoReplayDir,
+  blocks : Array[DemoBlock],
+) -> (Int32, Array[String]) {
   let failures : Array[String] = []
   let mut played = 0
   for b in blocks {
     let outs : Array[String] = []
     let prev = diag_capture_begin()
-    let code = run_cli(b.args, s => outs.push(s), _ => ())
+    let code = run_cli(demo_rewrite_args(d, b.args), s => outs.push(s), _ => ())
     let diags = diag_capture_end(prev)
     played = played + 1
     // 1. 退出码
@@ -315,7 +520,9 @@ fn demo_replay(blocks : Array[DemoBlock]) -> (Int32, Array[String]) {
     // 2. stdout 逐字节
     if b.stdout_expected.length() > 0 {
       let want_text = b.stdout_expected.join("\n")
-      let got_text = outs.map(fn(s) { s.trim_end(chars="\n") }).join("\n")
+      let got_text = outs
+        .map(fn(s) { demo_strip_dir(d, s).trim_end(chars="\n") })
+        .join("\n")
       if want_text != got_text {
         failures.push(
           "\{b.label}: stdout differs\n--- expected ---\n\{want_text}\n--- actual ---\n\{got_text}",
@@ -325,7 +532,9 @@ fn demo_replay(blocks : Array[DemoBlock]) -> (Int32, Array[String]) {
     // 3. 诊断逐字节
     if b.stderr_expected.length() > 0 {
       let want_text = b.stderr_expected.join("\n")
-      let got_text = diags.map(fn(s) { s.trim_end(chars="\n") }).join("\n")
+      let got_text = diags
+        .map(fn(s) { demo_strip_dir(d, s).trim_end(chars="\n") })
+        .join("\n")
       if want_text != got_text {
         failures.push(
           "\{b.label}: diagnostics differ\n--- expected ---\n\{want_text}\n--- actual ---\n\{got_text}",
@@ -337,74 +546,19 @@ fn demo_replay(blocks : Array[DemoBlock]) -> (Int32, Array[String]) {
 }
 
 ///|
-/// 回放**之前**要准备的东西 —— 目前只有一件事：让重定向目标真的存在。
+/// 一次**隔离**的回放：建私有目录 → 造产物 → 回放 → 清目录。
 ///
-/// DEMO 第 7 节写着
-///
-///     moon run cmd/copybook -- decode … --data empty.dat
-///     # → decode: data file 'empty.dat' is empty (expected 54-byte records)
-///
-/// 这里的 `empty.dat` / `short.dat` 是**上一行命令的产物**（`> empty.dat`），
-/// 而 shell 重定向不进 CLI 的实参表。不补出这两个文件，回放看到的是
-/// `cannot read data file 'empty.dat'` —— 一条**与文档无关**的差异。
-/// 所以这里显式造出它们，文件内容与 DEMO 的说明完全一致
-/// （0 字节 / 20 字节），失败时清掉，不污染工作区。
-fn demo_prepare_redirect_targets() -> Array[String] {
-  let created : Array[String] = []
-  // 0 字节：`> empty.dat` 之后 decode 看到的就是空文件
-  try {
-    @fs.write_bytes_to_file("empty.dat", Bytes::make(0, b'\x00'))
-    created.push("empty.dat")
-  } catch {
-    _ => ()
-  }
-  // 20 字节：DEMO 说 "got 20"，内容无关紧要（只测长度），用 EBCDIC 'A'
-  let short : Array[Byte] = []
-  for i = 0; i < 20; i = i + 1 {
-    short.push(b'\xC1')
-  }
-  try {
-    @fs.write_bytes_to_file("short.dat", Bytes::from_array(short))
-    created.push("short.dat")
-  } catch {
-    _ => ()
-  }
-  // `encode --json out.jsonl` 的输入：由 decode 那一步在 shell 里产出。
-  // 这里直接跑同一条 decode 生成它（与 DEMO 第 5 节的命令逐字相同）——
-  // 否则这条 encode 永远只报 `cannot read json file 'out.jsonl'`。
-  let outs : Array[String] = []
-  let prev = diag_capture_begin()
-  let _ = run_cli(
-    [
-      "cmd/copybook", "decode", "--copybook", "examples/customer.cpy", "--data",
-      "examples/customer.dat", "--format", "jsonl",
-    ],
-    s => outs.push(s),
-    _ => (),
-  )
-  let _ = diag_capture_end(prev)
-  if outs.length() > 0 {
-    try {
-      @fs.write_string_to_file("out.jsonl", outs.join(""))
-      created.push("out.jsonl")
-    } catch {
-      _ => ()
-    }
-  }
-  // `encode` 那一块自己会写出 `roundtrip.dat`（DEMO 第 5 节那两条命令里
-  // 第二条的 `--out`）。它不在「回放前要准备」之列，但**回放结束后必须清掉**，
-  // 否则每跑一次 `moon test` 就往工作区丢一个未跟踪文件 —— 实测第一版漏了。
-  created.push("roundtrip.dat")
-  created
-}
-
-///|
-fn demo_cleanup(paths : Array[String]) -> Unit {
-  for p in paths {
-    @fs.remove_file(p) catch {
-      _ => ()
-    }
-  }
+/// 清理放在**回放之后无条件执行**（`demo_replay` 与 `demo_prepare` 都不 raise：
+/// 它们内部对每个 `@fs` 调用都 `catch` 掉了，`run_cli` 也不向调用方抛），
+/// 所以这里不需要 try/finally 的异常路径；即便将来 `run_cli` 变成会抛，
+/// 也只需在调用点包一层 `catch { e => demo_dir_cleanup(d); raise e }`。
+/// 仓根一个字节都不碰 —— 所有写都在 `d` 里，清理只删 `d` 本身。
+fn demo_replay_isolated(blocks : Array[DemoBlock]) -> (Int32, Array[String]) {
+  let d = demo_replay_dir_new()
+  demo_prepare(d)
+  let r = demo_replay(d, blocks)
+  demo_dir_cleanup(d)
+  r
 }
 
 ///|
@@ -426,9 +580,8 @@ test "docs: DEMO.md 的每一个 CLI 输出块都被逐字节回放过（且块�
   let blocks = demo_parse_blocks(text)
   // 解析器自身的哨兵：真读到了 11 块才算这轮比对有意义
   assert_eq(blocks.length(), DEMO_EXPECTED_BLOCKS)
-  let created = demo_prepare_redirect_targets()
-  let (played, failures) = demo_replay(blocks)
-  demo_cleanup(created)
+  // 全部写进 `_build/copybook_demo_replay/`，仓根一个字节都不碰（CB-34）
+  let (played, failures) = demo_replay_isolated(blocks)
   assert_eq(played, DEMO_EXPECTED_BLOCKS)
   if failures.length() > 0 {
     fail(failures.join("\n\n"))
@@ -446,7 +599,7 @@ test "docs: DEMO 回放锁能证伪 —— 改一个字节必须红" {
   assert_true(tampered != text)
   let blocks = demo_parse_blocks(tampered)
   assert_eq(blocks.length(), DEMO_EXPECTED_BLOCKS)
-  let (played, failures) = demo_replay(blocks)
+  let (played, failures) = demo_replay_isolated(blocks)
   assert_eq(played, DEMO_EXPECTED_BLOCKS)
   assert_true(failures.length() > 0)
   assert_true(failures[0].contains("LENGTH: 55 bytes"))
@@ -480,6 +633,67 @@ test "docs: DEMO 里删掉一个输出块会让块数断言红" {
   assert_true(dropped)
   let blocks = demo_parse_blocks(keep.join("\n"))
   assert_true(blocks.length() < DEMO_EXPECTED_BLOCKS)
+}
+
+///|
+/// CB-34 的**哨兵判据**：回放**不许**删/改仓根已有的同名用户文件。
+///
+/// 上一版把 `out.jsonl` / `roundtrip.dat` / `empty.dat` / `short.dat` 直接
+/// 造在仓根再无条件 `remove_file`，于是 `moon test` 会把用户自己的同名文件
+/// 删掉（外部复测实测四个文件全没了）。这条判据把「回放前先在仓根放四个
+/// 带标记的同名文件，回放后它们必须原样还在」写成断言 —— 一旦回放又去碰
+/// 仓根，这里立刻红。
+///
+/// 判据写的是**行为**（文件在不在、内容变没变），不是「用了哪个目录」这个
+/// 实现细节：换任何隔离方案，只要不碰仓根，它就绿。
+test "docs: DEMO 回放不删不覆盖仓根已有的同名用户文件（CB-34）" {
+  let text = @fs.read_file_to_string("docs/DEMO.md") catch { _ => "" }
+  assert_true(text.length() > 0)
+  let blocks = demo_parse_blocks(text)
+  assert_eq(blocks.length(), DEMO_EXPECTED_BLOCKS)
+
+  // 在**仓根**放四个带唯一标记的同名文件 —— 模拟用户自己的文件。
+  let sentinels : Array[(String, String)] = [
+    ("out.jsonl", "USER-SENTINEL-out-jsonl-DO-NOT-TOUCH"),
+    ("roundtrip.dat", "USER-SENTINEL-roundtrip-DO-NOT-TOUCH"),
+    ("empty.dat", "USER-SENTINEL-empty-DO-NOT-TOUCH"),
+    ("short.dat", "USER-SENTINEL-short-DO-NOT-TOUCH"),
+  ]
+  for pair in sentinels {
+    let (name, body) = pair
+    @fs.write_string_to_file(name, body) catch {
+      _ => fail("cannot create sentinel \{name}")
+    }
+  }
+  // 回放（隔离版）。无论成败，仓根哨兵都不该被动过。
+  let _ = demo_replay_isolated(blocks)
+  // 先**读回**再清理再断言（CB-34b）：如果按「读回 → 断言 → 清理」写，
+  // 一旦断言 fail 就跳过清理，四个哨兵会留在仓根，让下一次 `git status`
+  // 变脏 —— 那正是这条测试要防的那类越界副作用。所以把「清理」提到断言之前：
+  // 读回结果先攥在手里，仓根立刻恢复干净，然后才用那些结果去 fail。
+  let survivors : Array[(String, String?)] = []
+  for pair in sentinels {
+    let (name, _) = pair
+    let got = Some(@fs.read_file_to_string(name)) catch { _ => None }
+    survivors.push((name, got))
+  }
+  // 这里之后仓根已无本测试创建的文件。
+  for pair in sentinels {
+    @fs.remove_file(pair.0) catch {
+      _ => ()
+    }
+  }
+  // 现在断言：还在、内容一字不差。
+  for i, pair in sentinels {
+    let (name, body) = pair
+    match survivors[i].1 {
+      None => fail("CB-34: replay DELETED the user's existing \{name}")
+      Some(got) =>
+        if got != body {
+          fail("CB-34: replay OVERWROTE the user's existing \{name}")
+        }
+    }
+  }
 }
 
 ///|
