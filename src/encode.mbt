@@ -2125,7 +2125,17 @@ pub fn encode_record(
                 )
               }
               let current = filler_gaps(layout, Some(values))
-              if !filler_snapshot_complete(layout, spec, current) {
+              // **空几何是「显式未赋值」，不是「被截断的几何」**（CB-20-3，
+              // 2026-11-28）：API.md §6 的判据表明确把
+              // `"__filler_gap":[]` + `"__filler_hex":""` 列为「正常编码，
+              // 那几字节写成未赋值存储 0x40」，与 `"__tail_gap":[]` 同权。
+              // 但 `filler_snapshot_complete` 把「一个静态 FILLER 洞都不覆盖」
+              // 一律当成截断，于是这条**唯一能表达「未赋值 0x40」的写法**在
+              // FILLER 洞上被拒（尾部洞却放行）——同一份文档、两条相反的
+              // 结论。空 spec 是调用方**声明**「这里确实没有原始字节」，
+              // 与「非空 spec 但漏了某个洞」语义不同：后者仍然报错。
+              if spec.length() > 0 &&
+                !filler_snapshot_complete(layout, spec, current) {
                 return Err(
                   InvalidBypass(
                     "__filler_gap omits a static FILLER/layout gap: those bytes have no source, so this row is REFUSED instead of being patched with 0x40",
