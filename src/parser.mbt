@@ -658,6 +658,44 @@ fn build_children(
       }
       None => None
     }
+    // **无 PIC、无子项的 COMP / COMP-3 是零宽度项**（CB-46，2026-12-03
+    // 第四十三轮审计）。这两个 USAGE 的字节宽度**完全由 PIC 位数决定**
+    // （COMP-3 = `ceil((digits+1)/2)`；COMP 按位数取 2/4/8），没有 PIC 就
+    // 没有宽度可言。旧实现让它一路变成 `pic == None` 且 `children == []`
+    // 的组项：不进 leaves、不占字节、不报错。
+    //
+    //     01 R.
+    //        05 A PIC X(1).
+    //        05 B COMP-3.
+    //        05 C PIC X(1).
+    //
+    //     layout  -> LENGTH 2、只有 A 和 C，exit 0，stderr 零字节
+    //     decode  -> 从偏移 1 读 C，那是真实记录里 B 的字节
+    //
+    // 危害不在「少了一个字段」，而在于**它后面每个字段的偏移都错**，而
+    // verify 按这份错布局自洽往返、照旧报 byte-identical。与 CB-19-2
+    // （裸 COMP-1/COMP-2 曾被当空组丢弃）同族：区别是 COMP-1/2 的宽度与
+    // 位数无关、能安全合成 PIC，这两个不能 —— 所以取**显式拒绝**，
+    // 既不静默丢字段，也不去猜一个方言相关的默认位数。
+    //
+    // 判据必须在**建树之后**：`05 G USAGE COMP-3. 10 X PIC 9(3).` 是合法的
+    // 组级继承（`review_test.mbt` / `group_clause_reject_test.mbt` 已锁定），
+    // 有子项时 USAGE 是继承源，不是宽度声明。
+    if kids.length() == 0 && e.pic is None {
+      match e.group_usage {
+        Some(u) =>
+          match u {
+            Comp | Comp3 =>
+              raise SyntaxError(
+                e.line,
+                1,
+                "项 '\{e.name}' 声明了 \{u.name()} 但没有 PIC 子句、也没有下级项：\{u.name()} 的字节宽度由 PIC 的位数决定（COMP-3 是 ceil((位数+1)/2)，COMP 按位数取 2/4/8），没有 PIC 就没有宽度可言。补上 PIC（如 PIC 9(5)），或删掉这条声明（只有 COMP-1 / COMP-2 可以不写 PIC，其宽度固定为 4 / 8）",
+              )
+            _ => ()
+          }
+        None => ()
+      }
+    }
     out.push({
       level: e.level,
       name: e.name,
@@ -718,6 +756,10 @@ fn parse_entry_clauses(
   let mut value_literal : String? = None
   // 显式写的 USAGE；None 表示没写（由 PIC 子句自带或默认 Display）
   let mut explicit_usage : Usage? = None
+  // USAGE 子句的位置（CB-46 的报错定位用）。与 pic_line 同一手法：本地记下
+  // 唯一需要的那组位置，不往下传参数。
+  let mut usage_line = 0
+  let mut usage_col = 0
   let mut sign_separate = false
   // SIGN SEPARATE 的位置；默认 TRAILING（COBOL 默认对带符号数值是 TRAILING）
   let mut sign_leading = false
@@ -764,6 +806,8 @@ fn parse_entry_clauses(
 
     // ---- USAGE [IS] ... ----
     if p.at_keyword("USAGE") {
+      usage_line = tok.line
+      usage_col = tok.column
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       explicit_usage = Some(parse_usage_word(p))
@@ -775,6 +819,8 @@ fn parse_entry_clauses(
       Keyword(w) =>
         match usage_from_word(w) {
           Some(u) => {
+            usage_line = tok.line
+            usage_col = tok.column
             let _ = p.advance()
             explicit_usage = Some(u)
             continue
@@ -1108,7 +1154,12 @@ fn parse_entry_clauses(
             },
           })
         }
-        _ => None
+        // `COMP` / `COMP-3` 没有 PIC 时**不能在这里判**：组级 USAGE 是合法的
+        // 继承源（`05 G USAGE COMP-3.` 下面挂 `10 X PIC 9(3).`，子项继承
+        // 那个 USAGE），只有真的没有子项的**叶子**才无宽度可言。判据因此放
+        // 在建树之后，见 `reject_picless_comp_leaf`（CB-46）。
+        Some(_) => None
+        None => None
       }
   }
 
@@ -1522,7 +1573,27 @@ pub fn parse_pic_clause(
         }
         signed = true
       }
-      'V' => after_point = true
+      'V' => {
+        // 一个小数点只能有一个（CB-47，2026-12-03 审计）。
+        //
+        // 修前实测：`PIC 9VV9` 被静默接受成 `9(1)V9`（LENGTH 2），第二个 V
+        // 无声消失；同族还有 `9V99V9` / `S9VV9` / `9(2)VV9`。`VV` 没有对应的
+        // COBOL 语义 —— 两个小数点之间没有数字位，第二个 V 想让小数点落在哪
+        // 是调用方没写的东西。静默取第一个等于替它猜一个布局，之后每个字段
+        // 偏移都可能错，而 `verify` 按猜出来的布局自洽往返、报 byte-identical。
+        //
+        // **不能顺手收紧的**：`PIC V99`（`parser_test.mbt:75` 锁着
+        // `NUMERIC/0/2/-`）是合法的「纯小数」，整数位为 0 但只有一个 V。
+        // 所以判据是**个数**，不是「整数位是不是 0」。
+        if after_point {
+          raise SyntaxError(
+            line,
+            column,
+            "PIC '\{text}' 里有多个小数点：一个 PIC 只能有一个 V（隐含小数点），第二个 V 之前没有数字位，无法确定小数点位置",
+          )
+        }
+        after_point = true
+      }
       '9' => {
         if first_digit < 0 {
           first_digit = i
@@ -1681,10 +1752,30 @@ fn parse_edited(
           column,
           "numeric-edited PIC '\{text}' 不允许 S：numeric-edited 的符号集是 B P V Z 9 0 / , . + - CR DB * cs（符号由 + / - / CR / DB 表达）；S 只能用在 numeric 项（9/P/S/V）上",
         )
-      'V' => after_point = true
+      'V' => {
+        // 同 CB-47：numeric-edited 里的 V 也是隐含小数点，只能有一个。
+        // `.` 那一条走下面同一个判据，所以 `9V.9` / `9.V9` / `9.9.9` 一并拒绝。
+        if after_point {
+          raise SyntaxError(
+            line,
+            column,
+            "PIC '\{text}' 里有多个小数点：numeric-edited 只能有一个 V 或 .（第二个之前没有数字位，无法确定小数点位置）",
+          )
+        }
+        after_point = true
+      }
       // 编辑型里的 `.` 是**真实的**小数点（占一个存储位），
       // 它同时是整数位与小数位的分界。
-      '.' => after_point = true
+      '.' => {
+        if after_point {
+          raise SyntaxError(
+            line,
+            column,
+            "PIC '\{text}' 里有多个小数点：numeric-edited 只能有一个 V 或 .（第二个之前没有数字位，无法确定小数点位置）",
+          )
+        }
+        after_point = true
+      }
       '9' | 'Z' | '*' | '0' =>
         if after_point {
           frac_digits = frac_digits + 1

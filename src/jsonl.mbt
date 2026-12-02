@@ -39,6 +39,20 @@ fn field_accepts_nibbles(field : FieldLayout) -> Bool {
 ///   - `Json::Number` 带 `repr`（`render_jsonl` 写出的原文）→ 直接当十进制串
 ///   - `Json::Number` 无 `repr`（手写 JSON，如 `42`）→ 用 Double 的字符串形式
 ///
+/// **`repr` 必须由解析器保留下来**（CB-44，2026-12-03 第四十三轮审计）：
+/// core/json 的 `preserve_number_repr` 默认 `false`，只在数值超出 double 的
+/// 精确整数范围（2^53）时才顺手带一份原文。于是带小数点的 16 位以上十进制
+/// —— `S9(8)V9(9)` 写出的 `60131688.376183908` —— 解析后 `repr` 是 `None`，
+/// 下面的 `None => format_json_number(d)` 分支只能拿 double 重新渲染，
+/// **换出一串不同的数字**；encode 按新数字写字节，`decode → JSONL → encode`
+/// 的逐字节往返在合法的 17/18 位 PIC 上静默失效（exit 0、零提示），而
+/// `verify`（内存路径）照旧报 `byte-identical roundtrip`。
+///
+/// 这正是 `render_jsonl` 侧已经做对、解析侧漏掉的一半：`cell_to_json` 用
+/// `Decimal::to_string()` 写出精确原文（`Json::number(repr=)`），解析时必须
+/// 原样拿回那串文本，而不是经 double 中转。`preserve_number_repr=true` 让
+/// core/json 对**每个**数字都保留源文本，语义与写入侧对称。
+///
 /// 其他值：
 ///   - `String` → Text（数值字段在 encode 层会被解析成 Decimal；
 ///     但 `"Infinity"` / `"-Infinity"` / `"NaN"` 是 render_jsonl 为
@@ -50,7 +64,7 @@ pub fn parse_jsonl_row(
   layout : RecordLayout,
   line : String,
 ) -> Result[Map[String, CellValue], String] {
-  let parsed = try @json.parse(line) catch {
+  let parsed = try @json.parse(line, preserve_number_repr=true) catch {
     _ => return Err("invalid JSON")
   } noraise {
     v => v
@@ -274,8 +288,20 @@ pub fn parse_jsonl_row(
               out[field.path] = Text(s)
             }
           Some(Json::Number(d, repr~)) => {
+            // **原文优先，但不能收窄既有输入**（CB-44 配套）：解析器现在对
+            // 每个数字都带 `repr`，于是指数写法（`1e7` / `1.5E+2`）也拿到
+            // 原文。指数不是 COBOL 十进制字面量（`parse_decimal_text` 只认
+            // `-?\d+(\.\d+)?`），直接当文本会把它从"可用"变成"encode 报
+            // invalid numeric"——修复一个静默损坏，不能顺手打掉一条既有
+            // 能力。判据因此是「这段原文是不是一个能解析的十进制字面量」：
+            // 是就用它（无损，正是 `Decimal::to_string` 写出的形态），
+            // 不是就回落到旧行为（double → `format_json_number`）。
             let text = match repr {
-              Some(r) => r
+              Some(r) =>
+                match parse_decimal_text(r) {
+                  Some(_) => r
+                  None => format_json_number(d)
+                }
               None => format_json_number(d)
             }
             out[field.path] = Text(text)

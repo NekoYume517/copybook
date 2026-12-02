@@ -1615,6 +1615,20 @@ fn gap_spec_ranges(spec : String) -> Array[(Int32, Int32)]? {
 }
 
 ///|
+/// 区间数组 → `"3:4;5:6"`（`gap_spec_ranges` 的逆；诊断文案用）。
+fn gap_ranges_to_spec(spec : Array[(Int32, Int32)]) -> String {
+  let parts : Array[String] = []
+  for (s, e) in spec {
+    parts.push("\{s}:\{e}")
+  }
+  if parts.length() == 0 {
+    "(none)"
+  } else {
+    parts.join(";")
+  }
+}
+
+///|
 /// `spec` 里每个区间是否都完整落在 `sup`（「全视图不写」时的超集空洞）内。
 ///
 /// 几何旁路只允许回填**尾部/中部空洞超集**里的字节：手写一个落在主视图区
@@ -1682,20 +1696,77 @@ fn gap_spec_canonical(spec : Array[(Int32, Int32)]) -> Bool {
 }
 
 ///|
-/// 尾部空洞恒为记录的**单个**后缀区间：`[max(写者结束), byte_length)`。
+/// 几何是否**极大**：相邻区间不得首尾相接。
 ///
-/// 尾部区间 `[主视图结束, byte_length)` 里写字节的只有重定义视图，而视图
-/// 都从自己目标的起点开始（即只覆盖该区间的前缀），所以空洞恒等于
-/// `[max(写者结束), byte_length)` —— **恰好一个**、结束于记录末尾的区间。
-/// 几何不满足这两条就不可能是 decode 的输出：
+/// `complement_gaps` 产出的恒为极大不相交区间，所以 `[[6,7],[7,10]]` 这种
+/// 「拆开的连续区间」不可能是 decode 的输出（2026-11-15 审计）。它与
+/// `[[6,10]]` 语义等价，接受它不会丢字节，但拒绝它能保住「几何 = decode
+/// 输出形状」这条可判定的性质，代价是手写方要合并一下区间。
+fn gap_spec_maximal(spec : Array[(Int32, Int32)]) -> Bool {
+  let mut prev_end = -1
+  let mut first = true
+  for (s, e) in spec {
+    if !first && s <= prev_end {
+      return false
+    }
+    prev_end = e
+    first = false
+  }
+  true
+}
+
+///|
+/// 尾部几何是否**恰好等于当前空洞集**（CB-45，2026-12-03 第四十三轮审计）。
+///
+/// 这条是「恰好一个后缀区间」判据的补充，不是替代。原判据的前提
+/// 「decode 的尾部空洞恒为单个后缀区间」是**错的**：当 `OCCURS` 写在
+/// REDEFINES 项**自身**上时（parser 接受，见
+/// `field_will_write_mirror_wbtest.mbt`），视图的第 k 个元素覆盖
+/// `[target + (k-1)*elem, ...)`，元素之间留下主视图没覆盖的缝隙 ——
+///
+///     05 M PIC X(1) OCCURS 2 TIMES.
+///     05 V REDEFINES M OCCURS 3 TIMES.
+///        10 A PIC X(1).
+///        10 B PIC 9(1).
+///
+/// 6 字节记录的尾部空洞就是 `[[3,4],[5,6]]`，**两个**区间。旧判据把
+/// decode 自己的输出判成非法，`decode → JSONL → encode` 在 parser 接受的
+/// copybook 上直接不可用（encode exit 1），而 `verify` 报 OK。
+///
+/// 判据只放行**与当前空洞集逐段相等**的几何。这与 B3 的结论不冲突：
+/// B3 要拦的是「几何漏掉当前空洞里的某个字节」（`[[6,7],[8,10]]` 漏掉 7，
+/// restore 时被静默填成 0x40）。相等时每个空洞字节都有载体，漏不掉。
+///
+/// 为什么不做「几何 ⊆ 当前空洞」这种更宽松的判据：`jsonl_tail_gap_declared_tolerance_test`
+/// （C7）已经声明「几何比当前空洞短 = 某个视图刚被置 Null」，那条路径要
+/// 保留（单区间形态由 `tail_spec_reaches_record_end` 放行）。但同一个缺口
+/// 在**多区间**形态下正是 B3 要拒的中洞攻击 —— 两条判据在可见信息里同形，
+/// 所以只放行与 decode 输出逐段相等的那一种。
+fn tail_spec_equals_current(
+  spec : Array[(Int32, Int32)],
+  current : Array[(Int32, Int32)],
+) -> Bool {
+  if spec.length() != current.length() {
+    return false
+  }
+  for i = 0; i < spec.length(); i = i + 1 {
+    if spec[i] != current[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// 尾部空洞的**单区间**形态：`[max(写者结束), byte_length)`。
+///
+/// 这是绝大多数布局的形态，也是 B1 的合法编辑（尾部收缩 / 前缀扩张）能
+/// 产出的形态。几何不满足它就继续走 `tail_spec_equals_current`（CB-45）。
 ///   - 不结束于记录末尾 ⇒ 把快照与几何一起截断后，剩下的空洞会被静默
 ///     填成 0x40，而 B1 之前这种形态是报 `__tail_hex must be exactly N`
 ///     的（2026-11-13 审计）；
-///   - **多于一个区间** ⇒ 即使升序、不相交、逐段都落在超集内，段与段之间
-///     的「中洞」（或本应由某一段覆盖的空隙）不在快照里，restore 时被
-///     静默填成 0x40（2026-11-15 审计：`[[6,7],[8,10]]` 三条既有判据全绿，
-///     第 7 字节被静默改成空格）。合法编辑只会让空洞从左端收缩，同样
-///     不会产出多区间几何。
+///   - **多于一个区间** ⇒ 见 `tail_spec_equals_current`（2026-11-15 B3 审计
+///     的原始理由成立，只是不再覆盖「与当前空洞集相等」这一种）。
 fn tail_spec_reaches_record_end(
   spec : Array[(Int32, Int32)],
   byte_length : Int32,
@@ -1705,7 +1776,7 @@ fn tail_spec_reaches_record_end(
     // 声明「这段确实没有快照」，于是没有需要校验的后缀区间。
     // 没有这一支，那条显式路径不可达，「未赋值存储 0x40」就没有语法能表达。
     0 => true
-    // 恰好一个区间且结束于记录末尾（见上：decode 的输出形状）。
+    // 恰好一个区间且结束于记录末尾（见上：decode 的常见输出形状）。
     1 =>
       match spec[0] {
         (_, e) => e == byte_length
@@ -2013,10 +2084,19 @@ pub fn encode_record(
                   ),
                 )
               }
-              if !tail_spec_reaches_record_end(spec, layout.byte_length) {
+              if !gap_spec_maximal(spec) {
                 return Err(
                   InvalidBypass(
-                    "__tail_gap must be a single interval ending at the record end (offset \{layout.byte_length}): the tail gap of a record is always one suffix interval [max(writer end), record length]",
+                    "__tail_gap intervals must be maximal: adjacent intervals are never split by decode (merge [s,e) and [e,t) into [s,t))",
+                  ),
+                )
+              }
+              let current_tail = primary_tail_gaps(layout, Some(values))
+              if !tail_spec_reaches_record_end(spec, layout.byte_length) &&
+                !tail_spec_equals_current(spec, current_tail) {
+                return Err(
+                  InvalidBypass(
+                    "__tail_gap must be either a single interval ending at the record end (offset \{layout.byte_length}) or exactly the current tail gap(s) \{gap_ranges_to_spec(current_tail)}: any other geometry omits a byte of a real hole (silently patched to 0x40) or spans a written byte, so it is never a decode output",
                   ),
                 )
               }
