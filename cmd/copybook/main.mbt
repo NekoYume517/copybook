@@ -445,27 +445,71 @@ fn backend_has_stderr() -> Bool {
 }
 
 ///|
-/// 一条诊断该不该真的写出去。
+/// 一条提示该不该真的写出去（**只对提示生效**）。
 ///
 /// 判据只有两条：后端能不能分开两条流、这条命令的正文是不是机读产物。
 /// 没有独立 stderr 又正在写 JSONL 时，宁可丢掉这行提示，也不让它把正文
 /// 变成非 JSON —— 提示是冗余信息（`layout` 的 `HOLES:` 行已经机读地
 /// 报告过同一件事），被污染的正文则会让下游直接失败。
+///
+/// **错误与结论不走这条判据**（CB-41）：见 `should_emit_diag_kind`。
 fn should_emit_diag(has_stderr : Bool, machine_output : Bool) -> Bool {
   has_stderr || !machine_output
 }
 
 ///|
-/// 诊断总闸：`main` 在跑命令前按上面的判据设定。
+/// 提示总闸：`main` 在跑命令前按上面的判据设定。
+///
+/// 它只管 `advisory()`。**致命错误与结论行不受它管辖** —— 那是 CB-41：
+/// wasm-gc 上 `decode --copybook nope.cpy --format jsonl` 曾是
+/// stdout 0 B / stderr 0 B / exit 1，一次失败的退出码配一片空白输出。
 let diag_enabled : Ref[Bool] = { val: true, }
 
 ///|
-/// 这条命令行是不是在写机读正文。
+/// 诊断的两种性质（CB-41，2026-12-03）。
 ///
-/// 只有 `decode` 会产出机读记录：默认 `--format jsonl`，显式
-/// `--format csv` 也是机读，`--format table` 才是给人看的。`--json` 形态
-/// 一并算机读。其余子命令（`layout` / `verify` / `encode`）的正文是报告与
-/// 结论，丢掉诊断反而会少信息。
+/// 旧实现只有一条闸（`diag_enabled`），闸关掉时连致命错误一起吞。闸的
+/// 本意是「别让提示污染 JSONL 正文」，而失败路径**根本不产出正文**：
+/// 该压的只有提示，不该压错误。
+enum DiagKind {
+  /// 提示：布局风险（SYNC 未对齐 / 空洞字节 / 尾字节被跳过）。
+  /// 丢掉它只是少一条信息；`layout` 的 `HOLES:` 行仍在机读地报告同一件事。
+  Advisory
+  /// 错误与结论：用法错误、数据错误、`verify` / `encode` 的结论行。
+  /// 丢掉它等于把「失败」伪装成「什么都没发生」。
+  Fatal
+}
+
+///|
+/// 这一类诊断该不该写出去。
+///
+/// `Fatal` **恒真**：`should_emit_diag` 描述的只是「提示能不能忍」。
+fn should_emit_diag_kind(kind : DiagKind, enabled : Bool) -> Bool {
+  match kind {
+    Fatal => true
+    Advisory => enabled
+  }
+}
+
+///|
+/// 这条命令行的 **stdout** 是不是机读正文。
+///
+/// 只有 `decode --format jsonl` 是：`decode` 把记录写到 stdout，默认就是
+/// jsonl。`--format table` 是给人看的报告，写报告时诊断照旧出去。
+///
+/// **两件曾经被误判成机读的事**（与 CB-41 同一处，2026-12-03）：
+///
+/// - `--json` 是 **encode 的输入**（`--json <file.jsonl>`），encode 的正文
+///   是一条写在 stderr 的结论行，stdout 上一个字节都没有。旧实现一见
+///   `--json` 就 `return true`，于是没有独立 stderr 的后端上
+///   `encode --json x.jsonl` 的全部提示被压掉 —— 而且只压 `--json x` 这一种
+///   写法（`--json=x` 走不进那个分支），同一件事两种拼写得到两种行为。
+/// - `--format csv` 没有任何子命令接受（`cmd_decode` 只认 jsonl / table，
+///   其余在写正文之前就报用法错误），旧实现把它算成机读，判据还把这条
+///   不可达状态当成契约锁住。
+///
+/// 判据收紧到「真的会往 stdout 写 jsonl」：其余命令的正文是报告与结论，
+/// 丢掉诊断只会少信息。
 fn machine_output_from_args(args : Array[String]) -> Bool {
   let mut sub = ""
   let mut format = "jsonl"
@@ -474,8 +518,6 @@ fn machine_output_from_args(args : Array[String]) -> Bool {
     let a = args[i]
     if sub == "" && a.length() > 0 && a[0] != '-' {
       sub = a
-    } else if a == "--json" {
-      return true
     } else if a == "--format" && i + 1 < args.length() {
       format = args[i + 1]
       i = i + 1
@@ -484,23 +526,48 @@ fn machine_output_from_args(args : Array[String]) -> Bool {
     }
     i = i + 1
   }
-  sub == "decode" && (format == "jsonl" || format == "csv")
+  sub == "decode" && format == "jsonl"
 }
 
 ///|
 /// 写一条诊断。生产路径就是 `eprintln`；测试通过 `diag_capture_begin()` 捕获。
 ///
-/// **这一行是本机制唯一测不到的地方**（变异实测，2026-11-29）：把 `None =>`
-/// 分支改成 `()`（静默丢弃），822 条测试全绿 —— 因为收集器开着时永远走
-/// `Some` 分支，而生产路径 `eprintln` 在包内看不见。所以 `None => eprintln(text)`
-/// 这一句由 `hole_warning_wiring_wbtest` 的源码级断言守着（它要求这个字面
-/// 存在），而不是由行为级守着。真要行为级守住它得起子进程（`x/process`），
-/// 那是另一条路，收益不值依赖面。
-fn diag(text : String) -> Unit {
+/// **判据在 `emit_diag` 里、对捕获与生产两条分支同时生效**（CB-41，
+/// 2026-12-03）。旧实现的闸只挂在 `None` 分支上：
+///
+///   - 生产路径（wasm-gc + `decode --format jsonl`）闸一关，**连致命错误一起
+///     消失** —— 实测 `decode --copybook nope.cpy --format jsonl` 是
+///     stdout 0 B / stderr 0 B / exit 1，而同一命令在 wasm / js 上有 75 B
+///     错误信息。这不是「压掉提示」，是把失败路径变成一片空白。
+///   - 捕获路径绕过闸，于是**任何进程内判据都分不清**「提示被压掉」与
+///     「捕获恰好全收」；本文件里两条 wasm-gc 判据由此变成空转（它们断言
+///     的是一个永远收不到诊断的收集器）。
+///
+/// 现在两个出口共用 `should_emit_diag_kind`：`Fatal` 恒发，`Advisory` 受闸。
+/// 收集器看到的就是生产路径会写出的那些行。
+///
+/// `None => eprintln(text)` 这一句仍然只能源码级守着：收集器开着时永远走
+/// `Some` 分支。真要行为级守住它得起子进程（`x/process`），收益不值依赖面。
+fn emit_diag(kind : DiagKind, text : String) -> Unit {
+  if !should_emit_diag_kind(kind, diag_enabled.val) {
+    return
+  }
   match diag_sink.val {
     Some(buf) => buf.push(text)
-    None => if diag_enabled.val { eprintln(text) }
+    None => eprintln(text)
   }
+}
+
+///|
+/// 提示类诊断：写机读正文时可以被压掉（`diag_enabled = false`）。
+fn advisory(text : String) -> Unit {
+  emit_diag(DiagKind::Advisory, text)
+}
+
+///|
+/// 错误 / 结论类诊断：**不受闸管辖**（CB-41）。
+fn diag(text : String) -> Unit {
+  emit_diag(DiagKind::Fatal, text)
 }
 
 ///|
@@ -529,7 +596,7 @@ pub fn diag_capture_end(prev : Array[String]?) -> Array[String] {
 fn warn_layout_holes(layout : @lib.RecordLayout) -> Unit {
   let gaps = @lib.layout_static_gaps(layout)
   if gaps.length() > 0 {
-    diag(@lib.layout_hole_warning(gaps))
+    advisory(@lib.layout_hole_warning(gaps))
   }
 }
 
@@ -543,10 +610,10 @@ fn warn_layout_holes(layout : @lib.RecordLayout) -> Unit {
 fn warn_sync_layout(layout : @lib.RecordLayout) -> Unit {
   let sync = layout.sync_summary()
   if sync.affected_leaves > 0 {
-    diag(@lib.layout_sync_warning(sync.affected_leaves))
+    advisory(@lib.layout_sync_warning(sync.affected_leaves))
   }
   if sync.inert_groups.length() > 0 {
-    diag(@lib.layout_sync_inert_warning(sync.inert_groups))
+    advisory(@lib.layout_sync_inert_warning(sync.inert_groups))
   }
 }
 
@@ -634,7 +701,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   // 填充的合法用法，但静默截尾会让「8 字节数据每条丢 1 字节」无迹可查——
   // 明确警告一次（不改变退出码：解码本身仍逐条成功）。
   if rec_len > layout.byte_length {
-    diag(
+    advisory(
       "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)",
     )
   }
@@ -845,7 +912,7 @@ fn cmd_verify(opts : Options, out : (String) -> Unit) -> Int32 {
     return EXIT_USAGE
   }
   if rec_len > layout.byte_length {
-    diag(
+    advisory(
       "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are NOT checked against any field",
     )
   }

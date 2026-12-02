@@ -9,6 +9,7 @@ pub fn diag_capture_end(Array[String]?) -> Array[String]
 // Errors
 
 // Types and methods
+type DiagKind
 
 // Type aliases
 

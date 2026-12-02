@@ -187,36 +187,44 @@ test "CB-21-3: warn_layout_holes 在三个子命令里各被调用一次（源�
 }
 
 ///|
-test "CB-21-3: 警告类诊断必须走 diag()，不许直接 eprintln（否则行为级全部失明）" {
-  // 守的是「有人把 `diag(` 改回 `eprintln(`」这一种回退：那样测试看不见输出，
-  // 但行为级用例会因为**收集到 0 条**而红 —— 这里再把原因点明。
+test "CB-21-3: 警告类诊断必须走可替换出口，不许直接 eprintln（否则行为级全部失明）" {
+  // 守的是「有人把 `advisory(` / `diag(` 改回 `eprintln(`」这一种回退：那样测试
+  // 看不见输出，行为级用例会因为**收集到 0 条**而红 —— 这里再把原因点明。
   let src = @fs.read_file_to_string("cmd/copybook/main.mbt")
   assert_false(src.contains("eprintln(@lib.layout_hole_warning("))
   assert_false(src.contains("eprintln(@lib.layout_sync_inert_warning("))
   assert_false(src.contains("eprintln(@lib.layout_sync_warning("))
-  assert_true(src.contains("diag(@lib.layout_hole_warning("))
-  // `diag()` 的生产分支必须是 `eprintln`。这一条**只能源码级**：变异实测
-  // 把 `None => eprintln(text)` 改成 `None => ()`，820 条全绿 —— 收集器开着
-  // 时永远走 `Some`，生产路径在包内看不见。所以这里钉的是字面。
-  // 只看 `fn diag(` 的函数体，不看整个文件：`main.mbt` 的注释里为了解释这个
-  // 变异，原样引用了 `None => ()`，整文件搜索会撞上注释（第一版正是这么红的）。
-  let body = cb_diag_body(src)
-  // 2026-12-01：生产分支多了一道 `diag_enabled` 闸（wasm-gc 没有独立 stderr，
-  // 写机读正文时要把诊断压下去）。`eprintln(text)` 必须仍在这道闸里面。
-  assert_true(body.contains("diag_enabled.val"))
-  assert_true(body.contains("eprintln(text)"))
-  assert_false(body.contains("None => ()"))
-  inspect(body.contains("eprintln"), content="true")
+  // 空洞 / SYNC 是**提示**：走 `advisory()`，写机读正文时可以被压掉（CB-41）。
+  assert_true(src.contains("advisory(@lib.layout_hole_warning("))
+  // 生产分支必须是 `eprintln`。这一条**只能源码级**：变异实测把
+  // `None => eprintln(text)` 改成 `None => ()`，全绿 —— 收集器开着时永远走
+  // `Some`。所以这里钉的是字面，而且钉在**唯一**那个发射点 `emit_diag` 上
+  // （CB-41 之后 `diag` / `advisory` 都只是薄包装）。
+  // 只看函数体，不看整个文件：`main.mbt` 的注释里为了解释这个变异，原样引用了
+  // `None => ()`，整文件搜索会撞上注释（第一版正是这么红的）。
+  let emitter = cb_fn_body(src, "fn emit_diag(")
+  assert_true(emitter.contains("eprintln(text)"))
+  assert_true(emitter.contains("diag_enabled.val"))
+  assert_true(emitter.contains("should_emit_diag_kind("))
+  assert_false(emitter.contains("None => ()"))
+  // **致命错误不受闸管辖**（CB-41）：`diag` 里出现 `diag_enabled` 就是把
+  // 「闸连错误一起吞」那条缺陷又接回去了。
+  let fatal = cb_fn_body(src, "fn diag(")
+  assert_false(fatal.contains("diag_enabled"))
+  assert_true(fatal.contains("DiagKind::Fatal"))
+  // 提示那一层必须是 Advisory，否则拆出来的两个出口又合成一个。
+  let note = cb_fn_body(src, "fn advisory(")
+  assert_true(note.contains("DiagKind::Advisory"))
 }
 
 ///|
-/// `fn diag(` 到下一个空行为止的文本；找不到时返回空串（上面的断言会红）。
-fn cb_diag_body(src : String) -> String {
+/// `fn <签名前缀>` 到下一个空行为止的文本；找不到时返回空串（上面的断言会红）。
+fn cb_fn_body(src : String, prefix : String) -> String {
   let lines = src.split("\n")
   let mut out = ""
   let mut inside = false
   for line in lines {
-    if !inside && line.has_prefix("fn diag(") {
+    if !inside && line.has_prefix(prefix) {
       inside = true
     } else if inside && line.trim() == "" {
       break
