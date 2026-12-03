@@ -261,35 +261,6 @@ fn escape_control_for_message(c : Char) -> String {
 }
 
 ///|
-/// 判断累积中的逻辑行是否有未闭合的引号（' 与 " 各自计数，双写转义
-/// 不算重新开引号——COBOL 字面量不允许跨行重开同类引号外的第二种引号，
-/// 这里只需可靠的「是否在字面量内」信号，供续行拼接决定是否补空格）。
-fn has_unclosed_quote(cs : Array[Char]) -> Bool {
-  let mut sq = 0
-  let mut dq = 0
-  let mut i = 0
-  while i < cs.length() {
-    let c = cs[i]
-    if c == '\'' {
-      // 双写转义：'' 与 "" 都是字面量内容，不改变开/闭状态
-      if i + 1 < cs.length() && cs[i + 1] == '\'' {
-        i = i + 2
-        continue
-      }
-      sq = sq + 1
-    } else if c == '"' {
-      if i + 1 < cs.length() && cs[i + 1] == '"' {
-        i = i + 2
-        continue
-      }
-      dq = dq + 1
-    }
-    i = i + 1
-  }
-  sq % 2 == 1 || dq % 2 == 1
-}
-
-///|
 /// COBOL 名字字符：字母、数字、连字符（COBOL 2014 起允许下划线）
 fn is_name_char(c : Char) -> Bool {
   (c >= 'A' && c <= 'Z') ||
@@ -425,12 +396,6 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
     Some(_) => (true, false, dash_line)
     None => (false, false, None)
   }
-}
-
-///|
-/// 兼容包装：只取判定结果。
-fn detect_fixed_format(lines : Array[String]) -> Bool {
-  detect_fixed_format_ex(lines).0
 }
 
 ///|

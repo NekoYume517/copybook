@@ -1140,9 +1140,23 @@ fn decode_record_impl(
   record : BytesView,
   strict : Bool,
 ) -> Result[Map[String, CellValue], DecodeError] {
+  decode_record_with(layout, layout_facts(layout), record, strict)
+}
+
+///|
+/// `decode_record_impl` 的批量形态：布局事实由调用方算一次。
+///
+/// 语义与单记录入口**逐字节相同** —— 区别只是那三项只依赖布局的工作
+/// （边界校验、尾部空洞、中部空洞）不再按记录重算。详见 `LayoutFacts`。
+fn decode_record_with(
+  layout : RecordLayout,
+  facts : LayoutFacts,
+  record : BytesView,
+  strict : Bool,
+) -> Result[Map[String, CellValue], DecodeError] {
   // 两个方向共享同一份公开布局边界与 OCCURS 跨度校验。特别是
   // total_length < byte_length 不能让 decode 成功而 encode 才失败。
-  match check_layout_encode_bounds(layout) {
+  match facts.bounds_error {
     Some(e) => return Err(e)
     None => ()
   }
@@ -1163,10 +1177,7 @@ fn decode_record_impl(
   // 「哪些字段真的会写」），所以按**最宽**口径算——把全部视图都当作
   // 「不写」。实际空洞是它的子集，因此该附加时一定附加（多附加无害：
   // output 层用真实行值再算一次精确空洞，没有空洞就不写旁路键）。
-  if !strict &&
-    primary_tail_gaps(layout, None).length() +
-    filler_gaps(layout, None).length() >
-    0 {
+  if !strict && facts.has_static_gaps() {
     out["__record_bytes"] = Bytes(record.to_bytes())
   }
   for field in layout.fields {
@@ -1295,11 +1306,17 @@ pub fn decode_records(
     }
     return Err(RecordRemainder(total, record_length, total % record_length))
   }
+  // **布局事实算一次**（2026-12-03 性能轮）：边界校验与静态空洞判定都只依赖
+  // 布局，而记录数是文件长度的函数。旧实现每条记录重算一遍（一次 O(字段数)
+  // 遍历 + 两趟 written_intervals 的排序），在 5000 条记录上占掉 decode 的
+  // 三成以上，且算的是**同一份答案**。语义零变化：decode_record_with 与
+  // decode_record 走同一段解码逻辑。
+  let facts = layout_facts(layout)
   let out : Array[Map[String, CellValue]] = []
   let mut pos = 0
   while pos < total {
     let rec = data[pos:pos + record_length]
-    match decode_record(layout, rec) {
+    match decode_record_with(layout, facts, rec, false) {
       Ok(m) => out.push(m)
       Err(e) => return Err(e)
     }

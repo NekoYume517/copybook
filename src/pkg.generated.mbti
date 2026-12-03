@@ -68,6 +68,8 @@ pub fn parse_copybook_with_extras(StringView) -> (Array[FieldSpec], Array[Condit
 
 pub fn parse_jsonl_row(RecordLayout, String) -> Result[Map[String, CellValue], String]
 
+pub fn parse_jsonl_rows(RecordLayout, Array[String]) -> Array[Result[Map[String, CellValue], String]]
+
 pub fn parse_pic_clause(String, Int32, Int32) -> PicClause raise ParseError
 
 pub fn pic_storage_len(String) -> Int32

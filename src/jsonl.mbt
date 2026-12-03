@@ -64,6 +64,82 @@ pub fn parse_jsonl_row(
   layout : RecordLayout,
   line : String,
 ) -> Result[Map[String, CellValue], String] {
+  parse_jsonl_row_indexed(layout, row_key_index(layout), line)
+}
+
+///|
+/// 批量解析：**键索引只建一次**（2026-12-03 性能轮）。
+///
+/// `parse_jsonl_row` 每行都要建三张只依赖布局的表（精确路径集合、
+/// 裸名 → 归属基路径、基路径集合），建一次的成本是
+/// `字段数 × (一次 split_index_suffix + 三次 map 插入)`。`encode` 是逐行调用
+/// 它，于是同一份索引被重建了「行数」遍 —— 实测在 70 字段 × 5000 行的输入上
+/// 占 `parse_jsonl_row` 自身时间的近一半，全是重复劳动。
+///
+/// 语义与逐行调用 `parse_jsonl_row` **逐字节相同**：单行入口走的还是同一条
+/// `parse_jsonl_row_indexed`，只是索引从外面传进来。
+///
+/// 返回值与输入行一一对应（含 `Err`），由调用方决定遇到错误时是否继续。
+pub fn parse_jsonl_rows(
+  layout : RecordLayout,
+  lines : Array[String],
+) -> Array[Result[Map[String, CellValue], String]] {
+  let index = row_key_index(layout)
+  let out : Array[Result[Map[String, CellValue], String]] = []
+  for line in lines {
+    out.push(parse_jsonl_row_indexed(layout, index, line))
+  }
+  out
+}
+
+///|
+/// 只依赖布局的键索引 —— 「这一行允许出现哪些键」的权威判据。
+///
+/// 三张表的含义见 `parse_jsonl_row_indexed` 里的注释。它是 `priv`，因为它是
+/// 实现细节：调用方要么用单行入口（自己建），要么用批量入口（建一次）。
+priv struct RowKeyIndex {
+  /// 精确的完整字段路径集合（`R.A(1)`）
+  field_paths : Map[String, Bool]
+  /// 裸名 → 它归属的**基路径**（去下标），多于一个即歧义
+  name_owners : Map[String, Array[String]]
+  /// 基路径集合（`R.A`，某个字段完整路径去掉下标后的形态）
+  base_paths : Map[String, Bool]
+}
+
+///|
+/// 建键索引。遍历一次 `layout.fields`，与旧实现逐行做的那件事同源。
+fn row_key_index(layout : RecordLayout) -> RowKeyIndex {
+  let name_owners : Map[String, Array[String]] = Map([])
+  let field_paths : Map[String, Bool] = Map([])
+  let base_paths : Map[String, Bool] = Map([])
+  for field in layout.fields {
+    field_paths[field.path] = true
+    let (base, _) = split_index_suffix(field.path)
+    if field.path != base {
+      base_paths[base] = true
+    }
+    let owners = match name_owners.get(field.name) {
+      Some(a) => a
+      None => {
+        let a : Array[String] = []
+        name_owners[field.name] = a
+        a
+      }
+    }
+    if !owners.contains(base) {
+      owners.push(base)
+    }
+  }
+  { field_paths, name_owners, base_paths, }
+}
+
+///|
+/// 单行解析的实体：索引由调用方提供（单行入口自己建，批量入口建一次）。
+fn parse_jsonl_row_indexed(
+  layout : RecordLayout,
+  index : RowKeyIndex,
+  line : String,
+) -> Result[Map[String, CellValue], String] {
   let parsed = try @json.parse(line, preserve_number_repr=true) catch {
     _ => return Err("invalid JSON")
   } noraise {
@@ -101,31 +177,13 @@ pub fn parse_jsonl_row(
       // 字段的三个元素，语义是「后备第一项」（`field_value` / `only_first_indices`）。
       // 判定按「基路径」（`split_index_suffix` 去掉下标）去重，所以同一字段的
       // 多个展开元素只算一个 owner。
-      let name_owners : Map[String, Array[String]] = Map([])
-      let field_paths : Map[String, Bool] = Map([])
+      let name_owners = index.name_owners
+      let field_paths = index.field_paths
       // 去下标后的**基路径集合**（CB-33）：`R.A` 本身不是任何字段的完整
       // 路径（展开出来的键是 `R.A(1)`），但它作为「裸路径」是合法的取值
       // 写法（`field_value` 的第 2 条路径，`occurs_bare_path_test` 锁着）。
       // 认键时要认它，否则 `{"R.A":5}` 会被当成笔误。
-      let base_paths : Map[String, Bool] = Map([])
-      for field in layout.fields {
-        field_paths[field.path] = true
-        let (base, _) = split_index_suffix(field.path)
-        if field.path != base {
-          base_paths[base] = true
-        }
-        let owners = match name_owners.get(field.name) {
-          Some(a) => a
-          None => {
-            let a : Array[String] = []
-            name_owners[field.name] = a
-            a
-          }
-        }
-        if !owners.contains(base) {
-          owners.push(base)
-        }
-      }
+      let base_paths = index.base_paths
       let ambiguity_of = fn(k : String) -> String? {
         // 完整路径是精确键，永远不算歧义
         if field_paths.contains(k) {

@@ -572,6 +572,33 @@ fn check_redefine_overlap(
     }
     premax_end.push(best)
   }
+  // **同组连跑区间**（2026-12-03 性能轮）：`run_end[i]` 是从 i 开始、与
+  // `leaves[i]` 同一个 `redefine_group` 的连续段的下一个下标（不含）。
+  //
+  // 判据里 `other.redefine_group == view.redefine_group` 一律 `continue`
+  // —— 也就是「同组的一个都不看」。而 REDEFINES 链
+  // (`V1 REDEFINES V0`, `V2 REDEFINES V1`, …) 把**全部**叶子放进同一个组、
+  // 落在同一个偏移上，于是每个视图都要扫完 n 个叶子、再逐个跳过：
+  // 零发现的 O(n²)。实测 4000 条 0.77 s、8000 条 2.03 s、16000 条 7.73 s，
+  // 而同样规模不带 REDEFINES 的布局只要 0.2 s。
+  //
+  // 叶子已按 offset 升序（`compile_layout` 保证），同组叶子在同一偏移附近，
+  // 因此一段同组叶子是**连续下标**。预计算之后，跳过一整段是 O(1)，
+  // 候选集合与遍历顺序都不变（报错指向的字段与旧实现相同）。
+  let run_end : Array[Int32] = []
+  let mut i = 0
+  while i < n {
+    let mut k = i + 1
+    while k < n && leaves[k].redefine_group == leaves[i].redefine_group {
+      k = k + 1
+    }
+    let mut j = i
+    while j < k {
+      run_end.push(k)
+      j = j + 1
+    }
+    i = k
+  }
   for view in leaves {
     if view.redefine_group == 0 {
       continue
@@ -612,10 +639,12 @@ fn check_redefine_overlap(
       if other.offset >= ve {
         break
       }
-      j = j + 1
       if other.redefine_group == view.redefine_group {
+        // 跳过整段同组叶子，而不是一个一个 continue（见 run_end 的说明）
+        j = run_end[j]
         continue
       }
+      j = j + 1
       let os_ = other.offset
       let oe = other.offset + other.total_length
       if vs < oe && os_ < ve {
@@ -1302,7 +1331,19 @@ pub fn RecordLayout::find(
 /// COBOL 字段名不可能含 `(`（词法层拒绝），所以路径里出现的所有
 /// `(...)` 都来自摊平展开，从最后一个字符向前扫到第一个 `(` 即可。
 /// COBOL 名也不能含 `.`，主体里不会再有歧义。
+///
+/// **先看末字符再决定要不要转数组**（2026-12-03 性能轮）：本函数是四条读值
+/// 路径（`field_value` / `parse_jsonl_row` / `render_jsonl` / `encode_field`）
+/// 的公共前缀，被「每条记录 × 每个字段」调用。旧实现无条件
+/// `path.to_array()`，把一个**没有任何下标**的普通路径也整条复制成
+/// `Array[Char]`。实测 70 字段 × 5000 记录 = 35 万次纯分配，其中绝大多数
+/// 的末字符不是 `)`（不需要下标剥离），分配全白费。
+/// 末字符不是 `)` 时直接返回入参 —— 结果与旧实现逐字节相同。
 fn split_index_suffix(path : String) -> (String, String) {
+  let n = path.length()
+  if n == 0 || path.get_char(n - 1) != Some(')') {
+    return (path, "")
+  }
   let cs = path.to_array()
   // 从尾向前：最后一段必须是 `(...)` 才算下标后缀
   if cs.length() == 0 || cs[cs.length() - 1] != ')' {

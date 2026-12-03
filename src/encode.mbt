@@ -29,12 +29,14 @@ priv struct Writer {
 
 ///|
 fn Writer::new(size : Int32) -> Writer {
-  let buf : Array[Byte] = []
-  for i = 0; i < size; i = i + 1 {
-    // 初始填充 EBCDIC 空格 0x40：FILLER 等不参与编解码的字节区域
-    // 按 COBOL「未赋值工作存储区 = 空格」的惯例落盘，而不是 0x00。
-    buf.push(b'\x40')
-  }
+  // 初始填充 EBCDIC 空格 0x40：FILLER 等不参与编解码的字节区域
+  // 按 COBOL「未赋值工作存储区 = 空格」的惯例落盘，而不是 0x00。
+  //
+  // **一次分配、一次填充**（2026-12-03 性能轮）：旧实现逐个 push 填充，
+  // 每条记录都触发数组扩容链并逐字节做边界检查。一条 30 KB 的记录因此
+  // 每条记录多出三万次 push —— 在「大 FILLER 区」的布局上是 encode 里
+  // 排前三的开销，而它只是把一片常量填进去。
+  let buf : Array[Byte] = Array::make(size, b'\x40')
   { buf, }
 }
 
@@ -1092,42 +1094,6 @@ fn occurs_element_values(
 }
 
 ///|
-/// 视图字段是否**从自己的值里产出了字节**（CB-20-3 判据用）。
-///
-/// 与 `field_will_write` 的差别只有一条：后者问「写不写」，本函数问
-/// 「这些字节从哪来」。`Null` 视图两者都不写；`Text("")` 在**字符类**上
-/// 是合法的「若干空格」——`field_will_write` 说会写（正确），但它的字节是
-/// `encode_text` 补出来的 0x40，与原记录那段空洞的原始字节无关，因此
-/// **不构成空洞字节的来源**，不能拿它来豁免「快照缺席」。
-///
-/// 不这样分会误伤：`REDEFINES` 视图解出来是空格（EXT 过渡形态），
-/// 用户没给快照时旧实现写回 0x40 与原记录相同；若把这种「空格视图」
-/// 也算成会写，`redefines_tail_test.mbt` 的既有语义就被推翻了。
-/// 只有当视图的值**确实携带内容**（非空文本 / 数值 / 日期等）时，
-/// 才能说「这段字节由字段生成，快照缺席是正确的」。
-fn field_explains_gap_bytes(
-  field : FieldLayout,
-  values : Map[String, CellValue]?,
-) -> Bool {
-  if !field_will_write(field, values) {
-    return false
-  }
-  let v = match values {
-    None => return false
-    Some(m) =>
-      match field_value(field, m) {
-        Some(x) => x
-        None => return false
-      }
-  }
-  match v {
-    Null => false
-    Text(s) => s.length() > 0
-    _ => true
-  }
-}
-
-///|
 /// 收集「会真正写入」的字段区间，按起点升序。
 fn written_intervals(
   layout : RecordLayout,
@@ -1199,6 +1165,56 @@ fn complement_gaps(
 }
 
 ///|
+/// **每条记录都成立**的布局事实 —— 算一次，别在记录循环里重算。
+///
+/// ## 为什么需要这个结构（2026-12-03 性能轮）
+///
+/// 三条入口（`decode_record_impl` / `encode_record` / `roundtrip_check`）此前
+/// 对**每一条记录**都做同一批只依赖 `layout` 的工作：
+///
+///   · `check_layout_encode_bounds(layout)`：遍历全部叶子 + 每条算一次
+///     `pic_write_width`（一次 O(字段数) 的遍历，结果恒定）；
+///   · `primary_tail_gaps(layout, None)` 与 `filler_gaps(layout, None)`：
+///     各走一遍 `written_intervals`（遍历 + **排序**）再 `complement_gaps`
+///     —— 同样只依赖布局，结果恒定。
+///
+/// 实测（`wide.cpy`，70 叶子，5000 条记录）：这两项合计占了 `decode` 的
+/// 三成以上，而且全是在算**同一份答案**。这是本项目「同一语义两处实现」
+/// 缺陷家族的第三种形态：不是两处**写**了两遍，而是一处**算了 N 遍**。
+///
+/// 语义零变化：字段就是那三个函数的返回值，只是从「每条记录算一次」变成
+/// 「每次批量调用算一次」。单记录入口仍然自己算一遍（行为逐字节相同），
+/// 批量入口把算好的那份传下去。
+priv struct LayoutFacts {
+  /// `check_layout_encode_bounds` 的结果（`None` = 布局合法）
+  bounds_error : DecodeError?
+  /// `primary_tail_gaps(layout, None)` 的总字节数
+  static_tail_bytes : Int32
+  /// `filler_gaps(layout, None)` 的总字节数
+  static_filler_bytes : Int32
+}
+
+///|
+/// 算一次布局事实。
+fn layout_facts(layout : RecordLayout) -> LayoutFacts {
+  {
+    bounds_error: check_layout_encode_bounds(layout),
+    static_tail_bytes: intervals_total(primary_tail_gaps(layout, None)),
+    static_filler_bytes: intervals_total(filler_gaps(layout, None)),
+  }
+}
+
+///|
+/// 布局上是否**可能**存在空洞（与行值无关的最宽口径）。
+///
+/// 就是 `decode_record_impl` 那条判据的被减数：只有它为真，decode 才需要
+/// 把整条原始记录挂到 `__record_bytes` 上。没有洞的布局（绝大多数）永远
+/// 不需要那份拷贝 —— 旧实现为此每条记录都重算一遍空洞。
+fn LayoutFacts::has_static_gaps(self : LayoutFacts) -> Bool {
+  self.static_tail_bytes + self.static_filler_bytes > 0
+}
+
+///|
 /// **每个空洞字节由谁负责** —— 单一权威实现（CB-21-1，2026-11-29 审计）。
 ///
 /// ## 为什么需要它
@@ -1215,7 +1231,7 @@ fn complement_gaps(
 ///
 /// ## 语义
 ///
-/// 逐字节回答归属，按「空洞区间」聚合输出三段互不重叠的结论：
+/// 逐区间回答归属，按「空洞区间」聚合输出三段互不重叠的结论：
 ///
 /// - `gaps`：**仍然存在**的空洞（没有任何字段值会写这一字节）
 /// - `carried`：其中**有字节载体覆盖**的区间（回填只会写这些位置）
@@ -1271,44 +1287,125 @@ fn gap_carrier_report(
   for iv in filler {
     all.push(iv)
   }
-  all.sort_by(fn(x, y) { x.0 - y.0 })
-  // 每个字节是否有载体
-  let carried : Array[(Int32, Int32)] = []
-  let open : Array[(Int32, Int32)] = []
-  let covered = carrier_covered_positions(layout, values, tail, filler)
-  let mut i = 0
-  while i < all.length() {
-    let (s, e) = all[i]
-    let mut p = s
-    let mut run_start = s
-    let mut run_has = gap_has(covered, s)
-    while p < e {
-      let here = gap_has(covered, p)
-      if here != run_has {
-        if run_has {
-          carried.push((run_start, p))
-        } else {
-          open.push((run_start, p))
+  // **按区间算，不按字节**（2026-12-03 性能轮）：`carried` / `open_gaps` 就是
+  // `gaps` 与载体区间的交 / 差。旧实现逐字节调 `gap_has`，代价是
+  // `洞字节数 × 载体区间数`，而且每次 `gap_has` 都是一次线性扫。
+  let gaps = intervals_normalize(all)
+  let covered = intervals_normalize(
+    carrier_covered_positions(layout, values, tail, filler),
+  )
+  let carried = intervals_intersect(gaps, covered)
+  let open = intervals_subtract(gaps, covered)
+  { gaps, carried, open_gaps: open, missing: intervals_total(open), }
+}
+
+///|
+/// 区间集规范化：丢弃空区间、按起点排序、合并重叠或首尾相接的区间。
+///
+/// 输出满足 `complement_gaps` 的形状（升序、互不相交、极大），这样后面所有
+/// 区间运算都能用单调双指针而不是逐字节扫描。
+fn intervals_normalize(ivs : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
+  let sorted : Array[(Int32, Int32)] = []
+  for (s, e) in ivs {
+    if e > s {
+      sorted.push((s, e))
+    }
+  }
+  sorted.sort_by(fn(x, y) { if x.0 != y.0 { x.0 - y.0 } else { x.1 - y.1 } })
+  let out : Array[(Int32, Int32)] = []
+  for (s, e) in sorted {
+    let mut merged = false
+    if out.length() > 0 {
+      let (ls, le) = out[out.length() - 1]
+      if s <= le {
+        if e > le {
+          out[out.length() - 1] = (ls, e)
         }
-        run_start = p
-        run_has = here
-      }
-      p = p + 1
-    }
-    if e > run_start {
-      if run_has {
-        carried.push((run_start, e))
-      } else {
-        open.push((run_start, e))
+        merged = true
       }
     }
-    i = i + 1
+    if !merged {
+      out.push((s, e))
+    }
   }
-  let mut missing = 0
-  for (s, e) in open {
-    missing = missing + (e - s)
+  out
+}
+
+///|
+/// 两个规范化区间集的交集（输出仍是规范形）。
+fn intervals_intersect(
+  a : Array[(Int32, Int32)],
+  b : Array[(Int32, Int32)],
+) -> Array[(Int32, Int32)] {
+  let out : Array[(Int32, Int32)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    let (as_, ae) = a[i]
+    let (bs, be) = b[j]
+    let s = if as_ > bs { as_ } else { bs }
+    let e = if ae < be { ae } else { be }
+    if s < e {
+      out.push((s, e))
+    }
+    if ae <= be {
+      i = i + 1
+    } else {
+      j = j + 1
+    }
   }
-  { gaps: all, carried, open_gaps: open, missing, }
+  out
+}
+
+///|
+/// 集合差 `a \ b`（两个输入都必须是规范形；输出仍是规范形）。
+fn intervals_subtract(
+  a : Array[(Int32, Int32)],
+  b : Array[(Int32, Int32)],
+) -> Array[(Int32, Int32)] {
+  let out : Array[(Int32, Int32)] = []
+  // 单调游标：`b` 已升序且互不相交，所以「已经结束于 cur 之前的 b 段」对
+  // 后面所有 `a` 段都不再有意义，`j` 只前进不回退 —— 单趟 O(|a| + |b|)。
+  // 首版对每个 `a` 段都从头扫 `b`，在「几百个 FILLER 洞」的布局上是
+  // O(|a| × |b|)，把上一步刚省下的时间又还了回去。
+  let mut j = 0
+  for (as_, ae) in a {
+    let mut cur = as_
+    while j < b.length() && b[j].1 <= cur {
+      j = j + 1
+    }
+    let mut k = j
+    while k < b.length() {
+      let (bs, be) = b[k]
+      if bs >= ae {
+        break
+      }
+      if bs > cur {
+        out.push((cur, bs))
+      }
+      if be > cur {
+        cur = be
+      }
+      if cur >= ae {
+        break
+      }
+      k = k + 1
+    }
+    if cur < ae {
+      out.push((cur, ae))
+    }
+  }
+  out
+}
+
+///|
+/// 区间集的字节总数。
+fn intervals_total(ivs : Array[(Int32, Int32)]) -> Int32 {
+  let mut n = 0
+  for (s, e) in ivs {
+    n = n + (e - s)
+  }
+  n
 }
 
 ///|
@@ -1361,7 +1458,7 @@ fn append_jsonl_carrier(
     // 这类洞不存在；无论给多少字节都没有位置可写
     return
   }
-  let sup_total = gap_total_of(superset)
+  let sup_total = intervals_total(superset)
   let spec = match values.get(gap_key) {
     Some(Text(s)) =>
       match gap_spec_ranges(s) {
@@ -1393,7 +1490,7 @@ fn append_jsonl_carrier(
       // 长度恰好等于当前洞集 → 顺序摊开；等于超集长度 → 按超集起点摊开；
       // 其它长度既没有归属也不报错（由 `encode_record` 报 CB-A2）。
       // 这里只能给「洞集本身」，因为归属是**位置**问题，而旧格式不携带位置。
-      if bs.length() == total_of(superset) {
+      if bs.length() == intervals_total(superset) {
         for r in superset {
           out.push(r)
         }
@@ -1401,25 +1498,6 @@ fn append_jsonl_carrier(
         ()
       }
   }
-}
-
-///|
-fn gap_total_of(gaps : Array[(Int32, Int32)]) -> Int32 {
-  let mut n = 0
-  for (s, e) in gaps {
-    n = n + (e - s)
-  }
-  n
-}
-
-///|
-/// 区间数组的字节总数。
-fn total_of(gaps : Array[(Int32, Int32)]) -> Int32 {
-  let mut n = 0
-  for (s, e) in gaps {
-    n = n + (e - s)
-  }
-  n
 }
 
 ///|
@@ -1495,49 +1573,47 @@ fn filler_gaps(
 }
 
 ///|
-/// 某个绝对偏移是否落在某个空洞区间内。
-fn gap_has(gaps : Array[(Int32, Int32)], pos : Int32) -> Bool {
-  for (s, e) in gaps {
-    if pos >= s && pos < e {
-      return true
-    }
-  }
-  false
-}
-
-///|
-/// 当前中部空洞里，没有快照字节的位置是否可能来自「视图被编辑成 Null」。
-/// 若该位置根本不在任何重定义视图内，它就是静态 FILLER / 布局裂缝：
-/// decode 时同样没有字段会写它，快照若漏掉这里只可能是几何被截断。
-fn filler_gap_may_be_newly_exposed(layout : RecordLayout, pos : Int32) -> Bool {
-  for field in layout.fields {
-    if field.is_redefining &&
-      pos >= field.offset &&
-      pos < field.offset + field.total_length {
-      return true
-    }
-  }
-  false
-}
-
-///|
 /// 带几何的 FILLER 快照不能把静态空洞与几何一起截断。合法编辑只会通过
 /// Null 视图暴露新空洞；其它当前空洞位置都必须由 spec 携带原始字节。
+///
+/// 判据按**区间**表达（2026-12-03 性能轮）：`current \ spec` 必须整体落在
+/// 「重定义视图的跨度」之内。旧实现逐字节调 `gap_has(spec, p)` +
+/// `filler_gap_may_be_newly_exposed`（后者本身是 O(字段数)），于是每条记录
+/// 的代价是 `洞字节 × (区间数 + 字段数)`。
 fn filler_snapshot_complete(
   layout : RecordLayout,
   spec : Array[(Int32, Int32)],
   current : Array[(Int32, Int32)],
 ) -> Bool {
-  for (s, e) in current {
-    let mut p = s
-    while p < e {
-      if !gap_has(spec, p) && !filler_gap_may_be_newly_exposed(layout, p) {
-        return false
+  let uncovered = intervals_subtract(
+    intervals_normalize(current),
+    intervals_normalize(spec),
+  )
+  if uncovered.length() == 0 {
+    return true
+  }
+  let exposed = redefining_spans(layout)
+  intervals_subtract(uncovered, exposed).length() == 0
+}
+
+///|
+/// 该记录里所有**重定义视图**占用的字节区间（规范形）。
+///
+/// 「视图被编辑成 Null 而新暴露出来的洞」只可能出现在这些区间里 ——
+/// decode 时视图写下字节，视图不写之后那几字节就没有来源了。静态 FILLER 区
+/// 不属于这个集合，快照漏掉它必须报错。
+fn redefining_spans(layout : RecordLayout) -> Array[(Int32, Int32)] {
+  let ivs : Array[(Int32, Int32)] = []
+  for field in layout.fields {
+    if field.is_redefining {
+      let s = field.offset
+      let e = s + field.total_length
+      if e > s {
+        ivs.push((s, e))
       }
-      p = p + 1
     }
   }
-  true
+  intervals_normalize(ivs)
 }
 
 ///|
@@ -1548,22 +1624,60 @@ fn filler_snapshot_complete(
 /// `__filler_hex` 是当时空洞的字节序列；用户把某个视图从 Null 改成有值后，
 /// 空洞收缩，快照里对应位置的字节应当被丢弃（编辑优先），而不是让整条
 /// 记录失败。长度必须等于超集空洞总数（由调用方校验），否则仍按损坏报错。
+///
+/// **按区间回填**（2026-12-03 性能轮）：字节仍然逐个写（那是产物本身），
+/// 但「这个位置还在不在当前洞集里」不再逐字节线性查。
 fn restore_from_superset(
   w : Writer,
   sup_gaps : Array[(Int32, Int32)],
   cur_gaps : Array[(Int32, Int32)],
   bs : Bytes,
 ) -> Unit {
+  restore_overlaps(w, sup_gaps, cur_gaps, bs)
+}
+
+///|
+/// 按 `spec` 的顺序消费 `bs` 的字节，只写落在 `cur` 里的位置。
+///
+/// `spec` 必须是规范形（升序不相交），`bs.length()` 等于 `spec` 的总字节数
+/// （调用方已校验）。`cur` 可以是任意区间集，内部规范化。
+///
+/// `restore_at_gaps` 与 `restore_from_superset` 只差「谁提供位置」：前者用
+/// 调用方声明的几何，后者用「全视图不写」时的超集。回填动作本身必须**只有
+/// 这一份实现** —— 两条路径各写一遍正是 CB-21-1 之前的状态。
+fn restore_overlaps(
+  w : Writer,
+  spec : Array[(Int32, Int32)],
+  cur : Array[(Int32, Int32)],
+  bs : Bytes,
+) -> Unit {
+  let cur_n = intervals_normalize(cur)
   let mut idx = 0
-  for (s, e) in sup_gaps {
-    let mut p = s
-    while p < e {
-      if gap_has(cur_gaps, p) {
-        w.set(p, bs[idx].to_int())
-      }
-      idx = idx + 1
-      p = p + 1
+  for (s, e) in spec {
+    // 只走与该区间相交的 cur 段：`cur_n` 升序，`ci` 单调前进。
+    let mut k = 0
+    while k < cur_n.length() && cur_n[k].1 <= s {
+      k = k + 1
     }
+    while k < cur_n.length() {
+      let (cs, ce) = cur_n[k]
+      if cs >= e {
+        break
+      }
+      let lo = if cs > s { cs } else { s }
+      let hi = if ce < e { ce } else { e }
+      let base = idx + (lo - s)
+      let mut p = lo
+      while p < hi {
+        let src = base + (p - lo)
+        if src >= 0 && src < bs.length() {
+          w.set(p, bs[src].to_int())
+        }
+        p = p + 1
+      }
+      k = k + 1
+    }
+    idx = idx + (e - s)
   }
 }
 
@@ -1664,17 +1778,7 @@ fn restore_at_gaps(
   cur : Array[(Int32, Int32)],
   bs : Bytes,
 ) -> Unit {
-  let mut idx = 0
-  for (s, e) in spec {
-    let mut p = s
-    while p < e {
-      if gap_has(cur, p) {
-        w.set(p, bs[idx].to_int())
-      }
-      idx = idx + 1
-      p = p + 1
-    }
-  }
+  restore_overlaps(w, spec, cur, bs)
 }
 
 ///|
@@ -1908,9 +2012,22 @@ pub fn encode_record(
   layout : RecordLayout,
   values : Map[String, CellValue],
 ) -> Result[Bytes, DecodeError] {
+  encode_record_with(layout, layout_facts(layout), values)
+}
+
+///|
+/// `encode_record` 的批量形态：布局事实与空洞报告由调用方复用。
+///
+/// 语义与单记录入口**逐字节相同** —— 少做的只有那两项只依赖布局的工作
+/// （边界校验、静态空洞判定）。详见 `LayoutFacts`。
+fn encode_record_with(
+  layout : RecordLayout,
+  facts : LayoutFacts,
+  values : Map[String, CellValue],
+) -> Result[Bytes, DecodeError] {
   // **唯一的区间守卫**（C1）：手工布局的越界字段在这里报 FieldOutOfBounds，
   // 而不是在 Writer::set 里越界 panic。详见 check_layout_encode_bounds 的注释。
-  match check_layout_encode_bounds(layout) {
+  match facts.bounds_error {
     Some(e) => return Err(e)
     None => ()
   }
@@ -1987,7 +2104,25 @@ pub fn encode_record(
       }
     }
   }
-  let report = gap_carrier_report(layout, values)
+  // **没有静态空洞 ⇒ 没有动态空洞**（2026-12-03 性能轮）：动态洞集是静态
+  // 洞集的子集（`written_intervals(…, Some(row))` 只会比 `None` 多写，所以
+  // `complement_gaps` 只会更小），静态为空时这份报告恒为空：`carried` /
+  // `open_gaps` 皆空、`missing = 0`。于是回填是空操作、缺载体判据不可能命中。
+  // 逐条记录重算两趟 `written_intervals`（每趟带一次排序）因此是纯浪费。
+  //
+  // 旁路键的**合法性**校验不受影响 —— 下面各分支的 malformed / 互斥判据
+  // 照旧逐条记录执行，只有「算空洞集」这一步被跳过。
+  let empty_gaps : Array[(Int32, Int32)] = []
+  let report : GapCarrierReport = if facts.has_static_gaps() {
+    gap_carrier_report(layout, values)
+  } else {
+    {
+      gaps: empty_gaps,
+      carried: empty_gaps,
+      open_gaps: empty_gaps,
+      missing: 0,
+    }
+  }
   match values.get("__record_bytes") {
     Some(Bytes(bs)) => {
       // **同一个洞的字节只能有一个载体**（C10，2026-11-17 审计）：`__record_bytes`
@@ -2323,42 +2458,37 @@ fn gap_intersects(a : Array[(Int32, Int32)], b : Array[(Int32, Int32)]) -> Bool 
 }
 
 ///|
-/// 空洞区间里**没有任何视图值能解释**、因而不可能有字节来源的字节数。
-///
-/// 「能解释」= 该位置被一个 `field_explains_gap_bytes` 为真的叶子区间
-/// 覆盖（视图的值确实携带内容，那几字节由编码器重新生成）。这样的位置
-/// 只有旁路键能提供原始字节，缺键就是数据丢失。
-fn unaddressed_gap_bytes(
-  layout : RecordLayout,
-  values : Map[String, CellValue],
-  gaps : Array[(Int32, Int32)],
-) -> Int32 {
-  if gaps.length() == 0 {
-    return 0
-  }
-  let covered = written_intervals(layout, Some(values))
-  let mut n = 0
-  for (s, e) in gaps {
-    let mut p = s
-    while p < e {
-      if !gap_has(covered, p) {
-        n = n + 1
-      }
-      p = p + 1
-    }
-  }
-  n
-}
-
-///|
 /// 批量编码：按 `layout` 依次编码每一行，直接拼接。
 pub fn encode_records(
   layout : RecordLayout,
   rows : Array[Map[String, CellValue]],
 ) -> Result[Bytes, DecodeError] {
-  let out : Array[Byte] = []
+  // **布局事实算一次**（2026-12-03 性能轮）：见 `LayoutFacts`。
+  let facts = layout_facts(layout)
+  // **按记录整体追加**（2026-12-03 性能轮）：旧实现把每条记录的字节
+  // 逐个 push 进输出数组 —— 一条 30 KB 的记录要三万次 push（含扩容与
+  // 逐字节边界检查），而它只是把已连续的一段拷过来。
+  let stride = layout.byte_length
+  let total = stride.to_int64() * rows.length().to_int64()
+  if total > 2147483647L {
+    // 输出无法用 Int32 下标表达；交给逐条路径报它自己的错（若真有错），
+    // 否则维持旧行为（旧实现在这里同样是不可表达的长度）。
+    let out : Array[Byte] = []
+    for row in rows {
+      let r = encode_record_with(layout, facts, row)
+      match r {
+        Ok(bytes) =>
+          for i = 0; i < bytes.length(); i = i + 1 {
+            out.push(bytes[i])
+          }
+        Err(e) => return Err(e)
+      }
+    }
+    return Ok(Bytes::from_array(out))
+  }
+  let out : Array[Byte] = Array::new(capacity=total.to_int())
   for row in rows {
-    let r = encode_record(layout, row)
+    let r = encode_record_with(layout, facts, row)
     match r {
       Ok(bytes) =>
         for i = 0; i < bytes.length(); i = i + 1 {
@@ -2393,14 +2523,17 @@ pub fn roundtrip_check(
   layout : RecordLayout,
   record : BytesView,
 ) -> Result[Int32?, DecodeError] {
+  // **布局事实算一次**（2026-12-03 性能轮）：`verify` 的每条记录都要走
+  // 「解码 + 编码」两遍，而两个方向此前各自重算同一批只依赖布局的事实。
+  let facts = layout_facts(layout)
   // 宽容版解码：主视图失败照样报错，重定义视图失败置 Null
-  let values = match decode_record(layout, record) {
+  let values = match decode_record_with(layout, facts, record, false) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
   // encode_record 对 Null 的重定义视图不再写默认值（C2），主视图字节
   // 会被原样写回 —— 无需手工删除键。
-  let reencoded = match encode_record(layout, values) {
+  let reencoded = match encode_record_with(layout, facts, values) {
     Ok(b) => b
     // **区分失败来源**（CB-19）：decode 已经成功，这里失败说明「数值解出来
     // 之后无法再用声明的格式写回」（例如 HFP 的 56 位尾数超出 double 精度

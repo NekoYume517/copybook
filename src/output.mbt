@@ -62,11 +62,7 @@ fn cell_to_json(v : CellValue) -> Json {
     Bytes(bs) => {
       let sb = StringBuilder()
       for i = 0; i < bs.length(); i = i + 1 {
-        let v = bs[i].to_int()
-        let hi = (v >> 4) & 0xF
-        let lo = v & 0xF
-        sb.write_string(hex_lower(hi))
-        sb.write_string(hex_lower(lo))
+        write_hex_byte(sb, bs[i].to_int())
       }
       Json::string(sb.to_string())
     }
@@ -79,27 +75,29 @@ fn cell_to_json(v : CellValue) -> Json {
 fn bytes_to_hex_lower(bs : Bytes) -> String {
   let sb = StringBuilder()
   for i = 0; i < bs.length(); i = i + 1 {
-    let v = bs[i].to_int()
-    sb.write_string(hex_lower((v >> 4) & 0xF))
-    sb.write_string(hex_lower(v & 0xF))
+    write_hex_byte(sb, bs[i].to_int())
   }
   sb.to_string()
 }
 
 ///|
-fn hex_lower(v : Int32) -> String {
-  if v < 10 {
-    v.to_string()
-  } else {
-    match v {
-      10 => "a"
-      11 => "b"
-      12 => "c"
-      13 => "d"
-      14 => "e"
-      _ => "f"
-    }
-  }
+/// 把一个小写十六进制数字直接写进 `StringBuilder`。
+///
+/// **不返回 String**（2026-12-03 性能轮）：旧实现 `hex_lower(v) -> String`
+/// 每调用一次就产出一个新字符串（0..9 走 `to_string()`，每次都是分配），
+/// 而所有渲染点都是「每字节调两次」。一个 2000 字节的空洞因此要分配约
+/// 4000 个短字符串 —— `__filler_hex` / `__tail_hex` 携带大 FILLER 区时，
+/// 这是解码那类布局的主要常数开销。写出字符与旧实现逐字节相同。
+fn write_hex_digit(sb : StringBuilder, v : Int32) -> Unit {
+  let d = if v < 10 { 0x30 + v } else { 0x57 + v }
+  sb.write_char(d.unsafe_to_char())
+}
+
+///|
+/// 把一个字节写成两位小写十六进制。
+fn write_hex_byte(sb : StringBuilder, v : Int32) -> Unit {
+  write_hex_digit(sb, (v >> 4) & 0xF)
+  write_hex_digit(sb, v & 0xF)
 }
 
 ///|
@@ -178,10 +176,8 @@ fn layout_tail_gap_bytes(
   let mut any = false
   for (s, e) in gaps {
     for i = s; i < e; i = i + 1 {
-      let v = record[i].to_int()
       any = true
-      sb.write_string(hex_lower((v >> 4) & 0xF))
-      sb.write_string(hex_lower(v & 0xF))
+      write_hex_byte(sb, record[i].to_int())
     }
   }
   if !any {
@@ -221,10 +217,8 @@ fn layout_filler_gap_bytes(
   let mut any = false
   for (s, e) in gaps {
     for i = s; i < e; i = i + 1 {
-      let v = record[i].to_int()
       any = true
-      sb.write_string(hex_lower((v >> 4) & 0xF))
-      sb.write_string(hex_lower(v & 0xF))
+      write_hex_byte(sb, record[i].to_int())
     }
   }
   if !any {
@@ -246,8 +240,23 @@ pub fn render_jsonl(
   rows : Array[Map[String, CellValue]],
 ) -> String {
   let sb = StringBuilder()
+  // **没有静态空洞 = 没有动态空洞**（2026-12-03 性能轮）：
+  // `written_intervals(layout, Some(row))` 只会比 `written_intervals(layout,
+  // None)` 多（值为非 Null 的重定义视图会写，而 `None` 一律按「不写」估），
+  // 所以 `complement_gaps` 的动态结果只能是静态结果的**子集**。静态洞集为
+  // 空时，逐行再算两遍空洞是纯浪费 —— 而且那两遍各带一次排序。
+  // 绝大多数真实布局没有洞，这条短路把每条记录省下两次 O(字段数 log 字段数)。
+  let has_gaps = layout_static_gaps(layout).length() > 0
   for row in rows {
     let obj : Map[String, Json] = Map([])
+    let nib : Map[String, Json] = Map([])
+    let floats : Map[String, Json] = Map([])
+    // **一遍遍历产出三份旁路信息**（2026-12-03 性能轮）：此前这里对
+    // `layout.fields` 走了三趟，每趟都为每个字段调一次 `field_value`
+    // （一次 map 查找 + 可能一次下标剥离）。值是同一个值，查三遍没有意义。
+    // 键的插入顺序保持不变（先全部字段，再按 __nibbles / __float_hex /
+    // __tail_hex / __tail_gap / __filler_hex / __filler_gap 追加），
+    // 输出与旧实现逐字节相同。
     for field in layout.fields {
       // 取值口径与 encode_field / parse_jsonl_row / field_will_write 同一个
       // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
@@ -256,22 +265,6 @@ pub fn render_jsonl(
         None => Null
       }
       obj[field.path] = cell_to_json(v)
-    }
-    // **字节保真的旁路信息**：decoded 值里可能带着原始符号 / 填充半字节
-    // （见 FIDELITY.md）。JSON 数字没有地方放这些位，若不单独带出来，
-    // 「decode → JSONL → encode」这条路径就只能按默认写法重编码，
-    // 结果是 `01 23 4F` 变成 `01 23 4C`、`F1 F2 C3` 变成 `F1 F2 F3`。
-    //
-    // 用 `__nibbles` 这个保留键承载：`{"字段路径": {"sign": 12, "pad": 15}}`。
-    // 键名以双下划线开头，不会与 COBOL 字段名冲突（COBOL 标识符不允许
-    // 下划线开头）。只有真的存在 nibble 信息时才写这个键，
-    // 普通记录（无十进制字段）的 JSONL 输出保持不变。
-    let nib : Map[String, Json] = Map([])
-    for field in layout.fields {
-      let v = match field_value(field, row) {
-        Some(x) => x
-        None => Null
-      }
       match v {
         Decimal(d) =>
           match (d.sign_nibble, d.pad_nibble) {
@@ -289,9 +282,20 @@ pub fn render_jsonl(
               nib[field.path] = Json::object(entry)
             }
           }
+        FloatRaw(_, raw) =>
+          floats[field.path] = Json::string(bytes_to_hex_lower(raw))
         _ => ()
       }
     }
+    // **字节保真的旁路信息**：decoded 值里可能带着原始符号 / 填充半字节
+    // （见 FIDELITY.md）。JSON 数字没有地方放这些位，若不单独带出来，
+    // 「decode → JSONL → encode」这条路径就只能按默认写法重编码，
+    // 结果是 `01 23 4F` 变成 `01 23 4C`、`F1 F2 C3` 变成 `F1 F2 F3`。
+    //
+    // 用 `__nibbles` 这个保留键承载：`{"字段路径": {"sign": 12, "pad": 15}}`。
+    // 键名以双下划线开头，不会与 COBOL 字段名冲突（COBOL 标识符不允许
+    // 下划线开头）。只有真的存在 nibble 信息时才写这个键，
+    // 普通记录（无十进制字段）的 JSONL 输出保持不变。
     if nib.size() > 0 {
       obj["__nibbles"] = Json::object(nib)
     }
@@ -304,18 +308,6 @@ pub fn render_jsonl(
     // encode 前由 parse_jsonl_row 还原成 `FloatRaw`，encode 优先写回原字节。
     // 只有真的超出 `Double` 精度的字段才写这个键——绝大多数记录的 JSONL
     // 输出保持不变。
-    let floats : Map[String, Json] = Map([])
-    for field in layout.fields {
-      let v = match field_value(field, row) {
-        Some(x) => x
-        None => Null
-      }
-      match v {
-        FloatRaw(_, raw) =>
-          floats[field.path] = Json::string(bytes_to_hex_lower(raw))
-        _ => ()
-      }
-    }
     if floats.size() > 0 {
       obj["__float_hex"] = Json::object(floats)
     }
@@ -328,7 +320,7 @@ pub fn render_jsonl(
     // `__tail_hex` 把这段字节以十六进制带出，encode 前由 parse_jsonl_row 还原。
     // 全 0x40 的形态**也带出**（CB-27）：不带的话 decode 自己的输出会被
     // encode 当成「被人删了键」而拒收。
-    let tail = layout_tail_gap_bytes(layout, row)
+    let tail = if has_gaps { layout_tail_gap_bytes(layout, row) } else { None }
     if tail is Some((hex, gaps)) {
       obj["__tail_hex"] = Json::string(hex)
       // **几何旁路**（B1，2026-11-12）：光有字节序列，encode 只能比长度，比
@@ -342,7 +334,11 @@ pub fn render_jsonl(
     // 要么在 CB-20-3 之后直接拒绝。与 __tail_hex 同一手法：`__filler_hex`
     // 按偏移序携带空洞字节，parse_jsonl_row / encode_record 回填。
     // 全 0x40 的形态**也带出**（CB-27），理由同上一条。
-    let filler = layout_filler_gap_bytes(layout, row)
+    let filler = if has_gaps {
+      layout_filler_gap_bytes(layout, row)
+    } else {
+      None
+    }
     if filler is Some((hex, gaps)) {
       obj["__filler_hex"] = Json::string(hex)
       obj["__filler_gap"] = gap_intervals_json(gaps)
