@@ -11,3 +11,11 @@ __pycache__/
 # 基准脚手架生成的输入/输出（体积大，可复现，不入库）
 bench/data/
 bench/results/
+bench/*.dat
+bench/*.jsonl
+bench/*.cpy
+bench/*.txt
+bench/*.json
+bench/*.sha256
+bench/*.cpuprofile
+bench/*.prof
