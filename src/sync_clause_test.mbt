@@ -21,17 +21,20 @@
 //
 // ## 本轮修复的范围（诚实说明）
 //
-// **不实现 IBM 对齐**。理由：对齐会改变全部现有布局语义与偏移（半字/全字、
-// COMP-1/2/3 各不相同，还牵涉组项边界），是一个独立的功能级改动，在
-// 「修 bug」的范畴里做等于悄悄改变公开契约。
+// NEW-4（2026-11-04）当时**只让缺陷可见**：把 `SYNC` 记录进
+// `FieldLayout.is_synced`、逐行标注、写进 README 的「已声明的简化」。
+// 那个决定之后被验收否掉了（2026-12-04：「COMP SYNC 字段对齐计算错误，
+// 导致标准定长记录的字段偏移和记录长度错误，无法解码」）。
 //
-// 本轮做的是**让缺陷可见**：
-//   1. `SYNC` 不再被静默吞掉，而是记录到 `FieldLayout.is_synced`；
-//   2. `layout` 输出对每个 SYNC 字段逐行标注，并在末尾给出汇总警告；
-//   3. 用户文档（README 的「已声明的简化」清单）写明这条限制。
+// **对齐现在已实现**，本文件因此从「缺陷可见性」回归升格为**结果正确性**回归：
+// 它锁的是「A@0、slack@1、B@2、C@4、记录 5 字节」这组 IBM 口径的值。
+// 更完整的家族级判据（边界表 / 位数的两种口径 / 组级 OCCURS 尾部 slack /
+// REDEFINES 不对齐 / 无 SYNC 布局逐字节不变 / IBM 与 Fujitsu 两道例题）
+// 在 `src/sync_alignment_class_test.mbt`。
 //
-// 这样使用者在同一条命令的输出里就能看到「这份 copybook 有 SYNC，偏移与
-// IBM 不同」，而不是等到数值算错才怀疑工具。
+// 方法教训（重要，别再犯）：本文件从没人怀疑过，是因为它的注释把缺陷
+// 写成了「有意的限制」—— 之后任何「代码与自身文档是否一致」的审计都会
+// 答 YES。判据必须来自外部规范。详见 `INVARIANTS.md` C-7。
 
 ///|
 fn sync_layout() -> RecordLayout raise ParseError {
@@ -71,14 +74,22 @@ test "NEW-4: layout 输出逐行标注 SYNC 并给出汇总警告" {
   let text = render_layout(layout)
   // 逐行标注：B 那行带标记
   assert_true(
-    text.contains("[SYNC: alignment not implemented, offsets differ from IBM]"),
+    text.contains(
+      "[SYNC: aligned to 2-byte boundary (slack bytes precede this item)]",
+    ),
   )
   // 汇总警告
-  assert_true(text.contains("WARNING:"))
+  assert_true(text.contains("NOTE:"))
   assert_true(text.contains("SYNC/SYNCHRONIZED"))
-  // 布局本身仍是「不对齐」的旧口径（记录 4 字节），这是**已知限制**而非回归：
-  // 若将来实现对齐，这条断言会红，届时同步更新为 IBM 的 5 字节。
-  inspect(layout.byte_length, content="4")
+  // **IBM 口径：5 字节**（2026-12-04 验收修复兑现了这里的预告）。
+  //
+  // 这条断言原本写的是 4 字节，并注明「若将来实现对齐，这条断言会红，
+  // 届时同步更新为 IBM 的 5 字节」—— 预言是准确的，只是没人去实现。
+  // A@0、slack@1、B@2..3（S9(4) COMP，m=2）、C@4。
+  inspect(layout.byte_length, content="5")
+  inspect(layout.find("R.A").unwrap().offset, content="0")
+  inspect(layout.find("R.B").unwrap().offset, content="2")
+  inspect(layout.find("R.C").unwrap().offset, content="4")
 }
 
 ///|

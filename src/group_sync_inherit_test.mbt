@@ -17,17 +17,19 @@
 //     exit 0，**零警告**
 //
 // 叶子级 `05 A PIC S9(4) COMP SYNC.` 会逐行标注
-// `[SYNC: alignment not implemented, offsets differ from IBM]` 并在末尾给出
+// `[SYNC: aligned to <m>-byte boundary ...]` 并在末尾给出
 // 汇总警告；写在同一份 copybook 的**组项**上时，同一个 `SYNC` 一个字都不提。
 //
 // ## 为什么是缺陷
 //
 // 1. IBM 语义：`SYNCHRONIZED` 写在组项上时**等价于写在组内每个基本项上**
 //    （Enterprise COBOL LR, SYNCHRONIZED clause），组内带 SYNC 的 COMP
-//    字段同样要求半字/全字对齐、其前可能被填充。本实现既然不解对齐，就必须
-//    如实告知 —— README「`SYNC` / `SYNCHRONIZED` 不实现 IBM 对齐」一节承诺
-//    「`layout` 命令会对**每个 SYNC 字段**逐行标注并在末尾给出汇总警告」，
-//    组级写法落在这个承诺之外，用户拿到一份看起来权威的错布局却没有任何信号。
+//    字段同样要求半字/全字对齐、其前可能被填充。本实现在 2026-12-04 之前
+//    **不解对齐**，当时只能如实告知 —— README 承诺「`layout` 命令会对**每个**
+//    SYNC 字段逐行标注并在末尾给出汇总警告」，而组级写法落在这个承诺之外。
+//    对齐已实现，所以现在锁的是**继承真的生效**：组项上的 `SYNC` 必须让组内
+//    每个 COMP / COMP-1 / COMP-2 各自对齐到自己的边界（`P` 边界 2、`Q` 边界 4），
+//    而不是只把标志留在组上。
 // 2. 与同族历史一致：组级 `USAGE` / `SIGN` 已实现继承（CB-B6/R6），组级
 //    `JUSTIFIED` / `BLANK WHEN ZERO` 因为「声明不生效」被显式拒绝（2026-11-11）。
 //    组级 `SYNC` 是同类里唯一既不下传、也不报错的一种：声明被原地丢弃。
@@ -84,8 +86,8 @@ test "layout report warns for group-level SYNC too" {
     "01 R.\n    05 G SYNC.\n        10 A PIC S9(4) COMP.\n        10 B PIC X(2).\n",
   )
   let text = render_layout(layout)
-  assert_true(text.contains("[SYNC: alignment not implemented"))
-  assert_true(text.contains("WARNING: 2 field(s) declare SYNC/SYNCHRONIZED"))
+  assert_true(text.contains("[SYNC: aligned to"))
+  assert_true(text.contains("NOTE: 2 field(s) declare SYNC/SYNCHRONIZED"))
 }
 
 ///|

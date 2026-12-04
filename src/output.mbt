@@ -498,7 +498,7 @@ pub fn layout_sync_warning(count : Int32) -> String {
   if count <= 0 {
     return ""
   }
-  "WARNING: \{count} field(s) declare SYNC/SYNCHRONIZED. This subset does not implement IBM half-word/full-word alignment: offsets above are computed without padding, so they differ from what a real z/OS compiler produces. Do not use this layout to read host data containing SYNC fields."
+  "NOTE: \{count} field(s) declare SYNC/SYNCHRONIZED. IBM half-word/full-word/double-word alignment is applied: slack bytes are inserted immediately before each such item and are included in the containing group length; a group with OCCURS that contains a SYNC item also carries trailing slack at the end of every occurrence. Record lengths and offsets therefore match a real z/OS compiler for these clauses. The slack bytes themselves are uncovered storage: they surface as hole segment(s) in the warning below, and their content on the host is undefined. Pin them with __filler_hex if you need to write records back."
 }
 
 ///|
@@ -668,17 +668,25 @@ pub fn render_layout(layout : RecordLayout) -> String {
       unreportable_count = unreportable_count + 1
       sb.write_string("   [PIC: out of supported decimal domain]")
     }
-    // **SYNC 警告**（NEW-4，2026-11-04 审计）：
-    // `SYNC` / `SYNCHRONIZED` 在 IBM 上是**对齐要求**——带 SYNC 的 COMP 字段
-    // 必须落在半字/全字边界上，它前面的字段因此可能被填充（记录变长）。
-    // 本子集不实现对齐（见 `FieldLayout.is_synced`），所以这份 copybook 的
-    // 偏移与真实 IBM 布局不同：拿它去读主机数据，每个 COMP 数值都会是错位
-    // 解出的错误值，而 verify 抓不到（布局自洽，往返当然一致）。
-    // 这里逐行标注，让使用者当场看见，而不是静默给出看起来权威的错布局。
+    // **SYNC 标注**（2026-12-04 验收修复：对齐已实现）。
+    //
+    // 历史：NEW-4（2026-11-04）只把 SYNC 记录成 `is_synced` 并打印
+    // 「alignment not implemented, offsets differ from IBM」，把「实现
+    // IBM 对齐」列为**已声明的简化**。那条声明本身没错，但它让后续每一轮
+    // 审计都以「代码与自身文档一致」为判据 —— 于是四轮都答 YES，直到验收
+    // 用一个真实记录长度否掉它。教训写在 `INVARIANTS.md` C-5。
+    //
+    // 现在逐行标注**实际生效的边界**：m>0 才有 slack；DISPLAY / COMP-3 上
+    // 的 SYNC 是空声明（IBM 把这种情况的 SYNC 当注释）。
     if field.is_synced {
-      sb.write_string(
-        "   [SYNC: alignment not implemented, offsets differ from IBM]",
-      )
+      let m = sync_alignment_boundary(field.pic)
+      if m > 0 {
+        sb.write_string(
+          "   [SYNC: aligned to \{m}-byte boundary (slack bytes precede this item)]",
+        )
+      } else {
+        sb.write_string("   [SYNC: no effect for this USAGE]")
+      }
     }
     sb.write_char('\n')
   }

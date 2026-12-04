@@ -281,22 +281,43 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 
 EBCDIC 使用 **cp037**（US/Canada）。ASCII 与 EBCDIC 的数字位置完全不同——`'0'` 在 ASCII 是 `0x30`，在 EBCDIC 是 `0xF0`。
 
-**`SYNC` / `SYNCHRONIZED` 不实现 IBM 对齐。** IBM 上 SYNC 是**对齐要求**：
-带 SYNC 的 COMP 字段必须落在半字/全字边界，它前面的字段因此可能被填充，
-记录变长。例如 `05 A PIC X(1). 05 B PIC S9(4) COMP SYNC. 05 C PIC X(1).`
-在 z/OS 上是 A@0、**B@2**、C@4、记录 **5** 字节；本实现按无填充算，
-给 A@0、B@1、C@3、记录 **4** 字节。
+**`SYNC` / `SYNCHRONIZED` 实现 IBM 对齐（2026-12-04 验收修复）。**
 
-后果不是「差一个字节」，而是**拿这份布局去解主机数据时，每个 COMP 数值
-都会从错误偏移读出错误值，而 `verify` 抓不到**——布局自洽，decode→encode
-当然逐字节一致。因此 **四个子命令都会出声**：`layout` 对每个 SYNC 字段
-逐行标注 `[SYNC: alignment not implemented, offsets differ from IBM]` 并在
-末尾给出汇总警告；`decode` / `encode` / `verify` 则在 stderr 上打同一条
-汇总警告（`verify` 的那条排在 `... record(s) OK` 结论之前，`2>&1` 合并后
-也是「先警告、后结论」）。这个标志也作为 `FieldLayout.is_synced` 出现在
-API 里。读到警告就说明这份 copybook 不能直接用来读主机数据，需要先在
-copybook 层按 IBM 规则手工插入填充字段（或等本实现支持对齐）。回归测试：
-`src/sync_clause_test.mbt`、`cmd/copybook/sync_warning_wbtest.mbt`。
+IBM 上 SYNC 是**对齐要求**：带 SYNC 的二进制项必须落在其自然边界上，
+它前面的字段因此可能被填充，记录变长。边界按
+[IBM "Slack bytes within records"](https://www.ibm.com/docs/en/cobol-zos/6.4.0?topic=clause-slack-bytes-within-records)
+与 [Fujitsu COBOL2000 表 16](https://bs2manuals.ts.fujitsu.com/psCOBOL2000V16en/synchronized-clause-cobol-compiler-reference-manual-2022-11-162-22036866.html)：
+
+| USAGE | SYNC 后边界 |
+|---|---|
+| BINARY / COMP / COMP-4 / COMP-5 | 1-4 位 → 半字(2)；**>= 5 位 → 字(4)** |
+| COMP-1 | 字(4) |
+| COMP-2 | 双字(8) |
+| DISPLAY / COMP-3 / PACKED-DECIMAL | 不参与对齐（SYNC 当注释） |
+
+「位数」是 PIC 里数字位的**总数**：`S9(4)V99` 是 6 位 → 边界 4（不是 2）。
+
+规则细节：slack 字节插在对齐项**之前**并计入所属组长度；`REDEFINES` 视图
+**不**参与对齐（IBM 把这一点交给程序员）；组带 `OCCURS` 且含 SYNC 项时，
+元素长度向上取整到组内**最大** m，slack 追加在**每个元素末尾**；叶子自带
+`OCCURS` 同理；组级 `SYNC` 向下继承到组内每个 COMP / COMP-1 / COMP-2。
+
+例如 `05 A PIC X(1). 05 B PIC S9(4) COMP SYNC. 05 C PIC X(1).`
+在 z/OS 上是 A@0、slack@1、**B@2**、C@4、记录 **5** 字节 —— 本实现给出同样的值。
+
+**两道外部例题逐值复现**（这是判据，不是自洽）：IBM 文档的 `WORK-RECORD`
+（1000-hole 无关，纯 SYNC）标准答案 **161 字节**；Fujitsu EXAMPLE 7-29 的
+`G@0 / H@8 / A=B=12 字节`。回归测试：`src/sync_clause_test.mbt`、
+`src/sync_alignment_class_test.mbt`、`cmd/copybook/sync_warning_wbtest.mbt`。
+
+> **这条曾经是本仓最严重的方法失败，留档警惕。** 2026-11-04～2026-12-03 期间
+> 它被写成「**已声明的简化**」：`layout` 逐行标注
+> `[SYNC: alignment not implemented, offsets differ from IBM]`，README 把
+> 「不实现对齐」列为有意的限制。于是之后四轮审计都以「代码与自身文档一致」
+> 为判据，全部答 YES；其中一轮的「独立 oracle」实现的也是本仓的无对齐规则，
+> 对拍 0 失配；当时 878 条测试锁的都是 `decode∘encode == id`，而自洽在**任何**
+> 偏移方案下都成立，所以 `verify` 一路报 `byte-identical`。最终由验收用
+> 一个真实记录长度否掉。详见 `INVARIANTS.md` C-7。
 
 > **第二十轮（2026-11-28）补的洞**：警告此前只长在 `render_layout` 里，
 > 而只有 `layout` 会调它 —— `verify` 对一份带 SYNC 的 copybook 报

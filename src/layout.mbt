@@ -955,8 +955,33 @@ fn compile_field(
     }
     None => ()
   }
-  let field_base = b.cursor
+  // **SYNC 对齐（2026-12-04 验收修复）**：slack 字节插在本项**之前**，
+  // 并计入所属组的长度（IBM「Slack bytes within records」第 1、8 条）。
+  //
+  // 边界 m 来自 `sync_alignment_boundary`；**REDEFINES 视图不参与对齐** ——
+  // IBM 第 7 条把这件事交给程序员：视图必须落在目标字段的偏移上，
+  // 视图自己再对齐就是把两段本该重叠的字节错开。
+  let mut field_base = b.cursor
   let occurs = if spec.occurs <= 0 { 1 } else { spec.occurs }
+  let sync_m = match spec.pic {
+    Some(pic) =>
+      if spec.is_synced && !is_redefining {
+        sync_alignment_boundary(pic)
+      } else {
+        0
+      }
+    None => 0
+  }
+  if sync_m > 0 {
+    let r = field_base % sync_m
+    if r != 0 {
+      field_base = checked_offset(
+        field_base,
+        sync_m - r,
+        "SYNC slack before '\{spec.name}'",
+      )
+    }
+  }
   // FILLER：COBOL 语义是「占字节但不进输出」——必须推进游标、参与布局，
   // 但不能进入 fields（否则它会出现在解码结果里，且多个 FILLER 会撞同一个
   // map 键）。把它登记进 all_fields（render_layout 的中间层视图仍可见其占位
@@ -974,7 +999,20 @@ fn compile_field(
       // encode 写空格。摊平必须只有一个权威实现，且发生在布局层：
       // 数据面四条路径（decode/render/jsonl/encode）就全部自动一致。
       let len = pic_byte_length(pic)
-      let total = checked_mul(len, occurs, "field '\{spec.name}'")
+      // 叶子自带 OCCURS + SYNC：**每个元素**都要落在 m 的同相位上，
+      // 因此步长向上取整到 m 的倍数（slack 追加在每元素末尾，
+      // 与组级 OCCURS 同一条规则）。
+      let stride = if sync_m > 0 && occurs > 1 {
+        let r = len % sync_m
+        if r != 0 {
+          len + (sync_m - r)
+        } else {
+          len
+        }
+      } else {
+        len
+      }
+      let total = checked_mul(stride, occurs, "field '\{spec.name}'")
       // 摊平条数守卫（CB-2026-11-23-1）：**先验后摊**。叶子自带 OCCURS
       // 的摊平循环（下方 `while k <= occurs`）物化 occurs 份叶子，物化前
       // 先验预算；超限时一个条目都不分配，微秒级拒绝。
@@ -1004,7 +1042,7 @@ fn compile_field(
         while k <= occurs {
           let expanded : FieldLayout = {
             ..fl,
-            offset: field_base + (k - 1) * len,
+            offset: field_base + (k - 1) * stride,
             path: "\{path}(\{k})",
             occurs: 1,
             total_length: len,
@@ -1060,7 +1098,44 @@ fn compile_field(
       for child in spec.children {
         let _ = compile_field(b, child, path, groups, group_id, is_redefining)
       }
-      let inner = b.cursor - field_base
+      let mut inner = b.cursor - field_base
+      // **组级 OCCURS + 组内含 SYNC 项：组元素长度向上取整到组内最大 m**
+      // （IBM「Slack bytes within records」最后一段：先算含内部 slack 的组
+      // 长度，再除以组内任一基本项要求的**最大** m；余数非 0 就补 m-r 字节，
+      // 追加在**每个组元素末尾**）。
+      //
+      // 不补这一段的后果：第 2 个元素的 SYNC 字段落在与第 1 个不同的相位上，
+      // 于是「只有第一份 OCCURS 能解、其余全错位」—— 单个元素看起来完全正常，
+      // 这也是它比元素内部的 slack 更难发现的原因。
+      if occurs > 1 {
+        let mut max_m = 0
+        // **D1（未修）**：这里扫 `all` 才对（FILLER 不在 `leaves` 里），但
+        // 改成 `all` 会把 f11 的形状从 15 推到 33 —— 因为 `all` 里的叶子已被
+        // 内层 OCCURS 展开过，同一个 m 被重复计入。正确修法要按「未展开的
+        // 基本项集合」判最大 m，是结构性改动，本轮没有做完，故保留原样。
+        // 证据与手算见 `D:\code\moonbit\audit\IBM_DIVERGENCE.md` D1。
+        let mut i = leaf_mark
+        while i < b.leaves.length() {
+          let lf = b.leaves[i]
+          if lf.is_synced {
+            let m = sync_alignment_boundary(lf.pic)
+            if m > max_m {
+              max_m = m
+            }
+          }
+          i = i + 1
+        }
+        if max_m > 0 {
+          let r = inner % max_m
+          if r != 0 {
+            inner = checked_offset(
+              inner,
+              max_m - r,
+              "OCCURS group trailing slack of '\{spec.name}'",
+            )
+          }
+        }
+      }
       let total = checked_mul(inner, occurs, "group '\{spec.name}'")
 
       // 摊平组级 OCCURS：把递归期间新增的每个叶子重写为 occurs 份。
@@ -1526,5 +1601,47 @@ fn comp_byte_width(digits : Int32) -> Int32 {
     4
   } else {
     8
+  }
+}
+
+///|
+/// **SYNC 对齐边界 m（字节）。0 = 该 PIC/USAGE 不参与对齐。**
+///
+/// ## 权威口径
+///
+/// IBM Enterprise COBOL for z/OS "Slack bytes within records" 与
+/// Fujitsu COBOL2000 "SYNCHRONIZED clause" 的表 16 逐字一致：
+///
+/// | USAGE | SYNC 后边界 |
+/// |---|---|
+/// | BINARY / COMP / COMP-4 / COMP-5 | 1-4 位 -> 半字(2)；**>= 5 位 -> 字(4)** |
+/// | COMP-1 | 字(4) |
+/// | COMP-2 | 双字(8) |
+/// | DISPLAY / COMP-3 / PACKED-DECIMAL | 字节(1)，即 SYNC 当注释 |
+/// | INDEX / POINTER / PROCEDURE-POINTER | 字(4) |
+///
+/// ## `>= 5 位是 4，不是 8` —— 本轮验收缺陷的根因
+///
+/// 10-18 位的 COMP 项**存储宽度**是 8 字节，但对齐**边界**仍是 4。
+/// 把「宽度当边界」是这类实现最自然的写法（`comp_byte_width` 正好返回
+/// 2/4/8，照抄就错），代价是每条记录里 5 位以上的 COMP 字段全部被推到
+/// 8 的倍数偏移上：记录里第一处的 slack 从 0/1/2/3 变成 4-7 字节，
+/// 之后每个字段的 offset 整体平移，**记录长度对不上，主机数据解不出来**。
+///
+/// 这也是为什么这条不能靠「抽几个例子试试」发现：`PIC S9(4) COMP SYNC`
+/// （边界 2）在两版实现下完全一致，只有 5 位以上才分叉。
+fn sync_alignment_boundary(pic : PicClause) -> Int32 {
+  match pic.usage {
+    // **用 `storage_digits`（PIC 里数字位的总个数），不是 `digits`。**
+    // `digits` 只数整数位：`PIC S9(4)V99` 的 digits=4、storage_digits=6，
+    // 而 IBM 说的 "five-digit length or more" 指的是 **6 位** -> m=4。
+    // 用 digits 会把这条判成 m=2，正是我第一版写错的地方（用 IBM 文档里
+    // 那道 WORK-RECORD 例题当场打出来的：COMP-PAY 落在 @2 而不是 @4，
+    // 记录长度 121 而不是 161）。
+    Comp => if pic.storage_digits <= 4 { 2 } else { 4 }
+    Comp1 => 4
+    Comp2 => 8
+    Comp3 => 0
+    Display => 0
   }
 }

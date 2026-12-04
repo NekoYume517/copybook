@@ -83,8 +83,10 @@ test "CB-20-1: SYNC 警告文案只有一个实现，count=0 时为空串（不�
   let w = @lib.layout_sync_warning(3)
   assert_true(w.contains("3 field(s)"))
   assert_true(w.contains("SYNC/SYNCHRONIZED"))
-  // 警告必须点明「别拿它读主机数据」——这是 NEW-4 的全部要点
-  assert_true(w.contains("Do not use this layout to read host data"))
+  // 文案必须点明**对齐已经生效**（NEW-4 那句「别拿它读主机数据」在
+  // 2026-12-04 之后是假的：对齐已实现，记录长度与 z/OS 编译器一致）
+  assert_true(w.contains("alignment is applied"))
+  assert_true(w.contains("slack bytes are inserted immediately before"))
   // 不带结尾换行：`render_layout` 自己补、CLI 走 `eprintln`，各自负责
   assert_false(w.contains("\n"))
 }
@@ -159,8 +161,12 @@ test "CB-21-2: CLI 不再扫源文本（两套口径的根源已删除）" {
 test "CB-20-1: 有 SYNC 的布局 verify 仍 exit 0（警告不是拒绝）" {
   let cpy = "_cb212_sync.cpy"
   let dat = "_cb212_sync.dat"
-  // 布局 4 字节（本子集不做对齐）、数据 4 字节、往返自洽
-  cb212_write(cpy, dat, b"\xC1\x00\x01\xC2")
+  // **布局 5 字节**（2026-12-04 验收修复：SYNC 对齐已实现）、数据 5 字节。
+  //
+  //   A@0 = C1 | slack@1 = 00 | B@2..3 = 00 01（S9(4)/9(4) COMP，m=2）| C@4 = C2
+  //
+  // 修复前这里是 4 字节 `C1 00 01 C2`（B@1，与 IBM 错开 1 字节）。
+  cb212_write(cpy, dat, b"\xC1\x00\x00\x01\xC2")
   let opts : Options = {
     copybook: Some(cpy),
     data: Some(dat),
