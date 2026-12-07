@@ -668,7 +668,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
       return EXIT_USAGE
     }
   }
-  let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
+  let (layout, _) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
       diag(msg)
@@ -743,7 +743,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
 
 ///|
 /// 子命令：encode
-fn cmd_encode(opts : Options, out : (String) -> Unit) -> Int32 {
+fn cmd_encode(opts : Options, _out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -765,7 +765,7 @@ fn cmd_encode(opts : Options, out : (String) -> Unit) -> Int32 {
       return EXIT_USAGE
     }
   }
-  let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
+  let (layout, _) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
       diag(msg)
@@ -876,7 +876,7 @@ fn cmd_encode(opts : Options, out : (String) -> Unit) -> Int32 {
 
 ///|
 /// 子命令：verify（往返自检）
-fn cmd_verify(opts : Options, out : (String) -> Unit) -> Int32 {
+fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
     Some(p) => p
     None => {
@@ -891,7 +891,7 @@ fn cmd_verify(opts : Options, out : (String) -> Unit) -> Int32 {
       return EXIT_USAGE
     }
   }
-  let (layout, cpy_text) = match load_layout_with_text(cpy, opts.float_mode) {
+  let (layout, _) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
       diag(msg)
@@ -1177,7 +1177,7 @@ fn run_cli(
 ///|
 fn main {
   let all = @env.args()
-  let args : Array[String] = Array::new(capacity=all.length())
+  let args : Array[String] = Array(capacity=all.length())
   // index 0 放「程序自身」：wasm/wasm-gc 取 `all[0]`，js 取 `all[1]`（`all[0]` 是 node）。
   for i = argv_prefix - 1; i < all.length(); i = i + 1 {
     args.push(all[i])

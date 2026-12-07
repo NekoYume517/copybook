@@ -534,7 +534,7 @@ fn check_redefine_parentage(
 fn check_redefine_overlap(
   leaves : Array[FieldLayout],
   exempt_spans : Array[(Int32, Int32, Int32)],
-) -> Unit raise ParseError {
+) -> Unit {
   // **D3（2026-12-04 验收修复）：视图向后越出目标不是错误。**
   //
   // IBM「REDEFINES clause」：非 external 的被重定义项**没有长度约束**，

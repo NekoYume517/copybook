@@ -1483,7 +1483,6 @@ fn append_jsonl_carrier(
     // 这类洞不存在；无论给多少字节都没有位置可写
     return
   }
-  let sup_total = intervals_total(superset)
   let spec = match values.get(gap_key) {
     Some(Text(s)) =>
       match gap_spec_ranges(s) {

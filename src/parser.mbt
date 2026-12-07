@@ -847,10 +847,6 @@ fn parse_entry_clauses(
   let mut value_literal : String? = None
   // 显式写的 USAGE；None 表示没写（由 PIC 子句自带或默认 Display）
   let mut explicit_usage : Usage? = None
-  // USAGE 子句的位置（CB-46 的报错定位用）。与 pic_line 同一手法：本地记下
-  // 唯一需要的那组位置，不往下传参数。
-  let mut usage_line = 0
-  let mut usage_col = 0
   let mut sign_separate = false
   // SIGN SEPARATE 的位置；默认 TRAILING（COBOL 默认对带符号数值是 TRAILING）
   let mut sign_leading = false
@@ -897,8 +893,6 @@ fn parse_entry_clauses(
 
     // ---- USAGE [IS] ... ----
     if p.at_keyword("USAGE") {
-      usage_line = tok.line
-      usage_col = tok.column
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       explicit_usage = Some(parse_usage_word(p))
@@ -910,8 +904,6 @@ fn parse_entry_clauses(
       Keyword(w) =>
         match usage_from_word(w) {
           Some(u) => {
-            usage_line = tok.line
-            usage_col = tok.column
             let _ = p.advance()
             explicit_usage = Some(u)
             continue

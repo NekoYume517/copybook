@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.4`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.5`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -57,7 +57,7 @@ moon run --target js cmd/copybook -- layout --copybook examples/customer.cpy
 `preferred_target = "wasm"`。CI 取 CDN 的 `latest`，然后硬校验 `moon` 不低于
 `0.1.20261124`、`moonc` 不低于 `v1.0.0-rc1`：CDN 只发布 `latest`（带日期的版本 403），
 能钉住的是**语法级别**而不是某个字节版本，所以约束写成「不得更旧」。
-2026-11-30 的工具链 1.0 迁移实测记录见 `../HANDOVER.md` 第三十二节；本仓在
+2026-11-30 完成工具链 1.0 迁移实测；本仓在
 `moonc v1.0.0-rc1` 上的四门（check / fmt --check / test --release / build）与
 `wasm`、`wasm-gc`、`js` 三个后端的测试都是全绿，**没有需要改源码的语法断裂**。
 

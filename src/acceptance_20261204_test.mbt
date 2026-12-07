@@ -20,21 +20,6 @@ fn acc20261204_bytes(vals : Array[Int32]) -> Bytes {
   Bytes::from_array(out)
 }
 
-///|
-fn acc20261204_decode(
-  layout : RecordLayout,
-  rec : Bytes,
-) -> String raise ParseError {
-  match decode_record(layout, rec) {
-    Ok(m) =>
-      match m.get("R.C") {
-        Some(Text(s)) => s
-        _ => "<no R.C>"
-      }
-    Err(e) => raise InvalidLayout(e.to_display())
-  }
-}
-
 // ---------------------------------------------------------------------------
 // 1. D3：REDEFINES 视图长于目标时，视图不得推进游标
 // ---------------------------------------------------------------------------

@@ -35,7 +35,7 @@ Total tests: 917, passed: 917, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
-> `test "` 的条数并与本行比对）；逐轮记录见 `../../HANDOVER.md`。
+> `test "` 的条数并与本行比对）；逐轮维护记录见项目维护日志。
 
 ## 二、看字节布局（这是项目最有说服力的输出）
 

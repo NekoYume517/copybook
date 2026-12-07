@@ -1090,21 +1090,6 @@ fn decode_field(
             Ok(d) => Ok(Decimal(d))
             Err(e) => Err(e)
           }
-        // COMP-5：同一容器宽度，但取值是 native binary 满量程，跳过十进制
-        // 容量校验（D8，2026-12-04 验收修复）。
-        Comp5 =>
-          match
-            decode_binary(
-              bytes,
-              offset,
-              pic.signed,
-              pic.scale,
-              pic.storage_digits,
-              true,
-            ) {
-            Ok(d) => Ok(Decimal(d))
-            Err(e) => Err(e)
-          }
         Comp1 => decode_float_bytes(bytes, offset, false, float_mode)
         Comp2 => decode_float_bytes(bytes, offset, true, float_mode)
       }
