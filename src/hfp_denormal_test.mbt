@@ -1,17 +1,16 @@
-// CB-19 回归：HFP 非规格化尾数必须拒收，且 roundtrip_check 必须区分
-// 「解码失败」与「编码失败」两个来源。
+// HFP 未规格化尾数：**接受**并原样写回（2026-12-07 复审修正）。
 //
-// (a) 量级下溢的字节必须在 decode 侧拒收。
-//   HFP 的规格化尾数要求最高十六进制位非零：COMP-1 的 F ∈ [2^20, 2^24)、
-//   COMP-2 的 F ∈ [2^52, 2^56)。`exp7 == 0` 且 F 低于该下界时，
-//   值 = F/2^frac × 16^-64 < 2^-260 —— 正是 encode 报 underflow 的那一档。
-//   修复前这种字节 decode 会成功（`00 00 00 01` → 5.147557589468029e-85），
-//   encode 再把它拒掉，于是 verify 报错而 decode 说"没事"。
+// IBM z/Architecture 第 18 章把「最高十六进制位为 0」的尾数定义为
+// unnormalized：精度低，但存储格式合法，运算与主机导出数据都可能产生。
+// 早先实现按 CB-19 把它当非法拒收，会拒绝合法的 z/OS 记录；其值完全落在
+// `Double` 范围内（最小 2^-280），没有理由解不出。
 //
-// (b) `roundtrip_check` 内部先 decode 再 encode，两者都可能失败，旧实现把
-//   两者都归成同一个 DecodeError，CLI 因此把 encode 失败说成
-//   "decode failed"（实测 COMP-2 `7F FF FF FF FF FF FF FF`：decode 成功、
-//   encode 以 overflow 失败，却被报成 decode failed）。
+// 唯一的麻烦在写回：encode 对新值只能产出规格化形态，且 |v| < 2^-260 时
+// 报 underflow。因此 decode 对未规格化值产出 `FloatRaw(值, 原字节)`，
+// encode 原样写回；下面两条测试锁的就是「接受 + 字节恒等」。
+//
+// `roundtrip_check` 的「decode 失败 / encode 失败」归因仍由第 4 条锁定
+// （新建超界值走 encode 失败通道）。
 
 ///|
 fn hfp_short(bytes : Array[Int32]) -> Bytes {
@@ -23,34 +22,53 @@ fn hfp_short(bytes : Array[Int32]) -> Bytes {
 }
 
 ///|
-test "HFP COMP-1 denormalized tail below 2^-260 is rejected on decode (CB-19)" {
+test "HFP COMP-1 unnormalized tail is accepted and roundtrips byte-identically (CB-19)" {
   let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-1.\n"))
-  // exp7 = 0 且 F = 1（远低于规格化下界 2^20）：值 < 2^-260，encode 会拒
+  // exp7 = 0 且 F = 1：值 = 2^-280，低于规格化下界 2^-260，但 IBM 允许这种
+  // 未规格化存储。decode 必须接受，并产出带原始字节的 FloatRaw。
   let rec = hfp_short([0x00, 0x00, 0x00, 0x01])
   match decode_record(layout, rec) {
     Ok(m) =>
       match m.get("R.F") {
+        Some(FloatRaw(f, raw)) => {
+          assert_true(f > 0.0)
+          assert_eq(raw, rec)
+        }
         Some(Float(f)) =>
-          fail("decode must reject the underflowing HFP byte, got \{f}")
-        _ => fail("decode must reject the underflowing HFP byte")
+          fail("unnormalized HFP must carry raw bytes, got Float(\{f})")
+        _ => fail("decode must accept the unnormalized HFP byte")
       }
-    Err(e) => assert_true(e.to_display().contains("invalid numeric"))
+    Err(e) => fail("unnormalized HFP is valid IBM data: \{e.to_display()}")
   }
-  // 同样的字节经 roundtrip_check 也必须失败，且**归因到 decode**
-  match roundtrip_check(layout, rec) {
-    Ok(_) => fail("roundtrip must reject it too")
-    Err(_) => ()
-  }
+  assert_eq(roundtrip_check(layout, rec).unwrap(), None)
+  assert_eq(
+    encode_record(layout, decode_record(layout, rec).unwrap()).unwrap(),
+    rec,
+  )
 }
 
 ///|
-test "HFP COMP-2 denormalized tail below 2^-260 is rejected on decode (CB-19)" {
+test "HFP COMP-2 unnormalized tail is accepted and roundtrips byte-identically (CB-19)" {
   let layout = compile_layout(parse_copybook("01 R.\n  05 D COMP-2.\n"))
   let rec = hfp_short([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
   match decode_record(layout, rec) {
-    Ok(_) => fail("decode must reject the underflowing HFP long byte")
-    Err(e) => assert_true(e.to_display().contains("invalid numeric"))
+    Ok(m) =>
+      match m.get("R.D") {
+        Some(FloatRaw(f, raw)) => {
+          assert_true(f > 0.0)
+          assert_eq(raw, rec)
+        }
+        Some(Float(f)) =>
+          fail("unnormalized HFP must carry raw bytes, got Float(\{f})")
+        _ => fail("decode must accept the unnormalized HFP long byte")
+      }
+    Err(e) => fail("unnormalized HFP is valid IBM data: \{e.to_display()}")
   }
+  assert_eq(roundtrip_check(layout, rec).unwrap(), None)
+  assert_eq(
+    encode_record(layout, decode_record(layout, rec).unwrap()).unwrap(),
+    rec,
+  )
 }
 
 ///|

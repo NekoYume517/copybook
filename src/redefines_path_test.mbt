@@ -28,12 +28,20 @@ fn rp_layout_err(src : String) -> String {
 }
 
 ///|
-test "redefines path: same-named field in another group must not hide an overlap" {
-  let msg = rp_layout_err(
-    "01 R.\n  05 A PIC X(2).\n  05 G.\n    10 Y PIC X(2).\n  05 Y REDEFINES A PIC X(6).\n",
+test "redefines path: a view may extend past its target onto a later sibling (D3)" {
+  // D3（2026-12-04 验收修复）：REDEFINES 视图不推进游标，但可以比目标更长
+  // （IBM 非 external 无长度约束）。`R.Y` 只重定义 `R.A`，其超出部分物理上
+  // 覆盖 `R.G.Y` 是规格允许的；关键判据是 **R.Y 的起点是 A@0**，不是
+  // `R.G.Y` 的偏移。旧实现按裸名登记组会让视图指到错误的兄弟，这里验证
+  // 路径解析仍是「同父同层」。
+  let layout = compile_layout(
+    parse_copybook(
+      "01 R.\n  05 A PIC X(2).\n  05 G.\n    10 Y PIC X(2).\n  05 Y REDEFINES A PIC X(6).\n",
+    ),
   )
-  assert_true(msg.contains("overlaps"))
-  assert_true(msg.contains("R.G.Y"))
+  inspect(layout.find("R.Y").unwrap().offset, content="0")
+  inspect(layout.find("R.Y").unwrap().total_length, content="6")
+  inspect(layout.byte_length, content="6")
 }
 
 ///|
@@ -48,11 +56,14 @@ test "redefines path: two unrelated groups with the same leaf name stay separate
   let g2c = layout.find("R.G2.C").unwrap()
   assert_eq(g1a.offset, 0)
   assert_eq(g1b.offset, 0)
-  assert_eq(g2a.offset, 4)
-  assert_eq(g2c.offset, 4)
+  // D3（2026-12-04）：G1 的 B 视图不推进组游标，G1 单元素长度 = 2，
+  // 所以 G2 从 2 开始；G1.B 的超出字节与 G2 重叠在 IBM 是合法的。
+  assert_eq(g2a.offset, 2)
+  assert_eq(g2c.offset, 2)
   inspect(g1a.redefine_group, content=g1b.redefine_group.to_string())
   inspect(g2a.redefine_group, content=g2c.redefine_group.to_string())
   assert_true(g1a.redefine_group != g2a.redefine_group)
+  assert_eq(layout.byte_length, 4)
 }
 
 ///|

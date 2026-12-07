@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.3`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.4`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -147,7 +147,7 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 | `COMP-1` 尾数 | 24 位（6 个十六进制数字） | 24 位（隐含前导 1） |
 | `COMP-2` 尾数 | 56 位（14 个十六进制数字） | 53 位（隐含前导 1） |
 | NaN / ±Infinity | **没有** | 有 |
-| 渐进下溢 | **没有**（小于 2^-260 直接下溢） | 有非规格化数 |
+| 渐进下溢 | **没有**（新值编码下限 2^-260；原始数据可含未规格化尾数（COMP-1 最低 2^-280、COMP-2 最低 2^-312），decode 接受并原样写回） | 有非规格化数 |
 | ±0 | 尾数为 0，符号位保留 | 有专门的 ±0 编码 |
 
 **因此本项目要求显式声明浮点表示，不提供"猜"的模式：**
@@ -162,7 +162,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 
 选错的后果是**数值完全错误但不会报错**——`41 18 00 00` 按 IEEE 读出来是 9.5。这是把 HFP 的 `41 18 00 00` 当成 IEEE 754 解释后的结果；反过来把 IEEE 的 `3F C0 00 00` 当成 HFP 解释，也会得到无意义的值。所以 `layout` / `decode` / `encode` / `verify` 四个子命令都接受 `--float-mode`，且默认值写死为 `hfp`（有回归测试锁定，不允许悄悄改回 IEEE）。
 
-浮点字节保真：`COMP-2` 的 56 位尾数比 `Double` 多 3 位，`Double` 存不下低 3 位非零的值。本项目**不因此放弃字节保真**——decode 对这类值产出带原始字节的 `FloatRaw`，encode 原样写回，JSONL 用保留键 `__float_hex` 携带；因此 `decode → JSONL → encode` 仍然逐字节恒等（详见 [FIDELITY.md](FIDELITY.md) 第 5.1 节）。`.f` 字段里的数值本身是近似值，精确值以 `__float_hex` 为准。
+浮点字节保真：`COMP-2` 的 56 位尾数比 `Double` 多 3 位，`Double` 存不下低 3 位非零的值。本项目**不因此放弃字节保真**——decode 对这类值产出带原始字节的 `FloatRaw`，encode 原样写回，JSONL 用保留键 `__float_hex` 携带；因此 `decode → JSONL → encode` 仍然逐字节恒等（详见 [FIDELITY.md](FIDELITY.md) 第 5.1 节）。`.f` 字段里的数值本身是近似值，精确值以 `__float_hex` 为准。**未规格化尾数**（IBM 允许的合法存储形态；COMP-1 最低 2^-280、COMP-2 最低 2^-312）也走同一条旁路：decode 接受，encode 原样写回。
 
 ### 兼容范围速查
 
@@ -187,19 +187,28 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `PIC S9(n)V9(m)` 隐含小数 | ✅ |
 | 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节） |
 | `COMP` / `COMP-4` 二进制 | ✅ |
+| `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程；2/4 字节完整，8 字节 ≤ Int64（上半段显式拒绝，见数值容量说明） |
 | `COMP-3` 打包十进制 | ✅ |
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
-| `REDEFINES` | ✅ 视图必须与目标**同层同父**，且不得与其他字段的字节重叠（见下方限制） |
+| `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
 | `SIGN ... SEPARATE` | ✅ 仅数值项：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；字符项/编辑型上写 `SIGN ... SEPARATE` 在解析期拒绝 |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
-| `OCCURS DEPENDING ON` | 按上界展开（固定长度存储），`occurs_depending_on` 字段记录依赖名 |
-| 多个 `01` 层级 | **并列拼接为一条记录**（见下方说明） |
+| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错 |
+| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明） |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |
+
+**数值容量上限（Int64 系数）**：`Decimal.coefficient` 是 `Int64`，所以
+`PIC` 的 18 / 31 位是**字段宽度**上限，值的绝对值必须 ≤ `2^63-1`。
+`PIC 9(31) COMP-3` 能解析、布局 16 字节；值超过 Int64 时 decode 报
+`packed decimal exceeds supported Int64 magnitude`，绝不回绕（回归：
+`packed_standard_test.mbt`）。`PIC 9(18) COMP-5` 的 8 字节无符号容器
+上半段（> 2^63-1）同样显式拒绝；2/4 字节满量程与 8 字节 ≤ Int64 都
+支持（回归：`comp5_range_test.mbt`）。
 
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
@@ -238,13 +247,14 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 
 ### 已声明的简化
 
-**`REDEFINES` 的两条形态限制**（CB-B10，2026-11-10 审计）：重定义项必须与
-被重定义项**同层同父**（跨 `01`、跨组一律拒绝），且视图跨度不得与**其他字段**
-的字节重叠（`REDEFINES` 只能重新描述它自己那段存储）。违反时报
-`InvalidLayout` 并点名视图与相撞的字段。视图**短于**目标（部分重定义）、
-视图**长于**目标但超出部分只落在记录尾部空洞（字节由 `__tail_hex` /
-`__filler_hex` 携带，区间由配套的 `__tail_gap` / `__filler_gap` 携带，见
-[FIDELITY.md](FIDELITY.md) 第 3 节）、01 层之外的正常重定义组都仍然受支持。
+**`REDEFINES` 的形态限制**（CB-B10 + D3，2026-11-10 / 2026-12-04）：
+重定义项必须与被重定义项**同层同父**（跨 `01`、跨组一律拒绝），违反时在
+布局阶段报 `InvalidLayout`。视图**短于**目标（部分重定义）与**长于**目标
+都合法：IBM 对非 EXTERNAL 的被重定义项没有长度上限，超出部分可以与后续
+字段物理重叠。解码时每个视图独立解释同一段字节；编码按**存储顺序**写回，
+后写覆盖先写——所以同时编辑重叠字段时，后者胜出。视图单独覆盖、没有字段
+解释的尾部空洞仍由 `__tail_hex` / `__filler_hex` 携带（区间为 `__tail_gap`
+/ `__filler_gap`，见 [FIDELITY.md](FIDELITY.md) 第 3 节）。
 不做「必须紧邻前项」的校验：重定义链（`D REDEFINES A REDEFINES B`）合法且
 复杂，收益小于风险。
 
@@ -265,18 +275,19 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 却报 byte-identical）。现在空洞字节全部写出，`decode` 的输出一定能被
 `encode` 吃回去，「缺键」也才真正等于「有人删过键」。
 
-**多个 `01` 层级**：COBOL 语义里每个 `01` 是一条独立记录（一个文件里可以
-有多种记录型态）。本实现把后续 `01` **并列拼接**成一条更长的记录——
-`compile_layout` 的契约是「一份 copybook 一条记录布局」。如果文件里的数据
-真的是多种记录型态混排，需要按记录类型拆分 copybook 分别处理。这个行为
-写进测试（多 01 偏移连续）而不是悄悄偏离。
+**多个 `01` 层级**：COBOL 语义里同一 FD 下的多个 `01` 是**隐式重定义**
+（IBM「REDEFINES clause」："the second level-01 entry implicitly redefines the
+storage allotted for the first entry"）。它们都从同一存储起点 0 开始，
+记录长度取各 01 的最大值。旧实现把后续 `01` 并列拼接（偏移连续）是错的：
+第二个 01 的每个字段偏移都会整体后移。回归见
+`src/acceptance_20261204_test.mbt` 的多 01 用例。
 
 **重复的字段路径是编译错误。** 解码结果以字段路径为键（`R.G1.A`），所以
 两个可解码叶子拿到同一个路径时它们在数据面上不可区分：`decode` 会静默丢
 其中一个，`encode` 把同一个值写进两个偏移。`compile_layout` 因此在布局
 阶段显式报 `duplicate field path '<path>'`（对齐「绝不静默修正」，而不是
-运行期加后缀去重）。触发它的两类输入是**同名 `01`**（上一条的并列拼接
-形态）与**同名兄弟组**；`G1.A` / `G2.A` 这类不同组下的同名字段、以及
+运行期加后缀去重）。触发它的一类输入是**同名 `01`**（隐式重定义形态）；
+`G1.A` / `G2.A` 这类不同组下的同名字段、以及
 `OCCURS` 展开出的 `A(1)` / `A(2)` 路径互不相同，不受影响。
 
 EBCDIC 使用 **cp037**（US/Canada）。ASCII 与 EBCDIC 的数字位置完全不同——`'0'` 在 ASCII 是 `0x30`，在 EBCDIC 是 `0xF0`。

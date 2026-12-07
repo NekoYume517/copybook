@@ -316,13 +316,17 @@ test "audit: 同一数值 1.5 在 HFP 与 IEEE 下字节完全不同" {
 }
 
 ///|
-test "audit: 数字位超过 18 的 PIC 在解析期报错" {
+test "audit: 数字位超过 18 的 PIC —— 18 是普通项上限，COMP-3 允许 31" {
   let e1 = parse_err("01 R.\n  05 A PIC 9(19).")
   assert_true(e1.contains("18"))
   let e2 = parse_err("01 R.\n  05 A PIC S9(9)V9(10).")
   assert_true(e2.contains("18"))
-  let e3 = parse_err("01 R.\n  05 A PIC 9(19) COMP-3.")
-  assert_true(e3.contains("18"))
+  // **ARITH(EXTEND) 下 `PIC 9(19..31) COMP-3` 合法**（D7，2026-12-04
+  // 验收修复）：旧实现按 18 位一刀切在解析期拒收。
+  let l = compile_layout(parse_copybook("01 R.\n  05 A PIC 9(19) COMP-3."))
+  inspect(l.byte_length, content="10")
+  let l25 = compile_layout(parse_copybook("01 R.\n  05 A PIC 9(25) COMP-3."))
+  inspect(l25.byte_length, content="13")
   // 18 位整是合法上界
   let ok = parse_copybook("01 R.\n  05 A PIC S9(17)V9(1).")
   assert_eq(ok.length(), 1)

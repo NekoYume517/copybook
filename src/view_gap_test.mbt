@@ -24,26 +24,33 @@ fn viewgap_layout() -> RecordLayout raise ParseError {
 }
 
 ///|
-test "redefines view-only interior span survives the JSONL roundtrip (CB-16)" {
+test "D3: a longer view does not push the following field (record 10, C@7)" {
   let layout = viewgap_layout()
-  inspect(layout.byte_length, content="11")
-  let record = bs([
-    0xC1, 0xC2, 0xC3, 0xC4, 0x01, 0x23, 0x4C, 0xEE, 0xE7, 0xE8, 0xE9,
-  ])
+  // A X(4)@0；B S9(4) COMP-3@4 宽 3；V REDEFINES B 宽 4 但不推进游标；
+  // C 从 B 末端 @7 开始；记录 = max(7+3, 4+4) = 10。
+  assert_eq(layout.byte_length, 10)
+  inspect(layout.find("R.B").unwrap().offset, content="4")
+  inspect(layout.find("R.V").unwrap().offset, content="4")
+  inspect(layout.find("R.C").unwrap().offset, content="7")
+  let record = bs([0xC1, 0xC2, 0xC3, 0xC4, 0x01, 0x23, 0x4C, 0xC7, 0xC8, 0xC9])
   let row = decode_record(layout, record).unwrap()
-  // 主视图解得出，视图两个叶子都解不出（0xEE 的 zone 不是 F）
   match row.get("R.B") {
     Some(Decimal(d)) => inspect(d.to_string(), content="1234")
     _ => fail("R.B must decode")
   }
   assert_true(row.get("R.V.V2") is Some(Null))
-  // 视图独占的 offset 7 进中部空洞 -> 必须带出 __filler_hex
-  let text = render_jsonl(layout, [row])
-  assert_true(text.contains("\"__filler_hex\":\"ee\""))
-  // JSONL 往返逐字节一致（修复前 offset 7 变 40）
-  let parsed = parse_jsonl_row(layout, text).unwrap()
-  assert_eq(encode_record(layout, parsed).unwrap(), record)
-  // 两条路径结论必须一致：内存往返同样逐字节一致
+  match row.get("R.C") {
+    Some(Text(s)) => assert_eq(s, "GHI")
+    _ => fail("R.C must decode")
+  }
+  // 两条路径都必须逐字节还原
+  assert_eq(
+    encode_record(
+      layout,
+      parse_jsonl_row(layout, render_jsonl(layout, [row])).unwrap(),
+    ).unwrap(),
+    record,
+  )
   match roundtrip_check(layout, record) {
     Ok(None) => ()
     Ok(Some(off)) => fail("roundtrip diff at \{off}")
@@ -52,19 +59,26 @@ test "redefines view-only interior span survives the JSONL roundtrip (CB-16)" {
 }
 
 ///|
-test "redefines view-only span where the view is Null (CB-16)" {
-  // 05 M PIC 9(2) 覆盖 0..2；V X(3) 覆盖 0..3 -> offset 2 只由 V 覆盖
+test "D3: a view-only span is covered by the following field (record 3)" {
+  // M 9(2)@0 宽 2；V REDEFINES M X(3)@0 宽 3；Z 从 M 末端 @2 开始，记录 3。
   let layout = compile_layout(
     parse_copybook(
       "01 R.\n  05 M PIC 9(2).\n  05 V REDEFINES M PIC X(3).\n  05 Z PIC X(1).\n",
     ),
   )
-  inspect(layout.byte_length, content="4")
-  let record = bs([0xF1, 0xF2, 0xFF, 0xC1])
+  assert_eq(layout.byte_length, 3)
+  inspect(layout.find("R.Z").unwrap().offset, content="2")
+  let record = bs([0xF1, 0xF2, 0xC1])
   let row = decode_record(layout, record).unwrap()
-  assert_true(row.get("R.V") is Some(Null))
+  match row.get("R.V") {
+    Some(Text(s)) => assert_eq(s, "12A")
+    _ => fail("R.V must decode")
+  }
+  match row.get("R.Z") {
+    Some(Text(s)) => assert_eq(s, "A")
+    _ => fail("R.Z must decode")
+  }
   let text = render_jsonl(layout, [row])
-  assert_true(text.contains("\"__filler_hex\":\"ff\""))
   assert_eq(
     encode_record(layout, parse_jsonl_row(layout, text).unwrap()).unwrap(),
     record,
@@ -96,25 +110,24 @@ test "editing a Null view over a hole must win over the bypass bytes (CB-16)" {
 }
 
 ///|
-test "editing a non-Null view over a hole must win over the bypass bytes (CB-16)" {
-  // V 非 Null：整段都由视图写入，不该有任何空洞
+test "D3: overlapping view and following field encode in storage order (record 4)" {
+  // M X(2)@0；V REDEFINES M X(4)@0 宽 4；Z 从 M 末端 @2 开始，记录 4。
   let layout = compile_layout(
     parse_copybook(
       "01 R.\n  05 M PIC X(2).\n  05 V REDEFINES M PIC X(3).\n  05 Z PIC X(2).\n",
     ),
   )
-  inspect(layout.byte_length, content="5")
-  let record = bs([0xC3, 0xC4, 0xC5, 0xC6, 0xC7])
+  assert_eq(layout.byte_length, 4)
+  let record = bs([0xC3, 0xC4, 0xC5, 0xC6])
   let text = render_jsonl(layout, [decode_record(layout, record).unwrap()])
-  assert_false(text.contains("__filler_hex"))
   assert_eq(
     encode_record(layout, parse_jsonl_row(layout, text).unwrap()).unwrap(),
     record,
   )
-  // 编辑视图：V 覆盖 0..3（视图后写、覆盖主视图，见 encode_field 契约），Z 覆盖 3..5
+  // 编辑视图：V@0 宽3、Z@2 宽2；按存储顺序后写的 Z 覆盖视图的尾部。
   let enc = encode_record(
     layout,
     parse_jsonl_row(layout, "{\"R.M\":\"CD\",\"R.V\":\"XYZ\",\"R.Z\":\"HI\"}").unwrap(),
   ).unwrap()
-  assert_eq(enc, bs([0xE7, 0xE8, 0xE9, 0xC8, 0xC9]))
+  assert_eq(enc, bs([0xE7, 0xE8, 0xC8, 0xC9]))
 }

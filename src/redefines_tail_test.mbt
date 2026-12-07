@@ -113,6 +113,7 @@ test "redefines tail: gap after a single primary field is preserved (manual layo
     redefine_group: 1,
     is_redefining: true,
     is_synced: false,
+    is_group: false,
   }
   let layout : RecordLayout = {
     ..compiled,

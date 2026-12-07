@@ -477,14 +477,17 @@ fn decode_zoned(
     }
     if is_sign_pos {
       match hi {
-        // 0xC / 0xF 正，0xD 负
-        0xC | 0xF => embedded_negative = false
-        0xD => embedded_negative = true
+        // **IBM「Sign representation of zoned and packed-decimal data」**：
+        // 正号是 A / C / E / F，负号是 B / D。旧实现只收 C/F/D，把 0xA、
+        // 0xE（正）与 0xB（负）这些主机侧完全合法的字节报成 InvalidNumeric
+        // （D2，2026-12-04 验收修复）。
+        0xA | 0xC | 0xE | 0xF => embedded_negative = false
+        0xB | 0xD => embedded_negative = true
         _ =>
           return Err(
             InvalidNumeric(
               digit_offset + i,
-              "zoned sign nibble is 0x\{hex_digit(hi)}, expected C/D/F (byte 0x\{hex2(b)})",
+              "zoned sign nibble is 0x\{hex_digit(hi)}, expected A/B/C/D/E/F (byte 0x\{hex2(b)})",
             ),
           )
       }
@@ -601,11 +604,17 @@ fn decode_packed(
   }
   let sign = bytes[n - 1].to_int() & 0xF
   let negative = match sign {
-    0xC | 0xF => false
-    0xD => true
+    // 与 zoned 同一张 IBM 符号表（packed 的符号 "uses the same bit
+    // configuration as the 4-bit sign representation in zoned decimal fields"）：
+    // 正 A/C/E/F，负 B/D（D2，2026-12-04 验收修复）。
+    0xA | 0xC | 0xE | 0xF => false
+    0xB | 0xD => true
     _ =>
       return Err(
-        InvalidNumeric(base_offset + n - 1, "packed sign nibble must be C/D/F"),
+        InvalidNumeric(
+          base_offset + n - 1,
+          "packed sign nibble must be A/B/C/D/E/F",
+        ),
       )
   }
   if !signed && negative {
@@ -645,6 +654,7 @@ fn decode_binary(
   signed : Bool,
   scale : Int32,
   storage_digits : Int32,
+  native : Bool,
 ) -> Result[Decimal, DecodeError] {
   let n = bytes.length()
   if n == 0 || n > 8 {
@@ -684,32 +694,39 @@ fn decode_binary(
     }
   }
   // 十进制容量：声明的位数是权威，容器放得下不算数（与 encode_binary 同源）。
-  let mut dec_limit : Int64 = 1L
-  for i = 0; i < storage_digits; i = i + 1 {
-    dec_limit = dec_limit * 10L
-  }
-  // **两侧必须对称**（CB-18）：`PIC S9(9)/S9(18) COMP` 的容器比声明的十进制
-  // 位数宽（4 字节能存 -2147483648 的 10 位、8 字节能存 -2^63 的 19 位）。
-  // 取绝对值时 `|-2^63|` 在 Int64 里回绕成负数（补码没有 +2^63），旧的
-  // `raw >= dec_limit` 对负数恒假 → `80 00 00 00 00 00 00 00` 被当成合法的
-  // `-9223372036854775808` 输出，而 encode 一侧会拒绝同一份数据，verify 因此
-  // 报错 —— 两个方向给出互相矛盾的结论。
-  // `raw < 0` 只可能来自这次回绕（原值是 n 字节无符号模式，且 8 字节的
-  // 0x80.. 已被上面的补码分支处理），其真实数值是 `-(|raw| + 2^63)`，
-  // 必然超过任何 ≤ 10^18 - 1 的上限。用 int64_abs_string 把回绕后的位模式
-  // 渲染回可读的十进制（`raw == Int64::MIN` 时正是 -9223372036854775808）。
-  if raw < 0L || raw >= dec_limit {
-    let shown = if raw < 0L {
-      "-" + int64_abs_string(raw)
-    } else {
-      raw.to_string()
+  // **COMP-5 例外**（2026-12-04 验收修复）：IBM「Computational items」明确
+  // COMP-5 「can contain values up to the capacity of the native binary
+  // representation (2, 4, or 8 bytes), rather than being limited to the value
+  // implied by the number of nines in the picture」。`PIC S9(4) COMP-5` 的
+  // 0x7FFF（32767）与 `PIC 9(4) COMP-5` 的 0xFFFF（65535）都合法。
+  if !native {
+    let mut dec_limit : Int64 = 1L
+    for i = 0; i < storage_digits; i = i + 1 {
+      dec_limit = dec_limit * 10L
     }
-    return Err(
-      InvalidNumeric(
-        base_offset,
-        "decoded value \{shown} exceeds \{storage_digits} decimal digits declared by PIC (field holds at most \{dec_limit - 1})",
-      ),
-    )
+    // **两侧必须对称**（CB-18）：`PIC S9(9)/S9(18) COMP` 的容器比声明的十进制
+    // 位数宽（4 字节能存 -2147483648 的 10 位、8 字节能存 -2^63 的 19 位）。
+    // 取绝对值时 `|-2^63|` 在 Int64 里回绕成负数（补码没有 +2^63），旧的
+    // `raw >= dec_limit` 对负数恒假 → `80 00 00 00 00 00 00 00` 被当成合法的
+    // `-9223372036854775808` 输出，而 encode 一侧会拒绝同一份数据，verify 因此
+    // 报错 —— 两个方向给出互相矛盾的结论。
+    // `raw < 0` 只可能来自这次回绕（原值是 n 字节无符号模式，且 8 字节的
+    // 0x80.. 已被上面的补码分支处理），其真实数值是 `-(|raw| + 2^63)`，
+    // 必然超过任何 ≤ 10^18 - 1 的上限。用 int64_abs_string 把回绕后的位模式
+    // 渲染回可读的十进制（`raw == Int64::MIN` 时正是 -9223372036854775808）。
+    if raw < 0L || raw >= dec_limit {
+      let shown = if raw < 0L {
+        "-" + int64_abs_string(raw)
+      } else {
+        raw.to_string()
+      }
+      return Err(
+        InvalidNumeric(
+          base_offset,
+          "decoded value \{shown} exceeds \{storage_digits} decimal digits declared by PIC (field holds at most \{dec_limit - 1})",
+        ),
+      )
+    }
   }
   Ok(Decimal::from_parts(raw, scale, negative))
 }
@@ -785,26 +802,6 @@ fn hfp_raw_long(bytes : BytesView) -> UInt64 {
 }
 
 ///|
-/// 渲染 COMP-1 的 24 位尾数字节（bytes[1..4]）为十六进制，供错误消息用。
-fn hex_frac_short(bytes : BytesView) -> String {
-  let sb = StringBuilder()
-  for i = 1; i < 4; i = i + 1 {
-    sb.write_string(hex2(bytes[i].to_int()))
-  }
-  sb.to_string()
-}
-
-///|
-/// 渲染 COMP-2 的 56 位尾数字节（bytes[1..8]）为十六进制，供错误消息用。
-fn hex_frac_long(bytes : BytesView) -> String {
-  let sb = StringBuilder()
-  for i = 1; i < 8; i = i + 1 {
-    sb.write_string(hex2(bytes[i].to_int()))
-  }
-  sb.to_string()
-}
-
-///|
 /// 解码 COMP-1 / COMP-2。
 ///
 /// `mode` 决定字节解释方式，两者**完全互不兼容**：
@@ -830,25 +827,24 @@ fn decode_float_bytes(
   }
   match mode {
     Hfp =>
-      // **规格化检查**（CB-19）：HFP 的规格化尾数要求最高十六进制位非零，
-      // 即 COMP-1 的 F ∈ [2^20, 2^24)、COMP-2 的 F ∈ [2^52, 2^56)。
-      // F 低于该下界时值 < 2^-260，落在 encode 报 underflow 的那一档 ——
-      // decode 若照收，同一份字节就变成「decode 说没事、verify 说数据坏」，
-      // 两个方向结论矛盾。这里与 encode 对称地拒收，而不是解出一个
-      // encode 再也写不回去的数。
-      // 注意 `exp7 == 0` 不是条件：非规格化由**尾数**决定，`exp7 > 0` 而
-      // F 偏小时同样是未规格化形态（实测 `7F 00 00 01`）。
+      // **未规格化尾数是合法数据**（2026-12-07 复审修正）。
+      //
+      // IBM z/Architecture 第 18 章：尾数最高十六进制位为 0 时称
+      // unnormalized —— 精度较低，但格式合法；运算可以产生未规格化结果，
+      // 主机导出数据也可能直接含这种形态。其值同样落在 `Double` 范围内
+      // （最小 2^-280），没有理由解不出。
+      //
+      // 问题只在写回：`hfp_encode_*` 对新值只能产出**规格化**形态，且
+      // |v| < 2^-260 时按 underflow 报错。所以未规格化、尾数低 3 位非零、
+      // 非规范零这三种「Double/文本表达不出原始字节身份」的形态一律挂
+      // `FloatRaw` 旁路，encode 原样写回；L1 由此覆盖它们。
+      //
+      // `exp7 == 0` 不是条件：非规格化由**尾数**决定，`exp7 > 0` 而 F
+      // 偏小时同样是未规格化形态（实测 `7F 00 00 01`）。
       if double_precision {
         let raw = hfp_raw_long(bytes)
         let frac = raw & 0x00FFFFFFFFFFFFFFUL
-        if frac != 0UL && frac < 0x0010000000000000UL {
-          return Err(
-            InvalidNumeric(
-              base_offset,
-              "HFP COMP-2 mantissa 0x\{hex_frac_long(bytes)} is not normalized (leading hexadecimal digit must be non-zero, i.e. F >= 2^52)",
-            ),
-          )
-        }
+        let unnormalized = frac != 0UL && frac < 0x0010000000000000UL
         // **保真判定**（CB-21）：`Double` 只有 53 位尾数，HFP COMP-2 有 56 位。
         // 尾数低 3 位全零时 `Double` 能精确承载；**零**（RJ-1）由尾数为 0
         // 定义，特征值不属于数值 —— 两种「字节身份 ≠ Double 身份」的形态
@@ -861,28 +857,22 @@ fn decode_float_bytes(
         let noncanonical_zero = frac == 0UL &&
           bytes[0].to_int() != 0x00 &&
           bytes[0].to_int() != 0x80
-        if low3_nonzero || noncanonical_zero {
+        if unnormalized || low3_nonzero || noncanonical_zero {
           Ok(FloatRaw(val, bytes.to_bytes()))
         } else {
           Ok(Float(val))
         }
       } else {
         let frac = hfp_raw_short_frac(bytes)
-        if frac != 0 && frac < 0x100000 {
-          return Err(
-            InvalidNumeric(
-              base_offset,
-              "HFP COMP-1 mantissa 0x\{hex_frac_short(bytes)} is not normalized (leading hexadecimal digit must be non-zero, i.e. F >= 2^20)",
-            ),
-          )
-        }
-        // COMP-1 的 24 位尾数 < 53 位，`Double` 双向精确；**零同上**（RJ-1）：
+        // COMP-1 的 24 位尾数 < 53 位，`Double` 双向精确；未规格化只是精度
+        // 低（最小 2^-280），同样由 `FloatRaw` 保留原始字节。**零同上**（RJ-1）：
         // `41 00 00 00`（特征值 65 的 +0）也挂旁路保住字节。
+        let unnormalized = frac != 0 && frac < 0x100000
         let val = hfp_decode_short(bytes)
         let noncanonical_zero = frac == 0 &&
           bytes[0].to_int() != 0x00 &&
           bytes[0].to_int() != 0x80
-        if noncanonical_zero {
+        if unnormalized || noncanonical_zero {
           Ok(FloatRaw(val, bytes.to_bytes()))
         } else {
           Ok(Float(val))
@@ -1080,6 +1070,37 @@ fn decode_field(
               pic.signed,
               pic.scale,
               pic.storage_digits,
+              false,
+            ) {
+            Ok(d) => Ok(Decimal(d))
+            Err(e) => Err(e)
+          }
+        // COMP-5：同一容器宽度，但取值是 native binary 满量程，跳过十进制
+        // 容量校验（D8，2026-12-04 验收修复）。
+        Comp5 =>
+          match
+            decode_binary(
+              bytes,
+              offset,
+              pic.signed,
+              pic.scale,
+              pic.storage_digits,
+              true,
+            ) {
+            Ok(d) => Ok(Decimal(d))
+            Err(e) => Err(e)
+          }
+        // COMP-5：同一容器宽度，但取值是 native binary 满量程，跳过十进制
+        // 容量校验（D8，2026-12-04 验收修复）。
+        Comp5 =>
+          match
+            decode_binary(
+              bytes,
+              offset,
+              pic.signed,
+              pic.scale,
+              pic.storage_digits,
+              true,
             ) {
             Ok(d) => Ok(Decimal(d))
             Err(e) => Err(e)
@@ -1148,20 +1169,254 @@ fn decode_record_impl(
 ///
 /// 语义与单记录入口**逐字节相同** —— 区别只是那三项只依赖布局的工作
 /// （边界校验、尾部空洞、中部空洞）不再按记录重算。详见 `LayoutFacts`。
+
+///|
+/// 收集 copybook 里所有 `OCCURS ... DEPENDING ON` 项：`(ODO 项完整路径,
+/// 对象字段完整路径)`。
+///
+/// 路径按语法树拼（不带 OCCURS 下标）；布局层 `compile_field` 也是在同一层
+/// 前缀下编译 ODO 项本身，所以两边的路径一致。对象必须在同一父项下（IBM：
+/// object 不能变址、不能随 ODO 移动），取「同前缀 + 名字」即可。
+fn collect_odo_pairs(
+  specs : Array[FieldSpec],
+  prefix : String,
+  out : Array[(String, String)],
+) -> Unit {
+  for spec in specs {
+    let path = if prefix == "" { spec.name } else { prefix + "." + spec.name }
+    match spec.occurs_depending_on {
+      Some(dep) =>
+        out.push((path, if prefix == "" { dep } else { prefix + "." + dep }))
+      None => ()
+    }
+    collect_odo_pairs(spec.children, path, out)
+  }
+}
+
+///|
+/// 布局里是否存在 ODO 项（没有则所有热路径保持旧行为）。
+fn layout_has_odo(layout : RecordLayout) -> Bool {
+  let out : Array[(String, String)] = []
+  collect_odo_pairs(layout.source_specs, "", out)
+  out.length() > 0
+}
+
+///|
+/// 公开给 CLI 的 ODO 判定（`verify` 需要知道默认 record length 不能取静态
+/// 上界）。
+pub fn RecordLayout::has_odo(self : RecordLayout) -> Bool {
+  layout_has_odo(self)
+}
+
+///|
+/// 给定数据流的前缀，返回**实际记录长度**（ODO 按记录里的对象值重编译；
+/// 非 ODO 恒等于 `byte_length`）。
+///
+/// `verify` / `decode` 没给 `--record-length` 时用它代替静态上界。边界与
+/// `decode_records` 相同：按第一条记录的对象值确定长度，同一文件各记录
+/// count 不同时请显式给 `--record-length`。
+pub fn RecordLayout::record_length_for_data(
+  self : RecordLayout,
+  data : BytesView,
+) -> Result[Int32, DecodeError] {
+  if !layout_has_odo(self) {
+    return Ok(self.byte_length)
+  }
+  let probe_len = if data.length() < self.byte_length {
+    data.length()
+  } else {
+    self.byte_length
+  }
+  if probe_len == 0 {
+    return Ok(self.byte_length)
+  }
+  match layout_with_odo_counts_from_bytes(self, data[:probe_len]) {
+    Ok(actual) => Ok(actual.byte_length)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// ODO 对象字段的值 → 元素个数。IBM 要求对象是整数项；带 scale 的小数或
+/// 浮点都不合法。负值 / 越界由 `compile_layout_with_counts` 按声明的
+/// `OCCURS min TO max` 再判一次。
+fn odo_count_value(offset : Int32, v : CellValue) -> Result[Int32, DecodeError] {
+  match v {
+    Int(n) =>
+      if n < 0L || n > 2147483647L {
+        Err(
+          InvalidNumeric(
+            offset,
+            "OCCURS DEPENDING ON object value \{n} is outside Int32 range",
+          ),
+        )
+      } else {
+        Ok(n.to_int())
+      }
+    Decimal(d) =>
+      if d.scale != 0 || (d.negative && d.coefficient != 0L) {
+        Err(
+          InvalidNumeric(
+            offset,
+            "OCCURS DEPENDING ON object must be an unsigned integer, got \{d.to_string()}",
+          ),
+        )
+      } else if d.coefficient > 2147483647L {
+        Err(
+          InvalidNumeric(
+            offset,
+            "OCCURS DEPENDING ON object value \{d.coefficient} is outside Int32 range",
+          ),
+        )
+      } else {
+        Ok(d.coefficient.to_int())
+      }
+    // **JSONL 数字是 `Text`，不是 `Int`**（2026-12-04 ODO 闭环）：
+    // `parse_jsonl_row` 对 JSON 数字统一落 `Text`，由 encode_field 按字段 PIC
+    // 再解析；旧判据只认 Int/Decimal，于是 decode 的原样输出
+    // `{"R.CNT":2,...}` 被 encode 读回时对象值成了 Text → 报
+    // "OCCURS DEPENDING ON object must decode to an integer"。
+    Text(s) =>
+      match parse_decimal_text(s) {
+        Some(d) => odo_count_value(offset, Decimal(d))
+        None =>
+          Err(
+            InvalidNumeric(
+              offset,
+              "OCCURS DEPENDING ON object text '\{s}' is not a decimal integer",
+            ),
+          )
+      }
+    _ =>
+      Err(
+        InvalidNumeric(
+          offset, "OCCURS DEPENDING ON object must decode to an integer",
+        ),
+      )
+  }
+}
+
+///|
+/// 按**记录字节里**的 ODO 对象值重新编译布局。
+///
+/// 这一步是 D3（2026-12-04 验收修复）的核心：静态布局只能按上界展开，而
+/// IBM 的 ODO 实际只占对象值那么多个元素，后续字段（TAIL 等）紧跟在
+/// **实际末端**之后。旧实现无条件按上界读，`CNT=2 + TAIL X(2)` 被算成
+/// 9 字节 / TAIL@7，而 IBM 是 6 字节 / TAIL@4，且 `exit 0` 零提示。
+fn layout_with_odo_counts_from_bytes(
+  layout : RecordLayout,
+  record : BytesView,
+) -> Result[RecordLayout, DecodeError] {
+  let pairs : Array[(String, String)] = []
+  collect_odo_pairs(layout.source_specs, "", pairs)
+  if pairs.length() == 0 {
+    return Ok(layout)
+  }
+  let counts : Map[String, Int32] = Map([])
+  for pair in pairs {
+    let (odo_path, dep_path) = pair
+    let dep = match layout.find(dep_path) {
+      Some(f) => f
+      None =>
+        return Err(
+          InvalidNumeric(
+            0,
+            "OCCURS DEPENDING ON object '\{dep_path}' for '\{odo_path}' is not present in the layout",
+          ),
+        )
+    }
+    let v = match decode_field(dep, record, layout.float_mode) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let n = match odo_count_value(dep.offset, v) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    counts[odo_path.to_lower()] = n
+  }
+  try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
+    e => Err(InvalidNumeric(0, e.to_display()))
+  } noraise {
+    v => v
+  }
+}
+
+///|
+/// 按**行值里**的 ODO 对象值重新编译布局（encode / render_jsonl 用）。
+fn layout_with_odo_counts_from_values(
+  layout : RecordLayout,
+  values : Map[String, CellValue],
+) -> Result[RecordLayout, DecodeError] {
+  let pairs : Array[(String, String)] = []
+  collect_odo_pairs(layout.source_specs, "", pairs)
+  if pairs.length() == 0 {
+    return Ok(layout)
+  }
+  let counts : Map[String, Int32] = Map([])
+  for pair in pairs {
+    let (odo_path, dep_path) = pair
+    let dep = match layout.find(dep_path) {
+      Some(f) => f
+      None =>
+        return Err(
+          InvalidNumeric(
+            0,
+            "OCCURS DEPENDING ON object '\{dep_path}' for '\{odo_path}' is not present in the layout",
+          ),
+        )
+    }
+    let v = match field_value(dep, values) {
+      Some(v) => v
+      None =>
+        return Err(
+          InvalidNumeric(
+            dep.offset,
+            "OCCURS DEPENDING ON object '\{dep_path}' is missing from the row; the actual table extent cannot be determined",
+          ),
+        )
+    }
+    let n = match odo_count_value(dep.offset, v) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    counts[odo_path.to_lower()] = n
+  }
+  try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
+    e => Err(InvalidNumeric(0, e.to_display()))
+  } noraise {
+    v => v
+  }
+}
+
+///|
 fn decode_record_with(
   layout : RecordLayout,
   facts : LayoutFacts,
   record : BytesView,
   strict : Bool,
 ) -> Result[Map[String, CellValue], DecodeError] {
+  // **ODO 运行期重编译**（D3，2026-12-04 验收修复）：静态布局按上界展开，
+  // 实际元素数由记录里的对象字段决定；这里先读对象、重编译，再用实际布局
+  // 做边界检查与解码。非 ODO 布局完全走旧路径（facts 由调用方复用）。
+  let has_odo = layout_has_odo(layout)
+  let actual_layout = if has_odo {
+    match layout_with_odo_counts_from_bytes(layout, record) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+  } else {
+    layout
+  }
+  let facts = if has_odo { layout_facts(actual_layout) } else { facts }
   // 两个方向共享同一份公开布局边界与 OCCURS 跨度校验。特别是
   // total_length < byte_length 不能让 decode 成功而 encode 才失败。
   match facts.bounds_error {
     Some(e) => return Err(e)
     None => ()
   }
-  if record.length() < layout.byte_length {
-    return Err(RecordTooShort(layout.byte_length, record.length()))
+  if record.length() < actual_layout.byte_length {
+    return Err(RecordTooShort(actual_layout.byte_length, record.length()))
   }
   let out : Map[String, CellValue] = Map([])
   // 宽容解码在布局存在字节空洞时，把原始记录字节挂在保留键上：
@@ -1180,7 +1435,7 @@ fn decode_record_with(
   if !strict && facts.has_static_gaps() {
     out["__record_bytes"] = Bytes(record.to_bytes())
   }
-  for field in layout.fields {
+  for field in actual_layout.fields {
     // compile_layout 已展开 OCCURS；此分支兼容公开结构体手工构造的未展开布局。
     // OCCURS n>1：数据面按元素逐个展开，键带 1 起始下标 `PATH(i)`。
     // 布局层的 `byte_length` 是单元素长度，`total_length` 才是全部存储；
@@ -1193,7 +1448,7 @@ fn decode_record_with(
           offset: field.offset + (k - 1) * field.byte_length,
         }
         let key = "\{field.path}(\{k})"
-        match decode_field(elem, record, layout.float_mode) {
+        match decode_field(elem, record, actual_layout.float_mode) {
           Ok(v) => out[key] = v
           Err(e) =>
             if strict || !field.is_redefining {
@@ -1206,7 +1461,7 @@ fn decode_record_with(
       }
       continue
     }
-    let r = decode_field(field, record, layout.float_mode)
+    let r = decode_field(field, record, actual_layout.float_mode)
     match r {
       Ok(v) => out[field.path] = v
       Err(e) =>
@@ -1239,15 +1494,24 @@ pub fn decode_record_ordered(
   //
   // 顺带：这一道也让下面 `offset + (k-1) * byte_length` 的 Int32 累乘安全
   // （跨度不变量成立时 k < occurs，元素偏移必在布局内）。
-  match check_layout_encode_bounds(layout) {
+  // ODO：按记录字节里的对象值重编译，实际元素数决定后续字段偏移。
+  let actual_layout = if layout_has_odo(layout) {
+    match layout_with_odo_counts_from_bytes(layout, record) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+  } else {
+    layout
+  }
+  match check_layout_encode_bounds(actual_layout) {
     Some(e) => return Err(e)
     None => ()
   }
-  if record.length() < layout.byte_length {
-    return Err(RecordTooShort(layout.byte_length, record.length()))
+  if record.length() < actual_layout.byte_length {
+    return Err(RecordTooShort(actual_layout.byte_length, record.length()))
   }
   let out : Array[CellValue] = []
-  for field in layout.fields {
+  for field in actual_layout.fields {
     // 与 decode_record_impl 的 OCCURS 展开保持一致：每个元素各占一列
     if field.occurs > 1 {
       let mut k = 1
@@ -1256,7 +1520,7 @@ pub fn decode_record_ordered(
           ..field,
           offset: field.offset + (k - 1) * field.byte_length,
         }
-        match decode_field(elem, record, layout.float_mode) {
+        match decode_field(elem, record, actual_layout.float_mode) {
           Ok(v) => out.push(v)
           Err(e) => return Err(e)
         }
@@ -1264,7 +1528,7 @@ pub fn decode_record_ordered(
       }
       continue
     }
-    match decode_field(field, record, layout.float_mode) {
+    match decode_field(field, record, actual_layout.float_mode) {
       Ok(v) => out.push(v)
       Err(e) => return Err(e)
     }
@@ -1293,18 +1557,45 @@ pub fn decode_records(
   if record_length <= 0 {
     return Err(RecordTooShort(layout.byte_length, 0))
   }
-  if record_length < layout.byte_length {
-    return Err(RecordTooShort(layout.byte_length, record_length))
+  // **ODO 记录长度不是静态上界**（D3，2026-12-04 验收修复）：调用方没给
+  // `--record-length` 时 CLI 传的是 `layout.byte_length`（上界）。对 ODO
+  // 布局，先从第一条记录的对象字段算出实际布局长度，再按它切分；否则
+  // `CNT=2 + TAIL X(2)` 的 6 字节记录会被要求 9 字节，直接 RecordTooShort。
+  //
+  // 边界：这假设同一文件里各记录的 ODO 实际 count 相同（本工具没有 RDW
+  // 解析，记录长度本来就由调用方声明）。count 逐条变化时请显式给
+  // `--record-length`，或逐条调用 `decode_record`。
+  let mut rec_len = record_length
+  let has_odo = layout_has_odo(layout)
+  if has_odo && record_length == layout.byte_length {
+    let probe_len = if data.length() < layout.byte_length {
+      data.length()
+    } else {
+      layout.byte_length
+    }
+    if probe_len > 0 {
+      let probe = data[:probe_len]
+      match layout_with_odo_counts_from_bytes(layout, probe) {
+        Ok(actual) =>
+          if actual.byte_length > 0 && actual.byte_length < layout.byte_length {
+            rec_len = actual.byte_length
+          }
+        Err(_) => ()
+      }
+    }
+  }
+  if rec_len < layout.byte_length && !has_odo {
+    return Err(RecordTooShort(layout.byte_length, rec_len))
   }
   let total = data.length()
-  if total % record_length != 0 {
+  if total % rec_len != 0 {
     // 两种残缺形态含义不同：连一条记录都不够 vs 有完整记录 + 尾部残留字节。
     // 曾经统一报 RecordTooShort(record_length, total % record_length)，
     // 于是 5 字节 / 记录长 4 被说成「expected 4 bytes, got 1」。
-    if total < record_length {
-      return Err(RecordTooShort(record_length, total))
+    if total < rec_len {
+      return Err(RecordTooShort(rec_len, total))
     }
-    return Err(RecordRemainder(total, record_length, total % record_length))
+    return Err(RecordRemainder(total, rec_len, total % rec_len))
   }
   // **布局事实算一次**（2026-12-03 性能轮）：边界校验与静态空洞判定都只依赖
   // 布局，而记录数是文件长度的函数。旧实现每条记录重算一遍（一次 O(字段数)
@@ -1315,12 +1606,12 @@ pub fn decode_records(
   let out : Array[Map[String, CellValue]] = []
   let mut pos = 0
   while pos < total {
-    let rec = data[pos:pos + record_length]
+    let rec = data[pos:pos + rec_len]
     match decode_record_with(layout, facts, rec, false) {
       Ok(m) => out.push(m)
       Err(e) => return Err(e)
     }
-    pos = pos + record_length
+    pos = pos + rec_len
   }
   Ok(out)
 }

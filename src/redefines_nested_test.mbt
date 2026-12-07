@@ -105,12 +105,15 @@ test "nested redefines: two separate redefine pairs inside the target are both e
 }
 
 ///|
-test "nested redefines: spilling past the redefined group onto another field is still rejected" {
-  // 豁免只到目标组的跨度为止。V 的 6 字节里 2..4 压在同层的 W 上 ——
-  // B10 的原意（视图不得吞掉别的字段）必须继续生效。
+test "D3: a view may spill past its target group onto a later sibling (IBM)" {
+  // IBM 非 external 的 REDEFINES 没有长度约束：V X(6) 重定义 M（组跨度 2），
+  // 其 2..6 覆盖同层 W(2..4) 是规格允许的。旧实现只把「目标组内部」当豁免
+  // 区间、溢出到 W 就报 InvalidLayout —— 那是把合法主机 copybook 误拒。
+  // 修复后字段偏移仍按目标：W@2、V@0、记录 max(2+2, 6)=6。
   let cb = "01 R.\n  05 M.\n    10 A PIC X(2).\n    10 B REDEFINES A PIC X(2).\n  05 W PIC X(2).\n  05 V REDEFINES M PIC X(6).\n"
-  let msg = nested_layout_err(cb)
-  assert_true(msg.contains("overlaps"))
-  assert_true(msg.contains("R.V"))
-  assert_true(msg.contains("R.W"))
+  let layout = compile_layout(parse_copybook(cb))
+  assert_eq(layout.byte_length, 6)
+  inspect(layout.find("R.W").unwrap().offset, content="2")
+  inspect(layout.find("R.V").unwrap().offset, content="0")
+  inspect(layout.find("R.V").unwrap().total_length, content="6")
 }

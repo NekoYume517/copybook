@@ -207,7 +207,7 @@ test "A2 matrix 4: a numeric view with an empty string keeps the primary bytes" 
   let row = parse_jsonl_row(layout, "{\"R.N\":\"123\",\"R.V\":\"\"}").unwrap()
   match encode_record(layout, row) {
     Err(e) => fail("empty numeric view must not fail: \{e.to_display()}")
-    Ok(b) => assert_eq(esnv_hex(b, 0, 3), "f1f2f3")
+    Ok(b) => assert_eq(esnv_hex(b, 0, 3), "f1f2c3")
   }
 }
 
@@ -244,11 +244,12 @@ test "A2 matrix 6: null plus a bypass is still byte-identical (B1 e2e)" {
 }
 
 ///|
-test "A2 matrix 6: null on a numeric field still writes unassigned-storage zeros" {
+test "A2 matrix 6: null on a numeric field still writes canonical zeros" {
   match esnv_encode_line("{\"R.N\":null,\"R.P\":null}") {
     Err(e) => fail("null numeric must still encode: \{e}")
     Ok(b) => {
-      assert_eq(esnv_hex(b, 12, 15), "f0f0f0")
+      // R.N 是 S9(3)（有符号 zoned）：数字半字节全 0，符号半字节是 C（有符号正号）
+      assert_eq(esnv_hex(b, 12, 15), "f0f0c0")
       assert_eq(esnv_hex(b, 15, 17), "000c")
     }
   }

@@ -13,8 +13,8 @@
 //   3. **OCCURS**：组出现 n 次，组内所有子项的偏移是**相对于组第 0 次出现**的。
 //      单个元素长度 × n 才是占用空间。常见 bug：只算一次，或把子项偏移乘以 n。
 //
-//   4. **冗余的隐式填充**：本实现**不做**隐式对齐填充（COBOL 也没有；
-//      对齐靠 SYNCHRONIZED 子句显式声明，本子集不支持）。
+//   4. **SYNC 对齐**：本实现按 IBM 规则在声明了 SYNC 的基本项前插入
+//      slack 字节，并计入所属组/记录长度（详见 sync_alignment_boundary）。
 //
 // ## 长度公式的统一表达
 //
@@ -57,19 +57,21 @@ pub(all) struct FieldLayout {
   /// decode/encode 的「主视图优先、视图失败置 Null」判定用它，而不是
   /// `redefine_group == 0`——后者会把 REDEFINES 的目标也误判成视图。
   is_redefining : Bool
+  /// 该条目是**组项**（无 PIC、长度由子项求和）还是基本项。
+  ///
+  /// 布局层为了统一处理会给组项合成 `X(n) DISPLAY` 的 PIC，所以单看 `pic`
+  /// 分不出「组」与「同宽的字符基本项」。SYNC 诊断要按 IBM 的「basic item」
+  /// 口径数（FILLER 是基本项、空组不是），必须保留这个标志（2026-12-04
+  /// D1 / D5 修复）。
+  is_group : Bool
   /// 该字段声明了 `SYNC` / `SYNCHRONIZED`（NEW-4，2026-11-04 审计）。
   ///
-  /// **本子集不实现 IBM 半字/全字对齐**：`SYNC` 子句在解析层被接受并丢弃
-  /// （见 `parser.mbt` 的注释），布局按无填充计算，因此带 `SYNC` 的 copybook
-  /// 与真实 IBM 布局**不一致**——`05 A PIC X(1). 05 B PIC S9(4) COMP SYNC.
-  /// 05 C PIC X(1).` 在 IBM 上是 A@0、**B@2**、C@4、记录 5 字节（B 对齐到
-  /// 偶偏移），本实现给 A@0、B@1、C@3、记录 4 字节。
-  ///
-  /// 危害不是"布局算错了一点"，而是**从真实主机数据里读出的每个 COMP 数值
-  /// 都是错位的错误值**，且 verify 抓不到（布局自洽，decode→encode 当然
-  /// 往返一致）。所以这个标志存在的唯一目的是：让 `layout` 输出和文档能
-  /// 明确告诉使用者"这份 copybook 有 SYNC，本工具不解对齐，别拿它读主机
-  /// 数据"，而不是静默给出一份看起来权威的错布局。
+  /// 布局层**已实现** IBM 半字/全字/双字对齐：slack 字节插在本项之前并计入
+  /// 所属组长度；组级 OCCURS 含 SYNC 项时，每个元素末尾补到组内最大边界；
+  /// 组级声明向下继承到每个基本项。REDEFINES 视图自身不补 slack（起点由
+  /// 目标决定，IBM 把这件事交给程序员），DISPLAY / COMP-3 上的 SYNC 没有
+  /// 效果（IBM 视为注释）。`sync_summary` 与 `layout` 报告据此描述**实际
+  /// 生效**的边界。
   is_synced : Bool
 }
 
@@ -92,6 +94,14 @@ pub(all) struct RecordLayout {
   /// 不是字段属性，所以挂在 layout 上而不是 `PicClause` 上。
   /// 默认 `Hfp`（IBM z/OS 主机）；GnuCOBOL / Micro Focus 产物用 `Ieee754`。
   float_mode : FloatMode
+  /// 编译这份布局所用的原始语法树（2026-12-04 验收修复）。
+  ///
+  /// `OCCURS ... DEPENDING ON` 的元素个数要到运行期读对象字段才知道：静态
+  /// 布局只能给出**上界**，后续字段偏移与记录长度都随实际个数变化。decode /
+  /// encode / render 需要按实际 count 重新编译一次布局（`compile_layout_with_counts`），
+  /// 所以把原始 spec 留在 RecordLayout 上。手建布局没有来源，留空数组 ——
+  /// 行为与旧版一致（静态上界）。
+  source_specs : Array[FieldSpec]
 }
 
 ///|
@@ -142,35 +152,30 @@ pub(all) struct SyncSummary {
 /// 计算 `SyncSummary`。**唯一权威**：`render_layout` 的逐行标注 + 汇总警告、
 /// CLI 的 stderr 警告都必须读它，不许各算各的（CB-21-2）。
 pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
+  // **受影响的基本项数**：FILLER 也是基本项（IBM 的 "any elementary item"），
+  // 必须计入；组项（含空组）不是基本项，不能计入。旧实现只数 `fields`
+  // （可解码叶子），FILLER 落在 `fields` 之外，于是 f12 这种「FILLER 上写
+  // SYNC 且偏移确实变了」的布局反而报「空声明、无影响」—— 诊断与自己的
+  // 输出矛盾（D5，2026-12-04 验收修复）。
   let mut affected = 0
-  for f in self.fields {
-    if f.is_synced {
+  for f in self.all_fields {
+    if f.is_synced && !f.is_group {
       affected = affected + 1
     }
   }
-  // 「空声明」：组项带 is_synced，但它的跨度内没有任何 is_synced 的叶子。
-  // 只看**组**（在 `all_fields` 里但不在 `fields` 里）—— 叶子自己带标志的
-  // 情形已经在 `affected` 里数过了。
+  // 「空声明」：组项带 is_synced，但它的跨度内没有任何被点亮的**基本项**。
+  // 只判组项 —— 叶子自己带标志的情形已经在 `affected` 里数过了。用
+  // `is_group` 而不是「path 不在 fields 里」判组，FILLER 才不会被误判。
   let inert : Array[String] = []
   for g in self.all_fields {
-    if !g.is_synced {
-      continue
-    }
-    let mut is_leaf = false
-    for l in self.fields {
-      if l.path == g.path {
-        is_leaf = true
-        break
-      }
-    }
-    if is_leaf {
+    if !g.is_synced || !g.is_group {
       continue
     }
     let lo = g.offset
     let hi = g.offset.to_int64() + g.total_length.to_int64()
     let mut covered = false
-    for l in self.fields {
-      if !l.is_synced {
+    for l in self.all_fields {
+      if !l.is_synced || l.is_group {
         continue
       }
       let ls = l.offset
@@ -215,6 +220,14 @@ fn checked_pic_width(width : Int64, pic : PicClause) -> Int32 raise ParseError {
 }
 
 ///|
+/// PIC 数值项的位数上限按 **USAGE** 判（IBM「Computational items」）：
+///   - PACKED-DECIMAL / COMP-3：ARITH(EXTEND) 下 31 位
+///   - 其余（zoned DISPLAY / COMP / COMP-4 / BINARY / COMP-5 / COMP-1/2）：18 位
+///
+/// 注意：这个判据落在 **parser 建树之后**（`build_children`，那里才知道最终
+/// usage），不在这里。`pic_byte_length` 是公开 `PicClause` 的宽度公式入口，
+/// 手建 PicClause 的位数没有 COBOL 语义约束（`manual_pic_layout_overflow_test`
+/// 锁着「位数极大时宽度公式先提升到 Int64，不回绕」）。
 fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
   // C10：存储位数用 storage_digits（P 不占存储）；数值语义的总位数
   // （digits + scale，含 P 的隐含位）只用于容量校验。
@@ -276,8 +289,21 @@ fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
           }
           width
         }
+        // COMP-5：存储宽度与 COMP 相同，但取值是容器满量程（见 parser.mbt
+        // 的 `Usage::Comp5` 注释）。宽度公式一致，容量校验在 decode/encode 侧
+        // 跳过。
+        Comp5 => {
+          let width = comp_byte_width(total_digits)
+          if width == 0 {
+            raise InvalidLayout(
+              "COMP-5 supports 1..18 digits, got \{total_digits}",
+            )
+          }
+          width
+        }
         // 打包十进制：两个数字挤一字节，末尾半字节放符号 →
         // 需要 total_digits + 1 个半字节，向上取整到字节。
+        // ARITH(EXTEND) 下 19..31 位也走这条公式（最多 16 字节）。
         Comp3 => checked_pic_width((total_digits.to_int64() + 2L) / 2L, pic)
         Comp1 => 4
         Comp2 => 8
@@ -430,6 +456,7 @@ pub fn pic_type_name(pic : PicClause) -> String {
       Comp3 => "COMP-3"
       Comp1 => "COMP-1"
       Comp2 => "COMP-2"
+      Comp5 => "COMP-5"
     },
   )
   sb.to_string()
@@ -443,12 +470,12 @@ pub fn pic_type_name(pic : PicClause) -> String {
 /// `01 B` 下的 `Y` 重定义）在 COBOL 里根本不存在这种写法，而旧实现只按
 /// 全局名字表 `by_name` 找偏移，于是跨 01、跨组一律照做，exit 0。
 ///
-/// 危害：`01` 之间本可按记录型态复用字节，但本实现把它们**并列拼接**
-/// （见 `compile_layout` 的说明），跨 01 重定义会让视图指回前一条记录的
-/// 字节 —— 布局自洽、verify 报 byte-identical，而记录语义已经错了。
+/// `01` 之间按 IBM 的隐式重定义共享同一存储起点（长度取 max，见
+/// `compile_layout` 的说明），因此跨 01 重定义会被本检查拒绝，不会让视图
+/// 指回前一条记录的字节。
 ///
-/// 只查「目标存在且同父」，长度约束在 `check_redefine_overlap`（需要偏移，
-/// 布局算完之后才能判）。
+/// 只查「目标存在且同父」；视图长度按 D3 不再强制（见
+/// `check_redefine_overlap`：普通记录的视图允许与后续字段重叠）。
 ///
 /// **复杂度**（CB-2026-11-24-2）：旧实现对每个带 `REDEFINES` 的项重扫整个
 /// 兄弟数组，并且内层每次迭代都重新 `to_lower()` 一次（每次一条新字符串）。
@@ -495,192 +522,32 @@ fn check_redefine_parentage(
 }
 
 ///|
-/// REDEFINES 形态校验第 2 条：**视图不得吞掉其他字段的字节**（CB-B10）。
+/// REDEFINES 视图的跨度检查（D3，2026-12-04 验收）。
 ///
-/// 审计要求的原始措辞是「视图长度 ≤ 目标长度（01 层除外）」。字面实现会
-/// 打掉 6 条既有锁定测试，它们正是 CB-9 / CB-15 / CB-16 建立的尾部保真
-/// 机制（视图比主视图长、超出部分落在**没有其他字段**的区间，字节由
-/// `__tail_hex` / `__filler_hex` 保真）。两者要拦的缺陷并不相同：
+/// IBM「REDEFINES clause」：被重定义项（非 EXTERNAL）没有长度上限；重定义
+/// 项可以比目标更长，超出部分与后续字段物理重叠是规格允许的。因此本函数
+/// 对普通记录**不再拒绝**重叠：视图与后续字段各按自己的类型解释同一段
+/// 字节，编码按存储顺序写回（后写覆盖先写）。视图单独覆盖的尾部空洞由
+/// `__tail_hex` 保真。
 ///
-///   - `05 A X(2). 05 B X(2). 05 C REDEFINES A X(4).`
-///     → C 的 4 字节覆盖 A(0..2) **和 B(2..4)**：B 的数据被 C 无声吃掉，
-///     decode 解两遍、encode 后写的视图盖掉 B 的值。
-///   - `05 M COMP-3(3). 05 A REDEFINES M { RAW X(4) }`
-///     → RAW 的超出部分（2..4）没有任何其他字段，是纯尾部空洞。
-///
-/// 所以判据取「视图跨度不得与**不同重定义组**的叶子重叠」，它精确命中
-/// 前者、放过后者，语义上就是「REDEFINES 只能重新描述它自己的那段存储」。
-///
-/// `01` 层不豁免：本实现把多个 01 并列拼接成一条记录，跨 01 的字节重叠
-/// 同样是数据损坏 —— 跨 01 的**父项**问题已由 `check_redefine_parentage`
-/// 拦下，能走到这里的 01 视图必然是顶层兄弟，长度超限仍应报错。
-///
-/// **目标项的整棵子树也豁免**（2026-11-12 审计，嵌套 REDEFINES）。组 id 只表达
-/// 「这两个字段共享同一段字节」的**直接**父子关系，不表达「目标组内部的每个
-/// 叶子都在这段存储之内」：
-///
-///     01 R.
-///        05 M.                         <- 跨度 2
-///           10 A PIC X(2).
-///           10 B REDEFINES A PIC X(2).  <- A←B 是组 1
-///        05 V REDEFINES M PIC X(4).     <- M←V 是组 2
-///
-/// 于是「V 的跨度 vs A/B 的跨度」被当成两个无关字段抢字节，合法形态被拒。
-/// `exempt_spans`（由 `compile_field` 在遇到 REDEFINES 时登记「目标存储区间」）
-/// 就是补上这条语义：视图可以覆盖**它目标跨度之内**的任何叶子。
-///
-/// 不是放宽成「同组或同子树就放过」：豁免区间只到目标跨度为止，
-/// `05 M { A, B REDEFINES A }` 之后再来 `05 W X(2)`，视图 `V X(6)` 溢出到 W
-/// 身上仍然报错（B10 原意）。判据按**双向**查：`A` 与 `V` 分属两组，
-/// 「V 是视图、A 在 V 的目标区间内」与「A 是某视图的目标、V 在 A 的区间内」
-/// 必须同样成立，否则检查顺序会决定结论。
-///
-/// **复杂度**（CB-2026-11-24-1）：判据只需要「与 `[vs, ve)` 相交的叶子」，
-/// 但朴素写法对每个视图叶子全表扫描，于是 `REDEFINES` 视图里带 `OCCURS n`
-/// 就是 n 个视图叶子 × (n+1) 个叶子 = O(n²)。n 在摊平上限
-/// （`OCCURS_EXPANSION_LIMIT` = 2e6，CB-2026-11-23-1 定）之内时也能把
-/// `layout` / `decode` / `verify` / `encode` 拖到小时级：实测视图内
-/// `OCCURS 50000` 3.9 s、两个视图各 50000 共 **20.5 s**，而同等规模的
-/// 非视图 OCCURS 只要 0.28 s。
-///
-/// 修法只改**枚举方式**，不改判据：`leaves` 由 `compile_layout` 按 offset
-/// 升序排好（同偏移保持定义顺序），于是
-///
-///   1. 起点用二分（`lower_bound(vs)`）：offset < vs 的叶子只可能通过
-///      「从左侧跨过 vs」相交，用前缀最大结束偏移一次性判断有没有这种叶子，
-///      没有就一个都不看；
-///   2. 从起点向后扫，`offset >= ve` 立即停。
-///
-/// 候选集仍是 `{other | other.offset < ve 且 other.end > vs}`，与全表扫描
-/// 逐例等价；每个视图的代价降到 O(log n + 命中数)。
+/// 保留签名与 `exempt_spans` 参数，供未来 EXTERNAL 记录的长度约束使用。
 fn check_redefine_overlap(
   leaves : Array[FieldLayout],
   exempt_spans : Array[(Int32, Int32, Int32)],
 ) -> Unit raise ParseError {
-  let n = leaves.length()
-  if n == 0 {
-    return
-  }
-  // 前缀最大结束偏移（Int64：offset + total_length 在 Int32 边缘会回绕，
-  // 与 `RecordLayout::covered_bytes` 的口径一致）
-  let premax_end : Array[Int64] = []
-  let mut best = 0L
-  for f in leaves {
-    let e = f.offset.to_int64() + f.total_length.to_int64()
-    if e > best {
-      best = e
-    }
-    premax_end.push(best)
-  }
-  // **同组连跑区间**（2026-12-03 性能轮）：`run_end[i]` 是从 i 开始、与
-  // `leaves[i]` 同一个 `redefine_group` 的连续段的下一个下标（不含）。
+  // **D3（2026-12-04 验收修复）：视图向后越出目标不是错误。**
   //
-  // 判据里 `other.redefine_group == view.redefine_group` 一律 `continue`
-  // —— 也就是「同组的一个都不看」。而 REDEFINES 链
-  // (`V1 REDEFINES V0`, `V2 REDEFINES V1`, …) 把**全部**叶子放进同一个组、
-  // 落在同一个偏移上，于是每个视图都要扫完 n 个叶子、再逐个跳过：
-  // 零发现的 O(n²)。实测 4000 条 0.77 s、8000 条 2.03 s、16000 条 7.73 s，
-  // 而同样规模不带 REDEFINES 的布局只要 0.2 s。
+  // IBM「REDEFINES clause」：非 external 的被重定义项**没有长度约束**，
+  // 重定义不分配新存储；后续字段从被重定义项末端开始，视图的超出部分与
+  // 后续字段（甚至更后面的视图）物理重叠是规格允许的。旧实现用「视图不得
+  // 与不同重定义组的叶子重叠」拒绝它，把 `A X(4) / B REDEFINES A X(6) /
+  // C X(1)` 这种 IBM 例题直接判成 InvalidLayout —— 误拒合法主机 copybook。
   //
-  // 叶子已按 offset 升序（`compile_layout` 保证），同组叶子在同一偏移附近，
-  // 因此一段同组叶子是**连续下标**。预计算之后，跳过一整段是 O(1)，
-  // 候选集合与遍历顺序都不变（报错指向的字段与旧实现相同）。
-  let run_end : Array[Int32] = []
-  let mut i = 0
-  while i < n {
-    let mut k = i + 1
-    while k < n && leaves[k].redefine_group == leaves[i].redefine_group {
-      k = k + 1
-    }
-    let mut j = i
-    while j < k {
-      run_end.push(k)
-      j = j + 1
-    }
-    i = k
-  }
-  for view in leaves {
-    if view.redefine_group == 0 {
-      continue
-    }
-    let vs = view.offset
-    let ve = view.offset + view.total_length
-    // 起点：第一个 offset >= vs 的叶子
-    let mut lo = 0
-    let mut hi = n
-    while lo < hi {
-      let mid = (lo + hi) / 2
-      if leaves[mid].offset < vs {
-        lo = mid + 1
-      } else {
-        hi = mid
-      }
-    }
-    // 从左侧跨过 vs 的叶子：`premax_end` 单调不减，二分找**最早**一个
-    // 「结束偏移 > vs」的叶子；它之前的叶子全在 vs 左侧结束，不可能相交。
-    let vs64 = vs.to_int64()
-    let mut start = lo
-    let mut bl = 0
-    let mut bh = lo
-    while bl < bh {
-      let mid = (bl + bh) / 2
-      if premax_end[mid] > vs64 {
-        bh = mid
-      } else {
-        bl = mid + 1
-      }
-    }
-    if bl < lo {
-      start = bl
-    }
-    let mut j = start
-    while j < n {
-      let other = leaves[j]
-      if other.offset >= ve {
-        break
-      }
-      if other.redefine_group == view.redefine_group {
-        // 跳过整段同组叶子，而不是一个一个 continue（见 run_end 的说明）
-        j = run_end[j]
-        continue
-      }
-      j = j + 1
-      let os_ = other.offset
-      let oe = other.offset + other.total_length
-      if vs < oe && os_ < ve {
-        // 目标跨度之内的一切都属于「视图有权重新描述的存储」
-        if span_within_exempt(exempt_spans, view.redefine_group, os_, oe) ||
-          span_within_exempt(exempt_spans, other.redefine_group, vs, ve) {
-          continue
-        }
-        raise InvalidLayout(
-          "REDEFINES view '\{view.path}' (offset \{vs}, length \{view.total_length}) overlaps field '\{other.path}' (offset \{os_}, length \{other.total_length}): a redefining view may only re-describe its target's storage — shorten the view or move the following field (IBM: REDEFINES must not span other items)",
-        )
-      }
-    }
-  }
-}
-
-///|
-/// `[start, end)` 是否完整落在该重定义组的某个「目标存储区间」里。
-///
-/// 只判**完整包含**：部分重叠说明视图已经伸到目标之外，那部分字节不归它，
-/// 交给 B10 报错。`group_id == 0`（主视图）没有豁免区间。
-fn span_within_exempt(
-  exempt_spans : Array[(Int32, Int32, Int32)],
-  group_id : Int32,
-  start : Int32,
-  end : Int32,
-) -> Bool {
-  if group_id == 0 {
-    return false
-  }
-  for (g, ts, te) in exempt_spans {
-    if g == group_id && start >= ts && end <= te {
-      return true
-    }
-  }
-  false
+  // 保留签名与参数（`exempt_spans` 仍由 Builder 维护，供未来 external 记录
+  // 的长度约束使用），判据本身收敛为 no-op；字段起点/记录长度的正确性由
+  // `cursor` + `max_end` 两套游标保证（见 `compile_field` / `compile_layout`）。
+  ignore(leaves)
+  ignore(exempt_spans)
 }
 
 ///|
@@ -698,9 +565,19 @@ priv struct Builder {
   /// **跨度**（跨度用来登记 `exempt_spans`）。
   by_span : Map[String, Int32]
   /// `(重定义组 id, 目标起始偏移, 目标结束偏移)`：视图可以重新描述的存储区间。
-  /// 由 `compile_field` 在遇到 REDEFINES 子句时登记，`check_redefine_overlap`
-  /// 用它豁免目标组内部的叶子（2026-11-12 审计，嵌套 REDEFINES）。
+  /// 由 `compile_field` 在遇到 REDEFINES 子句时登记；`check_redefine_overlap`
+  /// 目前是 D3 的 no-op（普通记录的视图允许与后续字段重叠）。
   exempt_spans : Array[(Int32, Int32, Int32)]
+  /// `OCCURS ... DEPENDING ON` 的**运行时实际次数**，键是小写完整路径。
+  /// 空 map = 静态编译（按声明的上界展开；`layout` 子命令就是这种）。
+  counts : Map[String, Int32]
+  /// 记录末尾的**高水位**（绝对偏移，Int64 防回绕）。
+  ///
+  /// REDEFINES 视图不推进 `cursor`，但视图可能比目标更长 —— 记录长度必须取
+  /// `max(目标 + 后续字段, 视图末端)`（IBM「REDEFINES clause」：重定义不分配
+  /// 新存储，但视图可以占用更多字节）。`cursor` 管字段起点，`max_end` 管记录
+  /// 终点，两者分开之后 D3（视图后字段被推后）才根治。
+  mut max_end : Int64
 }
 
 ///|
@@ -716,7 +593,7 @@ priv struct Builder {
 /// **组键必须是字段路径，不是裸字段名**（2026-11-11 审计）。旧实现用
 /// `Map[小写名字, id]`，于是任何同名但无关的字段（不同组下的 `Y`、嵌套组
 /// 里的 `A`）都会被算进同一个重定义组：
-///   - `check_redefine_overlap` 看到同组就跳过，视图吞掉别的字段也能过；
+///   - 诊断与未来的 EXTERNAL 检查会把无关字段当成同一段存储；
 ///   - REDEFINES 目标解析也按裸名查（见 `Builder.by_name`），会指到别处的
 ///     同名项上。`R.G.Y` 与 `R.Y` 是两个字段，`R.G1.A` 与 `R.G2.A` 也是。
 ///
@@ -962,10 +839,45 @@ fn compile_field(
   // IBM 第 7 条把这件事交给程序员：视图必须落在目标字段的偏移上，
   // 视图自己再对齐就是把两段本该重叠的字节错开。
   let mut field_base = b.cursor
-  let occurs = if spec.occurs <= 0 { 1 } else { spec.occurs }
+  let declared_occurs = if spec.occurs <= 0 { 1 } else { spec.occurs }
+  // **OCCURS ... DEPENDING ON 按运行时实际 count 展开**（2026-12-04 验收
+  // 修复）。静态编译（counts 为空）用声明的上界，供 `layout` 报告最大布局；
+  // decode/encode/render 用对象字段的当前值重新编译（`compile_layout_with_counts`），
+  // 后续字段偏移与记录长度都按实际元素数走。
+  //
+  // 旧实现无条件取上界：`CNT = 2` + `TAIL X(2)` 被算成 5 个元素、TAIL@7、
+  // 记录 9；IBM 上实际只占 2 个元素，TAIL@4、记录 6。错误是**静默**的
+  // （exit 0，第 3..5 个元素的字节其实是 TAIL 和尾部空洞）。
+  let occurs = match spec.occurs_depending_on {
+    Some(dep) =>
+      match b.counts.get(path.to_lower()) {
+        Some(n) => {
+          if n < spec.occurs_min || n > declared_occurs {
+            raise InvalidLayout(
+              "OCCURS DEPENDING ON '\{path}' has runtime count \{n}, outside the declared range \{spec.occurs_min} TO \{declared_occurs} (object '\{dep}', line \{spec.line})",
+            )
+          }
+          n
+        }
+        None => declared_occurs
+      }
+    None => declared_occurs
+  }
   let sync_m = match spec.pic {
     Some(pic) =>
-      if spec.is_synced && !is_redefining {
+      // **只有「自身带 REDEFINES 子句」的那一项不参与对齐**（IBM
+      // 「SYNCHRONIZED clause」Table 1：REDEFINES 时「the data item that is
+      // redefined must have the proper boundary alignment for the data item
+      // that redefines it」——视图起点由目标决定，编译器不补 slack）。
+      //
+      // **不能**用继承来的 `is_redefining` 判：REDEFINES **组的下属基本项**
+      // 仍然是普通基本项，IBM「Slack bytes within records」的算法是「该项
+      // 之前所有基本项字节数之和 / m」，对它们照常补 slack。旧实现把
+      // `is_redefining`（会向下继承）当判据，把整个重定义组的子项都跳过
+      // 对齐：`05 F PIC S9(1) COMP-3. 05 V REDEFINES F. 10 K PIC S9(1)
+      // COMP-3. 10 B PIC S9(4) COMP SYNC.` 里 B 被放在 @1（应为 @2），
+      // 记录长度不变（9）、decode 静默读成 256（应为 42），三后端一致。
+      if spec.is_synced && spec.redefines is None {
         sync_alignment_boundary(pic)
       } else {
         0
@@ -1033,6 +945,7 @@ fn compile_field(
         redefine_group: group_id,
         is_redefining,
         is_synced: spec.is_synced,
+        is_group: false,
       }
       if occurs > 1 {
         // 展开成 occurs 份独立叶子：offset 逐元素推进，键带 1 起始下标，
@@ -1099,6 +1012,32 @@ fn compile_field(
         let _ = compile_field(b, child, path, groups, group_id, is_redefining)
       }
       let mut inner = b.cursor - field_base
+      // **OCCURS 组的元素尺寸取「目标跨度」与「视图末端」的较大者**
+      // （D3，2026-12-04 验收修复；IBM「REDEFINES clause」+「Slack bytes
+      // within records」）。
+      //
+      // 视图在**同一个组元素内部**不让后续兄弟前移（cursor 不动）；但
+      // `OCCURS n` 的每个 occurrence 是一块独立存储，元素尺寸必须容得下
+      // 组内最长的重定义视图，否则第 2..n 个元素会从视图中间开始、和上一个
+      // 元素的视图字节重叠。所以只在 `occurs > 1` 时把元素尺寸抬到
+      // `max(cursor 跨度, 组内字段末端)`；`occurs == 1` 时组不重复，后续
+      // 兄弟仍从目标末端开始（D3 的 C@4）。
+      if occurs > 1 {
+        let mut hi = field_base.to_int64()
+        let mut j = all_mark
+        while j < b.all.length() {
+          let lf = b.all[j]
+          let e = lf.offset.to_int64() + lf.total_length.to_int64()
+          if e > hi {
+            hi = e
+          }
+          j = j + 1
+        }
+        let hi_rel = hi - field_base.to_int64()
+        if hi_rel > inner.to_int64() {
+          inner = hi_rel.to_int()
+        }
+      }
       // **组级 OCCURS + 组内含 SYNC 项：组元素长度向上取整到组内最大 m**
       // （IBM「Slack bytes within records」最后一段：先算含内部 slack 的组
       // 长度，再除以组内任一基本项要求的**最大** m；余数非 0 就补 m-r 字节，
@@ -1109,14 +1048,21 @@ fn compile_field(
       // 这也是它比元素内部的 slack 更难发现的原因。
       if occurs > 1 {
         let mut max_m = 0
-        // **D1（未修）**：这里扫 `all` 才对（FILLER 不在 `leaves` 里），但
-        // 改成 `all` 会把 f11 的形状从 15 推到 33 —— 因为 `all` 里的叶子已被
-        // 内层 OCCURS 展开过，同一个 m 被重复计入。正确修法要按「未展开的
-        // 基本项集合」判最大 m，是结构性改动，本轮没有做完，故保留原样。
-        // 证据与手算见 `D:\code\moonbit\audit\IBM_DIVERGENCE.md` D1。
-        let mut i = leaf_mark
-        while i < b.leaves.length() {
-          let lf = b.leaves[i]
+        // **D1（2026-12-04 验收修复）**：最大 m 必须取「组内**任一**基本项」，
+        // FILLER 也是基本项（有 PIC、占字节）—— IBM「Slack bytes within
+        // records」原文是 "the largest m required by **any elementary item**
+        // within the group"。旧实现只扫 `leaves`（可解码叶子），FILLER 不进
+        // `leaves`，于是组内唯一/最大的 SYNC 项是 FILLER 时 max_m = 0，尾部
+        // slack 不补：`05 T OCCURS 2 TIMES. 10 X1 X(1). 10 FILLER S9(5) COMP
+        // SYNC.` 实测 15 字节、X1(2)@8，而 IBM 是 17、X1(2)@9。
+        //
+        // `all` 含组项与 FILLER；组项的合成 PIC 是 `X(n) DISPLAY`，m=0 不会
+        // 污染最大值，所以这里扫 `all` 的本次递归新增区间即可。重复的展开
+        // 条目来自内层 OCCURS，只可能重复同一个 m —— max 幂等，不会像之前
+        // 担心的那样把步长撑大。
+        let mut i = all_mark
+        while i < b.all.length() {
+          let lf = b.all[i]
           if lf.is_synced {
             let m = sync_alignment_boundary(lf.pic)
             if m > max_m {
@@ -1178,6 +1124,17 @@ fn compile_field(
               occurs: 1,
               total_length: leaf.byte_length,
             }
+            // **摊平后的视图末端也可能越出组元素**（D3，2026-12-04 验收
+            // 修复）：`total = inner * occurs` 只按目标跨度累计，而视图本身
+            // 可能比 inner 长；第 k 个元素的视图末端是
+            // `field_base + rel + (k-1)*inner + leaf.byte_length`，记录长度
+            // 必须取它的高水位，否则字段表会报出“视图末端超过记录长度”的
+            // 自相矛盾布局。
+            let expanded_end = expanded.offset.to_int64() +
+              expanded.byte_length.to_int64()
+            if expanded_end > b.max_end {
+              b.max_end = expanded_end
+            }
             b.leaves.insert(i + (k - 1), expanded)
             k = k + 1
           }
@@ -1222,6 +1179,7 @@ fn compile_field(
         redefine_group: group_id,
         is_redefining,
         is_synced: spec.is_synced,
+        is_group: true,
       }
       b.all.push(fl)
       b.by_name[path.to_lower()] = field_base
@@ -1233,10 +1191,23 @@ fn compile_field(
       total
     }
   }
-  // REDEFINES 成员不延长记录：只有当自身跨度超出原字段时才延长。
-  if group_id != 0 && spec.redefines is Some(_) {
-    let end = field_base + span
-    b.cursor = if end > save { end } else { save }
+  // **记录末端取高水位**（D3，2026-12-04 验收修复）：视图不推进 cursor，
+  // 但它可能比目标更长；记录长度必须是 max(目标+后续, 视图末端)。
+  let field_end = field_base.to_int64() + span.to_int64()
+  if field_end > b.max_end {
+    b.max_end = field_end
+  }
+  // **REDEFINES 视图不得推进游标**（D3，2026-12-04 验收修复）：IBM 的
+  // REDEFINES 是「同一段存储的另一种描述」，不分配新存储。目标 A 之后出现的
+  // C 从 A 的末端开始（不是视图末端）。旧实现取 `max(save, 视图末端)`，
+  // 于是视图更长时 C 被静默推到视图之后：
+  //
+  //     05 A PIC X(4). 05 B REDEFINES A PIC X(6). 05 C PIC X(1).
+  //     IBM: C@4、记录 max(4+1, 6) = 6；旧实现 C@6、记录 7。
+  //
+  // 记录末端已经由 `max_end` 单独记住，所以这里无条件恢复 `save`。
+  if spec.redefines is Some(_) {
+    b.cursor = save
   }
   span
 }
@@ -1286,6 +1257,24 @@ fn check_unique_leaf_paths(
 pub fn compile_layout(
   specs : Array[FieldSpec],
 ) -> RecordLayout raise ParseError {
+  compile_layout_with_counts(specs, Map([]))
+}
+
+///|
+/// 按运行时 `OCCURS ... DEPENDING ON` 实际次数重新编译布局。
+///
+/// `counts` 的键是**小写完整路径**（与 `FieldLayout.path` 同一套名字），值是
+/// 该 ODO 项的当前元素数。没有列出的 ODO 项按声明的上界处理 —— 这是
+/// `layout` 子命令的静态报告口径（最大布局）。
+///
+/// 调用方：decode / encode / render_jsonl 在解析出对象字段后重新编译一次，
+/// 使 ODO 后续字段的偏移与记录长度按实际 count 走（IBM「OCCURS DEPENDING
+/// ON clause」：超出对象当前值的occurrence 内容未定义，实际参与操作的只有
+/// `integer-1 .. 对象值` 这一段）。不再是「按上界静默展开」。
+fn compile_layout_with_counts(
+  specs : Array[FieldSpec],
+  counts : Map[String, Int32],
+) -> RecordLayout raise ParseError {
   if specs.length() == 0 {
     raise InvalidLayout("empty copybook: no fields")
   }
@@ -1301,13 +1290,34 @@ pub fn compile_layout(
     by_name: Map([]),
     by_span: Map([]),
     exempt_spans: [],
+    counts,
+    max_end: 0L,
   }
   let mut record_name = ""
+  let mut record_len : Int64 = 0L
   for spec in specs {
     if record_name == "" {
       record_name = spec.name
     }
+    // **多个 01 是隐式重定义**（D4，2026-12-04 验收修复；IBM「REDEFINES
+    // clause」：「When more than one level-01 entry is written subordinate to
+    // an FD entry, a condition known as implicit redefinition occurs. That is,
+    // the second level-01 entry implicitly redefines the storage allotted for
+    // the first entry.」）。每个 01 都从**同一存储起点** 0 开始，记录长度取
+    // 各 01 的最大值；旧实现把它们并列拼接（偏移连续、长度相加），第二个 01
+    // 的所有字段与记录长度都错。
+    if spec.level == 1 {
+      b.cursor = 0
+    }
     let _ = compile_field(b, spec, "", groups, 0, false)
+    let end = if b.cursor.to_int64() > b.max_end {
+      b.cursor.to_int64()
+    } else {
+      b.max_end
+    }
+    if end > record_len {
+      record_len = end
+    }
   }
   // 叶子按偏移排序（稳定：同偏移保持定义顺序，便于 REDEFINES 可预测）
   let leaves = b.leaves
@@ -1341,10 +1351,11 @@ pub fn compile_layout(
   check_redefine_overlap(sorted_leaves, b.exempt_spans)
   RecordLayout::{
     name: record_name,
-    byte_length: b.cursor,
+    byte_length: record_len.to_int(),
     fields: sorted_leaves,
     all_fields: sorted_all,
     float_mode: Hfp,
+    source_specs: specs,
   }
 }
 
@@ -1639,6 +1650,9 @@ fn sync_alignment_boundary(pic : PicClause) -> Int32 {
     // 那道 WORK-RECORD 例题当场打出来的：COMP-PAY 落在 @2 而不是 @4，
     // 记录长度 121 而不是 161）。
     Comp => if pic.storage_digits <= 4 { 2 } else { 4 }
+    // COMP-5 与 COMP 存储宽度、对齐边界都相同（IBM 表：BINARY / COMP /
+    // COMP-5 同一行）；区别只在取值容量。
+    Comp5 => if pic.storage_digits <= 4 { 2 } else { 4 }
     Comp1 => 4
     Comp2 => 8
     Comp3 => 0

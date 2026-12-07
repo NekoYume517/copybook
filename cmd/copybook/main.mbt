@@ -917,16 +917,34 @@ fn cmd_verify(opts : Options, out : (String) -> Unit) -> Int32 {
       return EXIT_DATA
     }
   }
+  // **ODO 的默认 record length 是运行时实际长度，不是静态上界**
+  // （2026-12-04 ODO 闭环）：`odo.cpy` 的静态布局是 9（5 个元素上界），
+  // 实际记录 6（CNT=2）。旧实现直接拿 `layout.byte_length` 当记录长度，
+  // 6 字节合法数据被报 “not a multiple of record length 9”。
+  // `record_length_for_data` 按第一条记录的对象字段重编译得到实际长度；
+  // 显式 `--record-length` 仍以调用方为准。
+  let has_odo = layout.has_odo()
   let rec_len = match opts.record_length {
     Some(n) => n
-    None => layout.byte_length
+    None =>
+      match layout.record_length_for_data(data) {
+        Ok(n) => n
+        Err(e) => {
+          diag(
+            "verify: cannot determine the ODO record length: " + e.to_display(),
+          )
+          return EXIT_DATA
+        }
+      }
   }
   // CB-2（2026-11-08 审计）：--record-length 在白名单里承诺对 verify
   // 合法，cmd_verify 却写死布局长度把它静默丢弃 —— 9 字节数据 +
   // --record-length 8 报 "not a multiple of record length 4"，8 字节
   // 时又碰巧 exit 0。消费方式与 decode 完全同款：
   // N < 布局 → 用法错误；N > 布局 → 警告尾字节并按 N 切分。
-  if rec_len < layout.byte_length {
+  // ODO 的默认 rec_len 可以小于静态上界（这正是运行时语义），所以这条
+  // 用法错误只对「调用方显式给的长度」生效。
+  if rec_len < layout.byte_length && !has_odo {
     diag(
       "verify: --record-length \{rec_len} is smaller than the layout length \{layout.byte_length}",
     )

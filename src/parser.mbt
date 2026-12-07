@@ -75,10 +75,16 @@ pub fn PicCategory::name(self : PicCategory) -> String {
 /// USAGE 子句：数据在存储里的物理形式。默认 `Display`。
 pub(all) enum Usage {
   Display // 默认：zoned decimal 或字符
-  Comp // COMP / COMP-4 / COMP-5 / BINARY：二进制整数
+  Comp // COMP / COMP-4 / BINARY：二进制整数（COMP-5 是独立变体，见下）
   Comp3 // COMP-3 / PACKED-DECIMAL：打包十进制
   Comp1 // COMP-1 / FLOAT-SHORT：单精度浮点（4 字节）
   Comp2 // COMP-2 / FLOAT-LONG：双精度浮点（8 字节）
+  /// COMP-5 / COMPUTATIONAL-5：**native binary**，与 COMP 存储宽度相同但
+  /// 取值范围是容器满量程，而不是 PIC 声明的十进制位数（IBM「Computational
+  /// items」COMPUTATIONAL-5 段：「can contain values up to the capacity of the
+  /// native binary representation (2, 4, or 8 bytes), rather than being limited
+  /// to the value implied by the number of nines in the picture」）。
+  Comp5
 }
 
 ///|
@@ -90,6 +96,7 @@ pub fn Usage::name(self : Usage) -> String {
     Comp3 => "COMP-3"
     Comp1 => "COMP-1"
     Comp2 => "COMP-2"
+    Comp5 => "COMP-5"
   }
 }
 
@@ -155,14 +162,15 @@ pub(all) struct FieldSpec {
   pic : PicClause?
   redefines : String?
   occurs : Int32 // 默认 1；OCCURS 1 TO 5 取上界 5
-  occurs_min : Int32 // OCCURS 1 TO 5 取下界 1；无 TO 时等于 occurs
+  occurs_min : Int32 // OCCURS 1 TO 5 取下界 1；**省略最小值时也是 1**（IBM：a value of 1 is assumed）
   occurs_depending_on : String?
   value_literal : String?
   children : Array[FieldSpec]
   line : Int32
   group_usage : Usage? // 组项上写的 USAGE，供子项继承
-  /// 声明了 SYNC / SYNCHRONIZED（NEW-4）。本子集不做 IBM 对齐，这个标志
-  /// 只为让 layout 输出能明确警告「这份 copybook 需要对齐，本工具不解」。
+  /// 声明了 SYNC / SYNCHRONIZED（NEW-4）。布局层**已实现** IBM 半字/全字/
+  /// 双字对齐：slack 字节插在基本项之前并计入组长度；组级声明向下继承到
+  /// 组内每个基本项。该标志供布局计算与诊断使用。
   is_synced : Bool
 }
 
@@ -216,8 +224,8 @@ priv struct RawEntry {
   // DISPLAY」与「默认 Display」——COBOL 标准规定子项显式声明优先于
   // 组级 USAGE，必须靠这个标志判别（R6）。
   explicit_usage : Usage?
-  /// 声明了 `SYNC` / `SYNCHRONIZED`（NEW-4，2026-11-04 审计）。
-  /// 本子集**不实现** IBM 半字/全字对齐，只记录以便 `layout` 输出警告。
+  /// 声明了 `SYNC` / `SYNCHRONIZED`（NEW-4）。布局层按 IBM 规则补 slack；
+  /// 这里只做语法标记，组级声明由 `build_children` 向下继承。
   is_synced : Bool
 }
 
@@ -281,6 +289,30 @@ fn ParserState::at_keyword(self : ParserState, word : String) -> Bool {
 /// 当前若是该关键字则吃掉，返回是否成功
 fn ParserState::eat_keyword(self : ParserState, word : String) -> Bool {
   if self.at_keyword(word) {
+    let _ = self.advance()
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// 当前是否是某个**词**：关键字表里的词与普通标识符都算。
+///
+/// `CHARACTER` 这类 IBM 子句里的语法词不在本项目词法层的关键字表里，会被
+/// 判成 Identifier；`eat_keyword` 只认 Keyword，于是 `SEPARATE CHARACTER`
+/// 的 CHARACTER 被当成意外标识符（D7，2026-12-04 验收修复）。
+fn ParserState::at_word(self : ParserState, word : String) -> Bool {
+  match self.peek().kind {
+    Keyword(w) => w == word
+    Identifier(s) => s == word
+    _ => false
+  }
+}
+
+///|
+fn ParserState::eat_word(self : ParserState, word : String) -> Bool {
+  if self.at_word(word) {
     let _ = self.advance()
     true
   } else {
@@ -523,6 +555,57 @@ fn is_numeric_category(c : PicCategory) -> Bool {
 }
 
 ///|
+/// 数值项的**位数上限**（D7，2026-12-04 验收修复）。
+///
+/// IBM「Computational items」：普通数值项最多 18 位；PACKED-DECIMAL /
+/// COMP-3 在 ARITH(EXTEND) 下最多 31 位。判据必须放在**建树之后**：
+/// `PIC 9(25) COMP-3` 的 USAGE 写在 PIC 之后，组级继承（`05 G USAGE
+/// COMP-3. 10 X PIC 9(25).`）更是要等 `build_children` 把 usage 下传后才
+/// 知道 —— 旧实现在 `parse_pic_clause` 里一刀切按 18 位拒绝，合法的
+/// ARITH(EXTEND) copybook 在解析期就失败。
+///
+/// `PicClause` 是公开可手建的（`manual_pic_layout_overflow_test` 锁着
+/// 「位数极大时宽度公式仍用 Int64 算，不回绕」），所以这条只作用于 parser
+/// 自己产出的 spec，不放进 `pic_byte_length`。
+fn check_pic_digit_limit(
+  pic : PicClause,
+  line : Int32,
+) -> Unit raise ParseError {
+  if !is_numeric_category(pic.category) {
+    return
+  }
+  match pic.usage {
+    Comp1 | Comp2 => return
+    _ => ()
+  }
+  let total = if pic.scale < 0 {
+    pic.storage_digits - pic.scale
+  } else if pic.digits == 0 && pic.scale > pic.storage_digits {
+    pic.scale
+  } else {
+    pic.digits + pic.scale
+  }
+  match pic.usage {
+    Comp3 =>
+      if total > 31 {
+        raise SyntaxError(
+          line,
+          1,
+          "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 PACKED-DECIMAL 在 ARITH(EXTEND) 下的上限 31 位",
+        )
+      }
+    _ =>
+      if total > 18 {
+        raise SyntaxError(
+          line,
+          1,
+          "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 COBOL 上限 18 位（只有 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）",
+        )
+      }
+  }
+}
+
+///|
 /// Usage 的结构相等比较（enum 无参数变体；类型未实现 Eq trait）。
 fn usage_same(a : Usage, b : Usage) -> Bool {
   match (a, b) {
@@ -531,6 +614,7 @@ fn usage_same(a : Usage, b : Usage) -> Bool {
     (Comp3, Comp3) => true
     (Comp1, Comp1) => true
     (Comp2, Comp2) => true
+    (Comp5, Comp5) => true
     _ => false
   }
 }
@@ -696,6 +780,13 @@ fn build_children(
         None => ()
       }
     }
+    // **数值位数上限按最终 USAGE 判**（D7，2026-12-04 验收修复）：
+    // 到这里 `final_pic` 已经合并了显式 USAGE 与组级继承，是唯一权威的
+    // 最终 shape。`PIC 9(25) COMP-3` 合法；`PIC 9(19)`（Display）仍拒绝。
+    match final_pic {
+      Some(pc) => check_pic_digit_limit(pc, e.line)
+      None => ()
+    }
     out.push({
       level: e.level,
       name: e.name,
@@ -763,7 +854,7 @@ fn parse_entry_clauses(
   let mut sign_separate = false
   // SIGN SEPARATE 的位置；默认 TRAILING（COBOL 默认对带符号数值是 TRAILING）
   let mut sign_leading = false
-  // 是否声明了 SYNC / SYNCHRONIZED（NEW-4：本子集不解对齐，只记录以便警告）
+  // 是否声明了 SYNC / SYNCHRONIZED（NEW-4：布局层据此补 slack 并给诊断）
   let mut is_synced = false
   // 是否写出了 OCCURS 子句（01/77 层校验约束子句本身，见 parse_program）
   let mut saw_occurs = false
@@ -850,6 +941,14 @@ fn parse_entry_clauses(
       sign_declared = true
       let mut saw_where = false
       let mut saw_separate = false
+      // `SEPARATE CHARACTER` 是 IBM 的规范写法（「SIGN clause」：
+      // `SIGN [IS] [LEADING|TRAILING] [SEPARATE CHARACTER]`，且文档明确
+      // 「LEADING/TRAILING 与 SEPARATE 的先后不拘」）。旧实现只吃
+      // LEADING/TRAILING/SEPARATE 三个词，把后面的 CHARACTER 当成下一轮
+      // 子句扫描里的意外标识符 —— 一份完全合法的 copybook 直接解析失败。
+      // CHARACTER 只是 SEPARATE 的语法后缀，不影响布局（+1 字节仍由
+      // sign_separate 表达）。
+      let mut saw_character = false
       let mut keep_going = true
       while keep_going {
         if !saw_where && p.eat_keyword("LEADING") {
@@ -861,6 +960,8 @@ fn parse_entry_clauses(
         } else if !saw_separate && p.eat_keyword("SEPARATE") {
           sign_separate = true
           saw_separate = true
+        } else if saw_separate && !saw_character && p.eat_word("CHARACTER") {
+          saw_character = true
         } else {
           keep_going = false
         }
@@ -872,6 +973,8 @@ fn parse_entry_clauses(
       let _ = p.advance()
       sign_declared = true
       sign_separate = true
+      // `SEPARATE CHARACTER` 同样合法（SIGN IS 省略时的规范写法）。
+      let _ = p.eat_word("CHARACTER")
       continue
     }
 
@@ -888,7 +991,14 @@ fn parse_entry_clauses(
       saw_occurs = true
       let first = expect_number(p, "OCCURS")
       occurs = first
-      occurs_min = first
+      // **省略最小值的默认值是 1，不是 first**（ODO-1，2026-12-06 审计）。
+      // IBM「OCCURS clause」variable-length tables：
+      //   "If integer-1 is omitted, a value of 1 is assumed and the keyword TO
+      //    must also be omitted."
+      // 旧实现把 `OCCURS 5 TIMES DEPENDING ON x` 记成 `5 TO 5`，于是运行期
+      // count=2 被 layout 的区间检查拒绝（`outside the declared range 5 TO 5`）：
+      // 一份合法的 IBM copybook 既解不出正确偏移、也解不出记录长度。
+      occurs_min = 1
       let mut saw_to = false
       if p.at_keyword("TO") {
         let _ = p.advance()
@@ -959,7 +1069,8 @@ fn parse_entry_clauses(
     }
     if p.at_keyword("SYNC") || p.at_keyword("SYNCHRONIZED") {
       let _ = p.advance()
-      // 记录标志：本子集**不实现** IBM 半字/全字对齐（见 FieldLayout.is_synced）。
+      // 记录标志：布局层按 IBM 的半字/全字/双字边界为基本项补 slack
+      // （组级声明向下继承，见 FieldLayout.is_synced 与 SyncSummary）。
       // 静默丢弃是本轮审计的 P1：真实 IBM copybook 的 COMP 字段会全部错位，
       // 而布局自洽、verify 也抓不到。这里至少让 layout 输出能警告使用者。
       is_synced = true
@@ -1298,13 +1409,13 @@ fn parse_usage_word(p : ParserState) -> Usage raise ParseError {
 fn usage_from_word(w : String) -> Usage? {
   match w {
     "DISPLAY" => Some(Display)
-    "COMP"
-    | "COMPUTATIONAL"
-    | "COMP-4"
-    | "COMPUTATIONAL-4"
-    | "COMP-5"
-    | "COMPUTATIONAL-5"
-    | "BINARY" => Some(Comp)
+    "COMP" | "COMPUTATIONAL" | "COMP-4" | "COMPUTATIONAL-4" | "BINARY" =>
+      Some(Comp)
+    // **COMP-5 不是 COMP 的别名**（2026-12-04 验收修复）：存储宽度相同，
+    // 但取值范围是容器满量程，decode/encode 必须跳过「PIC 十进制位数」
+    // 容量校验。旧实现把它并进 Comp，于是 9(4) COMP-5 的 65535、S9(4)
+    // COMP-5 的 32767 在 IBM 上合法，本工具却报 InvalidNumeric。
+    "COMP-5" | "COMPUTATIONAL-5" => Some(Comp5)
     "COMP-3" | "COMPUTATIONAL-3" | "PACKED-DECIMAL" => Some(Comp3)
     "COMP-1" | "COMPUTATIONAL-1" | "FLOAT-SHORT" => Some(Comp1)
     "COMP-2" | "COMPUTATIONAL-2" | "FLOAT-LONG" => Some(Comp2)
@@ -1654,15 +1765,23 @@ pub fn parse_pic_clause(
     raise SyntaxError(line, column, "PIC '\{text}' 里没有任何数字位 9")
   }
 
-  // COBOL 数字项上限 18 位（总位数 = 整数 + 小数 + 前导/尾随 P，
-  // P 按标准计入 18 位上限但不计入存储）。
-  // 超限必须拒绝：zoned/packed 解码会把系数塞进 Int64，19 位起就静默回绕。
+  // COBOL 数值项的位数上限**取决于 USAGE**（IBM「Computational items」）：
+  //   · COMP / COMP-4 / BINARY / COMP-5：1..18 位
+  //   · PACKED-DECIMAL / COMP-3：ARITH(COMPAT) 下 18 位，ARITH(EXTEND) 下 31 位
+  //   · DISPLAY（zoned）：18 位
+  // 解析 PIC 的时候 USAGE 可能还没读到（`PIC 9(25) COMP-3` 的 USAGE 在 PIC
+  // 之后），也可能来自上层组项的 USAGE 继承 —— 所以这里 **只挡绝对不可能合法
+  // 的 >31**，真正的 18/31 分界放到布局层（`pic_byte_length`）按最终 usage 判。
+  //
+  // 旧实现在这里一刀切按 18 位拒绝，于是 `PIC 9(19..31) COMP-3`（ARITH(EXTEND)
+  // 下完全合法）在解析期就失败；改到布局层后 `PIC 9(19)`/`PIC 9(25) DISPLAY`
+  // 仍然被拒，报错文案与判据都在同一处（这同时让手建 PicClause 走同一条路）。
   let total_digits = int_digits + frac_digits + leading_p + trailing_p
-  if total_digits > 18 {
+  if total_digits > 31 {
     raise SyntaxError(
       line,
       column,
-      "PIC '\{text}' 共 \{total_digits} 位数字，超过 COBOL 上限 18 位",
+      "PIC '\{text}' 共 \{total_digits} 位数字，超过 COBOL 上限 31 位（PACKED-DECIMAL 在 ARITH(EXTEND) 下的最大值）",
     )
   }
 

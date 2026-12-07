@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 890 个测试，全绿
+moon test      # 917 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 890, passed: 890, failed: 0.
+Total tests: 917, passed: 917, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -237,7 +237,7 @@ moon test
 | `src/view_gap_test.mbt` | 视图独占的中部区间保真，且「编辑视图后编辑必须生效」（CB-16） |
 | `src/float_neg_zero_test.mbt` | HFP / IEEE 浮点负零（`80 00 00 00`）跨 JSONL 保住符号位（CB-17） |
 | `src/comp_neg_capacity_test.mbt` | `S9(18) COMP` 负侧十进制容量强制（`-2^63` 拒收，CB-18） |
-| `src/hfp_denormal_test.mbt` | HFP 非规格化尾数拒收 + `verify` 区分 decode/encode 失败来源（CB-19） |
+| `src/hfp_denormal_test.mbt` | HFP 未规格化尾数接受并原样写回 + `verify` 区分 decode/encode 失败来源（CB-19） |
 | `src/duplicate_path_test.mbt` | 重复字段路径是编译错误；`G1.A`/`G2.A` 与 OCCURS 展开键不误杀（CB-20） |
 | `src/sync_alignment_class_test.mbt` | SYNC 对齐族（12 条 / 39 用例）：m 边界表 `S9(1/4/5/9/10/18) COMP`（10-18 位存储 8 但边界 4）、小数位参与判位（总位数 vs 整数位）、前置 0..8 逐格扫 m=2/4、COMP-1(4)/COMP-2(8)、COMP-3 与 DISPLAY 上 SYNC 无效、组级 SYNC 向下继承（平铺+嵌套）、组 OCCURS 最大 m + 尾部 slack + 相位、REDEFINES 视图不对齐、无 SYNC 布局逐字节不变、**IBM WORK-RECORD 161 字节例题** |
 

@@ -98,16 +98,18 @@ test "C4: 内嵌 SIGN IS LEADING 的负号在首字节高半字节" {
     }
     Err(_) => inspect(false, content="true")
   }
-  // 正数 +123 → F1 F2 F3。
-  // zoned 的正 zone 是 0xF（decode 同时接受 0xC 作为宽容输入）；
-  // 这与 packed 不同 —— packed 有符号正号写 0xC。
+  // 正数 +123 → C1 F2 F3。
+  // IBM *Examples: numeric data and internal representation* Table 1：
+  //   PIC S9999 DISPLAY SIGN LEADING +1234 → C1 F2 F3 F4
+  // 有符号 zoned 的首字节（内嵌符号位）是 0xC，与 packed 的有符号正号一致；
+  // 0xF 是**无符号**号的 zone。旧实现在这里写 F，和同一仓的 packed 路径矛盾。
   match
     encode_record(
       layout,
       map_of([("A", Decimal(Decimal::from_parts(123L, 0, false)))]),
     ) {
     Ok(b) => {
-      inspect(b[0].to_int(), content="241")
+      inspect(b[0].to_int(), content="193")
       inspect(b[1].to_int(), content="242")
       inspect(b[2].to_int(), content="243")
     }

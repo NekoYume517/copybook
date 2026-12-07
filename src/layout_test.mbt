@@ -424,14 +424,17 @@ test "find 大小写不敏感 + 后缀匹配" {
 }
 
 ///|
-test "多个 01 并列拼接" {
+test "多个 01 隐式重定义（同一存储起点，长度取 max）" {
   let specs = [
     group(1, "R1", [leaf(5, "A", pic_x(3))]),
     group(1, "R2", [leaf(5, "B", pic_x(4))]),
   ]
   let layout = compile_layout(specs)
   inspect(layout.name, content="R1")
-  inspect(layout.byte_length, content="7")
+  // IBM：多个 01 是 implicit redefinition，都从 0 开始，记录长度取 max。
+  inspect(layout.byte_length, content="4")
+  inspect(layout.find("R1.A").unwrap().offset, content="0")
+  inspect(layout.find("R2.B").unwrap().offset, content="0")
 }
 
 ///|

@@ -157,16 +157,27 @@ fn encode_zoned(
   // 各自往返后字节不变。调用方新建的值（sign_nibble = None）用默认 0xF/C。
   let sign_nibble = match d.sign_nibble {
     Some(nib) =>
-      if (nib == 0xC || nib == 0xF) && !d.negative {
+      // IBM 合法正号是 A/C/E/F，负号是 B/D（D2，2026-12-04 修复）。
+      // 原样写回，保证 `F1 F2 A3` 不会退化成 `F1 F2 F3`。
+      if (nib == 0xA || nib == 0xC || nib == 0xE || nib == 0xF) && !d.negative {
         nib
-      } else if nib == 0xD && d.negative {
-        0xD
+      } else if (nib == 0xB || nib == 0xD) && d.negative {
+        nib
       } else if d.negative {
         0xD
+      } else if pic.signed {
+        // 有符号字段的正号：IBM 的首选表示是 0xC（Table 1：`PIC S9999
+        // DISPLAY` +1234 → `F1 F2 F3 C4`）。0xF 是**无符号/字母**号
+        // （同一张表：`PIC 9999 DISPLAY` 1234 → `F1 F2 F3 F4`）。
+        0xC
       } else {
         0xF
       }
-    None => if d.negative { 0xD } else { 0xF }
+    // 新建值（手写 JSONL / 上游系统算出的值，没有原始符号半字节）：
+    // 有符号字段的正号写 0xC，无符号字段写 0xF。旧实现在这里恒写 0xF，
+    // 把「有符号正数」写成无符号号 —— 而同一份代码的 `encode_packed`
+    // 对同一语义写的是 0xC，两条路径自相矛盾（packed 才是对的）。
+    None => if d.negative { 0xD } else if pic.signed { 0xC } else { 0xF }
   }
   if pic.sign_separate {
     let sign_byte = if d.negative { 0x60 } else { 0x4E }
@@ -252,8 +263,9 @@ fn encode_packed(
     // 就是记录里的真实字节，保真的定义是"原样写回"，不是"改成我喜欢的写法"。
     // 默认写法（无原始信息时）才区分有符号 / 无符号。
     Some(nib) => {
-      let nib_is_neg = nib == 0xD
-      if nib_is_neg == d.negative && (nib == 0xC || nib == 0xD || nib == 0xF) {
+      let nib_is_neg = nib == 0xD || nib == 0xB
+      let nib_is_pos = nib == 0xA || nib == 0xC || nib == 0xE || nib == 0xF
+      if nib_is_neg == d.negative && (nib_is_neg || nib_is_pos) {
         nib
       } else {
         default_sign
@@ -297,6 +309,7 @@ fn encode_binary(
   offset : Int32,
   pic : PicClause,
   d : Decimal,
+  native : Bool,
 ) -> Result[Unit, DecodeError] {
   // 与布局层 pic_byte_length 的 Comp 分支同源：容量按 storage_digits
   // （P 缩放位不占存储，binary 里存的是缩放前的系数）。
@@ -315,19 +328,23 @@ fn encode_binary(
   let bits = width * 8
   let limit : Int64 = if width < 8 { 1L << (bits - 1) } else { 0L }
   let declared_coef = d.coefficient
-  // comp_byte_width 已验证 total 在 1..18 内，10^18 仍可由 Int64 精确表示。
-  // 十进制容量独立于二进制容器宽度：8 字节能容纳 19 位，不代表 PIC 允许。
-  let mut dec_limit : Int64 = 1L
-  for i = 0; i < total; i = i + 1 {
-    dec_limit = dec_limit * 10L
-  }
-  if declared_coef >= dec_limit || declared_coef <= -dec_limit {
-    return Err(
-      InvalidNumeric(
-        offset,
-        "value \{declared_coef} exceeds \{field_storage_digits(pic)} decimal digits (field holds at most \{dec_limit - 1})",
-      ),
-    )
+  // 十进制容量：声明的位数是权威，容器放得下不算数（与 decode_binary 同源）。
+  // **COMP-5 例外**：native binary 用容器满量程，不受 PIC 位数限制
+  // （IBM「Computational items」COMPUTATIONAL-5 段）。下面只保留二进制容器
+  // 的溢出检查。
+  if !native {
+    let mut dec_limit : Int64 = 1L
+    for i = 0; i < total; i = i + 1 {
+      dec_limit = dec_limit * 10L
+    }
+    if declared_coef >= dec_limit || declared_coef <= -dec_limit {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "value \{declared_coef} exceeds \{field_storage_digits(pic)} decimal digits (field holds at most \{dec_limit - 1})",
+        ),
+      )
+    }
   }
   // coefficient 是幅值载体，negative 才是符号权威。公开 from_parts 允许
   // coefficient < 0 且 negative = false；to_string / zoned / packed / float
@@ -848,7 +865,15 @@ fn encode_field(
             Ok(d) => d
             Err(e) => return Err(e)
           }
-          encode_binary(w, offset, pic, d)
+          encode_binary(w, offset, pic, d, false)
+        }
+        // COMP-5：跳过十进制容量校验（native binary 满量程），只查容器溢出。
+        Comp5 => {
+          let d = match as_decimal(v, offset, pic.scale) {
+            Ok(d) => d
+            Err(e) => return Err(e)
+          }
+          encode_binary(w, offset, pic, d, true)
         }
         Comp1 => encode_float_bytes(w, offset, length, v, false, float_mode)
         Comp2 => encode_float_bytes(w, offset, length, v, true, float_mode)
@@ -1927,6 +1952,12 @@ fn pic_write_width(pic : PicClause) -> Int64? {
             0 => None
             w => Some(w.to_int64())
           }
+        // COMP-5 的存储宽度与 COMP 同源。
+        Comp5 =>
+          match comp_byte_width(field_storage_digits(pic)) {
+            0 => None
+            w => Some(w.to_int64())
+          }
         Comp1 | Comp2 => None
       }
     _ => None
@@ -2025,14 +2056,28 @@ fn encode_record_with(
   facts : LayoutFacts,
   values : Map[String, CellValue],
 ) -> Result[Bytes, DecodeError] {
+  // **ODO：按行里的对象值重编译布局**（D3，2026-12-04 验收修复）。
+  // 静态布局按上界展开；实际元素数与后续字段偏移由 `CNT` 等对象决定，
+  // 不重编译就会把 TAIL 写在 @7（上界）而不是 @4（实际）。非 ODO 布局
+  // 保持旧路径（facts 由调用方复用）。
+  let has_odo = layout_has_odo(layout)
+  let actual_layout = if has_odo {
+    match layout_with_odo_counts_from_values(layout, values) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+  } else {
+    layout
+  }
+  let facts = if has_odo { layout_facts(actual_layout) } else { facts }
   // **唯一的区间守卫**（C1）：手工布局的越界字段在这里报 FieldOutOfBounds，
   // 而不是在 Writer::set 里越界 panic。详见 check_layout_encode_bounds 的注释。
   match facts.bounds_error {
     Some(e) => return Err(e)
     None => ()
   }
-  let w = Writer::new(layout.byte_length)
-  for field in layout.fields {
+  let w = Writer::new(actual_layout.byte_length)
+  for field in actual_layout.fields {
     // compile_layout 已展开 OCCURS；此分支兼容公开结构体手工构造的未展开布局。
     // OCCURS n>1：按元素逐个写回，键为 `PATH(i)`（1 起始），与 decode 的
     // 展开规则互为镜像。某个元素在 map 里缺失时按「未赋值存储」处理
@@ -2048,7 +2093,7 @@ fn encode_record_with(
           offset: field.offset + (k - 1) * field.byte_length,
         }
         let scoped = occurs_element_values(field, k, values)
-        let r = encode_field(w, elem, scoped, layout.float_mode)
+        let r = encode_field(w, elem, scoped, actual_layout.float_mode)
         match r {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2057,7 +2102,7 @@ fn encode_record_with(
       }
       continue
     }
-    let r = encode_field(w, field, values, layout.float_mode)
+    let r = encode_field(w, field, values, actual_layout.float_mode)
     match r {
       Ok(_) => ()
       Err(e) => return Err(e)
@@ -2463,6 +2508,26 @@ pub fn encode_records(
   layout : RecordLayout,
   rows : Array[Map[String, CellValue]],
 ) -> Result[Bytes, DecodeError] {
+  // **ODO 的记录长度不是固定上界**（D3，2026-12-04 验收修复）：每条行里的
+  // 对象值决定该记录的实际长度。这里逐条重编译后拼接，不再按静态
+  // `layout.byte_length` 预算 stride。非 ODO 布局保持原来的批量快路径。
+  if layout_has_odo(layout) {
+    let out : Array[Byte] = []
+    for row in rows {
+      let actual = match layout_with_odo_counts_from_values(layout, row) {
+        Ok(l) => l
+        Err(e) => return Err(e)
+      }
+      let bytes = match encode_record_with(actual, layout_facts(actual), row) {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+      for i = 0; i < bytes.length(); i = i + 1 {
+        out.push(bytes[i])
+      }
+    }
+    return Ok(Bytes::from_array(out))
+  }
   // **布局事实算一次**（2026-12-03 性能轮）：见 `LayoutFacts`。
   let facts = layout_facts(layout)
   // **按记录整体追加**（2026-12-03 性能轮）：旧实现把每条记录的字节

@@ -246,8 +246,21 @@ pub fn render_jsonl(
   // 所以 `complement_gaps` 的动态结果只能是静态结果的**子集**。静态洞集为
   // 空时，逐行再算两遍空洞是纯浪费 —— 而且那两遍各带一次排序。
   // 绝大多数真实布局没有洞，这条短路把每条记录省下两次 O(字段数 log 字段数)。
-  let has_gaps = layout_static_gaps(layout).length() > 0
+  let static_has_odo = layout_has_odo(layout)
   for row in rows {
+    // **ODO：每条行按对象值重编译布局**（D3，2026-12-04 验收修复）：
+    // 静态 layout 按上界展开，会把不存在的 X(3..5) 也渲染成 null、并把
+    // TAIL 的偏移算错。这里按行值里的 CNT 得到实际布局；失败时回落到
+    // 静态布局（render 是展示层，不在这里新增错误通道）。
+    let actual_layout = if static_has_odo {
+      match layout_with_odo_counts_from_values(layout, row) {
+        Ok(l) => l
+        Err(_) => layout
+      }
+    } else {
+      layout
+    }
+    let has_gaps = layout_static_gaps(actual_layout).length() > 0
     let obj : Map[String, Json] = Map([])
     let nib : Map[String, Json] = Map([])
     let floats : Map[String, Json] = Map([])
@@ -257,7 +270,7 @@ pub fn render_jsonl(
     // 键的插入顺序保持不变（先全部字段，再按 __nibbles / __float_hex /
     // __tail_hex / __tail_gap / __filler_hex / __filler_gap 追加），
     // 输出与旧实现逐字节相同。
-    for field in layout.fields {
+    for field in actual_layout.fields {
       // 取值口径与 encode_field / parse_jsonl_row / field_will_write 同一个
       // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
       let v = match field_value(field, row) {
@@ -320,7 +333,11 @@ pub fn render_jsonl(
     // `__tail_hex` 把这段字节以十六进制带出，encode 前由 parse_jsonl_row 还原。
     // 全 0x40 的形态**也带出**（CB-27）：不带的话 decode 自己的输出会被
     // encode 当成「被人删了键」而拒收。
-    let tail = if has_gaps { layout_tail_gap_bytes(layout, row) } else { None }
+    let tail = if has_gaps {
+      layout_tail_gap_bytes(actual_layout, row)
+    } else {
+      None
+    }
     if tail is Some((hex, gaps)) {
       obj["__tail_hex"] = Json::string(hex)
       // **几何旁路**（B1，2026-11-12）：光有字节序列，encode 只能比长度，比
@@ -335,7 +352,7 @@ pub fn render_jsonl(
     // 按偏移序携带空洞字节，parse_jsonl_row / encode_record 回填。
     // 全 0x40 的形态**也带出**（CB-27），理由同上一条。
     let filler = if has_gaps {
-      layout_filler_gap_bytes(layout, row)
+      layout_filler_gap_bytes(actual_layout, row)
     } else {
       None
     }
@@ -486,9 +503,9 @@ fn pad_left(s : StringView, width : Int32) -> String {
 ///
 /// 这句话此前只长在 `render_layout` 里，于是**只有 `layout` 子命令会出声**
 /// （CB-20-1，2026-11-28 审计）：`verify` / `decode` / `encode` 读到同一份
-/// 带 SYNC 的布局时一个字都不提。危害正是 NEW-4 当初要拦的那一条 ——
-/// 本子集不做 IBM 半字/全字对齐，这份偏移拿去读主机数据时每个 COMP 数值
-/// 都是错位解出的错误值，而 verify 抓不到（布局自洽、往返当然一致）。
+/// 带 SYNC 的布局时一个字都不提。2026-12-04 验收修复后，布局层已按 IBM
+/// 规则补 slack；这条汇总仍然必要，因为 slack 是**没有字段覆盖的空洞**，
+/// 离开 `__filler_hex` / `__record_bytes` 旁路就写不回去。
 /// 判据只有一个实现：CLI 的其余三个子命令都从 `render_layout` 这里取同一句，
 /// 免得「文案在 A、判定在 B」再分裂一次。
 ///
@@ -680,7 +697,16 @@ pub fn render_layout(layout : RecordLayout) -> String {
     // 的 SYNC 是空声明（IBM 把这种情况的 SYNC 当注释）。
     if field.is_synced {
       let m = sync_alignment_boundary(field.pic)
-      if m > 0 {
+      if field.is_redefining {
+        // **视图自身不产生 slack**：起点由被重定义项决定（IBM SYNCHRONIZED
+        // Table 1：the redefined item must have the proper boundary alignment
+        // for the item that redefines it —— 由源程序保证）。旧文案在这里也印
+        // 「aligned to N-byte boundary (slack bytes precede this item)」，而该
+        // 偏移其实没有补任何字节（SYNC-VIEW-TEXT，2026-12-06 审计）。
+        sb.write_string(
+          "   [SYNC: REDEFINES view, no slack inserted (source must align it)]",
+        )
+      } else if m > 0 {
         sb.write_string(
           "   [SYNC: aligned to \{m}-byte boundary (slack bytes precede this item)]",
         )
@@ -707,6 +733,18 @@ pub fn render_layout(layout : RecordLayout) -> String {
     sb.write_char('\n')
     sb.write_string(
       "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (scale beyond [-18, 18] or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
+    )
+  }
+  // **ODO 的静态报告口径**（2026-12-04 验收修复）：`layout` 没有数据，只能按
+  // 声明上界给出**最大**布局；实际元素数与后续字段偏移由运行时对象值决定。
+  // 不说清楚的话，用户会拿这份上界布局去读实际 6 字节的记录（IBM 的
+  // `CNT=2 + TAIL X(2)` 是 6 字节，不是 5 元素上界的 9 字节）。
+  let odo_pairs : Array[(String, String)] = []
+  collect_odo_pairs(layout.source_specs, "", odo_pairs)
+  if odo_pairs.length() > 0 {
+    sb.write_char('\n')
+    sb.write_string(
+      "NOTE: \{odo_pairs.length()} OCCURS DEPENDING ON item(s) are shown at their declared upper bound: this static report is the maximum-size layout. decode / encode / render_jsonl re-derive the actual element count and following offsets from the runtime object value in each record.\n",
     )
   }
   // 去掉末尾多余的换行：报告的行数应当恰好等于 2 + 1 + fields.length()

@@ -131,10 +131,14 @@ fn expect_bytes(
 }
 
 ///|
-test "encode zoned 正数 123 → F1 F2 F3" {
+test "encode zoned 正数 123 → F1 F2 C3 (IBM Table 1: 有符号正号 = C)" {
+  // IBM *Examples: numeric data and internal representation*, Table 1:
+  //   PIC S9999 DISPLAY  +1234 → F1 F2 F3 C4
+  //   PIC 9999 DISPLAY    1234 → F1 F2 F3 F4   （无符号才是 F）
+  // 本字段是 S（有符号），末字节符号半字节必须是 C。
   let layout = e_num(3, 0, true, Display)
   expect_bytes(layout, Decimal(Decimal::from_parts(123L, 0, false)), [
-    0xF1, 0xF2, 0xF3,
+    0xF1, 0xF2, 0xC3,
   ])
 }
 
@@ -148,17 +152,19 @@ test "encode zoned 负数 -123 → F1 F2 D3" {
 
 ///|
 test "encode zoned 左补 0" {
+  // 有符号字段：左补 F0..，末字节符号半字节 C（不是 F）。
   let layout = e_num(5, 0, true, Display)
   expect_bytes(layout, Decimal(Decimal::from_parts(42L, 0, false)), [
-    0xF0, 0xF0, 0xF0, 0xF4, 0xF2,
+    0xF0, 0xF0, 0xF0, 0xF4, 0xC2,
   ])
 }
 
 ///|
 test "encode zoned 带小数 S9(3)V99 123.45" {
+  // 有符号字段：末字节符号半字节 C。
   let layout = e_num(3, 2, true, Display)
   expect_bytes(layout, Decimal(Decimal::from_parts(12345L, 2, false)), [
-    0xF1, 0xF2, 0xF3, 0xF4, 0xF5,
+    0xF1, 0xF2, 0xF3, 0xF4, 0xC5,
   ])
 }
 
@@ -605,4 +611,137 @@ test "roundtrip_check 检测出差异" {
     Err(InvalidEbcdic(_, _)) => ()
     Err(_) => fail("expected InvalidEbcdic")
   }
+}
+
+///|
+/// 构造带 SIGN 子句的单字段 layout（`e_one` 固定 sign_leading=false，
+/// 这里补上 LEADING / SEPARATE 两个维度）。
+fn e_num_sign(
+  digits : Int32,
+  scale : Int32,
+  signed : Bool,
+  usage : Usage,
+  sign_separate : Bool,
+  sign_leading : Bool,
+) -> RecordLayout raise ParseError {
+  let pic : PicClause = {
+    category: Numeric,
+    digits,
+    scale,
+    storage_digits: digits + scale,
+    signed,
+    usage,
+    sign_separate,
+    sign_leading,
+    justified_right: false,
+    blank_when_zero: false,
+    pic_text: "",
+  }
+  let spec : FieldSpec = {
+    level: 5,
+    name: "V",
+    pic: Some(pic),
+    redefines: None,
+    occurs: 1,
+    occurs_min: 1,
+    occurs_depending_on: None,
+    value_literal: None,
+    children: [],
+    line: 1,
+    group_usage: None,
+    is_synced: false,
+  }
+  let root : FieldSpec = {
+    level: 1,
+    name: "R",
+    pic: None,
+    redefines: None,
+    occurs: 1,
+    occurs_min: 1,
+    occurs_depending_on: None,
+    value_literal: None,
+    children: [spec],
+    line: 1,
+    group_usage: None,
+    is_synced: false,
+  }
+  compile_layout([root])
+}
+
+///|
+/// **IBM 规范逐行回归** —— `Examples: numeric data and internal representation`,
+/// Table 1 (https://www.ibm.com/docs/api/v1/content/SS6SG3_6.4.0?topic=data-examples-numeric-internal-representation)
+///
+/// 每行的期望字节是规范原文给出的绝对字节，不是本仓历史输出。
+/// 旧实现在「有符号 zoned 正数」这一格写 0xF（无符号号），与本表差一个半字节；
+/// 而 round-trip 测试接受 F、故 905 条测试照样全绿 —— 这几条就是让它变红的那几条。
+test "IBM Table 1: PIC S9999 DISPLAY +1234 → F1 F2 F3 C4" {
+  let layout = e_num(4, 0, true, Display)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0xF1, 0xF2, 0xF3, 0xC4,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC S9999 DISPLAY -1234 → F1 F2 F3 D4" {
+  let layout = e_num(4, 0, true, Display)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, true)), [
+    0xF1, 0xF2, 0xF3, 0xD4,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC 9999 DISPLAY 1234 → F1 F2 F3 F4 (无符号才是 F)" {
+  let layout = e_num(4, 0, false, Display)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0xF1, 0xF2, 0xF3, 0xF4,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC S9999 DISPLAY SIGN LEADING +1234 → C1 F2 F3 F4" {
+  let layout = e_num_sign(4, 0, true, Display, false, true)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0xC1, 0xF2, 0xF3, 0xF4,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC S9999 DISPLAY SIGN LEADING -1234 → D1 F2 F3 F4" {
+  let layout = e_num_sign(4, 0, true, Display, false, true)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, true)), [
+    0xD1, 0xF2, 0xF3, 0xF4,
+  ])
+}
+
+///|
+test "IBM Table 1: SIGN LEADING SEPARATE +1234 → 4E F1 F2 F3 F4" {
+  let layout = e_num_sign(4, 0, true, Display, true, true)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0x4E, 0xF1, 0xF2, 0xF3, 0xF4,
+  ])
+}
+
+///|
+test "IBM Table 1: SIGN TRAILING SEPARATE +1234 → F1 F2 F3 F4 4E" {
+  let layout = e_num_sign(4, 0, true, Display, true, false)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0xF1, 0xF2, 0xF3, 0xF4, 0x4E,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC S9999 COMP-3 +1234 → 01 23 4C" {
+  let layout = e_num(4, 0, true, Comp3)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0x01, 0x23, 0x4C,
+  ])
+}
+
+///|
+test "IBM Table 1: PIC 9999 COMP-3 1234 → 01 23 4F" {
+  let layout = e_num(4, 0, false, Comp3)
+  expect_bytes(layout, Decimal(Decimal::from_parts(1234L, 0, false)), [
+    0x01, 0x23, 0x4F,
+  ])
 }

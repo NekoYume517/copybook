@@ -115,8 +115,13 @@ pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
 
 
 > **记录模型**：`compile_layout` 把整份 copybook 编译为**单条**记录布局。
-> 多个 `01` 层级按「并列拼接」处理（偏移连续），不是 COBOL 的多记录型态语义。
-> `FieldSpec.occurs_depending_on` 记录 ODO 依赖名，存储按上界固定展开。
+> 多个 `01` 层级按 IBM 的**隐式重定义**处理：所有 01 都从同一存储起点 0
+> 开始，记录长度取各 01 的最大值（`REDEFINES clause`：
+> "the second level-01 entry implicitly redefines the storage allotted for the
+> first entry"）。
+> `FieldSpec.occurs_depending_on` 记录 ODO 依赖名；静态 `compile_layout`
+> 按声明上界给出最大布局，`decode` / `encode` / `render_jsonl` 会按运行时的
+> 对象字段值重新编译，实际元素数与后续字段偏移按当前 count 走。
 >
 > **重复字段路径是编译错误**：叶子路径（`R.G1.A`）是解码结果的 map 键，
 > 两个叶子拿到同一路径时它们在数据面上不可区分（`decode` 静默丢其中一个、
@@ -186,19 +191,29 @@ pub fn RecordLayout::covered_bytes(self : RecordLayout) -> Int
 > 是 `B P V Z 9 0 / , . + - CR DB * cs`，**没有 `S`**（`S` 只用于 numeric
 > 项，且不占字符位置）；`P` 必须是数字位最左或最右端的连续一段
 > （`9PP9` / `9(3)PPV99` 报 `SyntaxError`）。
+>
+> **数值 PIC 的位数上限按最终 USAGE 判**（2026-12-04 验收修复）：
+> 普通数值项（zoned DISPLAY / COMP / COMP-4 / BINARY / COMP-5）最多 18 位；
+> `PACKED-DECIMAL` / `COMP-3` 在 `ARITH(EXTEND)` 下最多 **31 位**
+> （IBM「Computational items」）。判据在组级 USAGE 继承完成后执行，
+> 所以 `05 G USAGE COMP-3. 10 X PIC 9(25).` 与 `PIC 9(25) COMP-3` 都接受，
+> 而 `PIC 9(19)`（Display）仍被拒绝。
+>
+> **位数上限不是取值上限**：`Decimal.coefficient` 是 `Int64`，任何字段的
+> **绝对值**必须 ≤ `2^63-1`。`PIC 9(31) COMP-3` 的 16 字节宽度可解析、可
+> 布局，但值超过 Int64 时 decode 报 `packed decimal exceeds supported
+> Int64 magnitude`，绝不回绕。8 字节无符号 `COMP-5` 的上半段同理。
 
-> **`COMP-5` / `COMPUTATIONAL-5` 按 `COMP` 处理，这是已声明的限制**
-> （2026-11-17 审计）。IBM 的 COMP-5 **不受 PIC 位数约束**：容器满量程都
-> 合法（`9(4) COMP-5` 是 2 字节无符号，最大 65535；`S9(4) COMP-5` 最大
-> 32767）。本实现对 COMP 族一律强制「十进制容量 = PIC 声明位数」（见
-> `docs/implementation.md` 第 9 节），因此这类**合法主机数据**会被判成
-> `InvalidNumeric`（`decoded value … exceeds 4 decimal digits declared by
-> PIC`）。落在位数内的值行为与 `COMP` 完全一致，多数 copybook 不受影响；
-> 需要满量程语义时目前只能放大声明（如 `S9(9) COMP`）或自行换算。
-> 回归 `src/comp5_range_test.mbt` 双向锁定（位数内 = COMP、超位数被拒）——
-> 将来若要真正支持 COMP-5，得给 `Usage` 增加变体并让
-> `decode_binary` / `encode_binary` 跳过十进制容量校验，那是有意识的
-> 契约变更，不应悄悄漂移。
+> **`COMP-5` / `COMPUTATIONAL-5` 是独立 Usage**（2026-12-04 验收修复）：
+> 存储宽度与 `COMP` 相同（1-4 位 → 2 字节，5-9 → 4，10-18 → 8），但取值上限
+> 是 **native binary 容器满量程**，不是 PIC 声明的十进制位数。IBM
+> 「Computational items」：COMP-5 "can contain values up to the capacity of
+> the native binary representation (2, 4, or 8 bytes)"。
+> `PIC S9(4) COMP-5` 接受 -32768..32767，`PIC 9(4) COMP-5` 接受 0..65535；
+> decode/encode 两侧跳过十进制容量校验，只保留容器溢出检查。
+> **Int64 系数边界**：8 字节无符号的 `> 2^63-1` 上半段显式拒绝（不静默
+> 回绕）；2/4 字节满量程与 8 字节 ≤ Int64 都支持。回归
+> `src/comp5_range_test.mbt` / `src/acceptance_20261204_test.mbt`。
 
 **权威布局答案（已用 Python 交叉核对，测试必须匹配）：**
 
@@ -247,7 +262,7 @@ pub(all) enum CellValue {
   Bool(Bool)
   Bytes(Bytes)          // 旁路键载体（__record_bytes / __tail_hex / __filler_hex）；不是字段值
   Float(Double)         // COMP-1 / COMP-2 的值（字节表示见 float_mode）
-  FloatRaw(Double, Bytes)  // 追加（CB-21）：浮点近似值 + 原始字节，见 FIDELITY §5.1
+  FloatRaw(Double, Bytes)  // 追加（CB-21）：浮点近似值 + 原始字节（未规格化尾数 / 超精度 / NaN payload 亦走此路），见 FIDELITY §5.1
 }
 
 /// 浮点字节表示。挂在 RecordLayout 上（数据源属性，不是字段属性）。
@@ -257,10 +272,10 @@ pub(all) enum FloatMode {
 }
 
 pub(all) struct Decimal {
-  coefficient : Int64      // 去掉小数点的整数部分
+  coefficient : Int64      // 去掉小数点的整数部分；绝对值上限 2^63-1
   scale : Int              // 小数位数
   negative : Bool
-  sign_nibble : Int?       // decode 读到的符号半字节（C/D/F），用于字节保真
+  sign_nibble : Int?       // decode 读到的符号半字节（A/C/E/F 正，B/D 负），用于字节保真
   pad_nibble : Int?        // decode 读到的 packed 前导填充半字节（仅允许 0）
 }
 

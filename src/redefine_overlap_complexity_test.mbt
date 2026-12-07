@@ -88,15 +88,19 @@ test "CB-2026-11-24-1: 两个视图各 50000 条（旧实现 20478ms）" {
 }
 
 ///|
-// 等价性锁定：视图压到**后面的**字段上仍必须报错（候选窗口的后边界）。
-test "CB-2026-11-24-1: 视图溢出到后续字段仍报错（窗口不丢命中）" {
-  let r = redef_ov_cb(
-    "01 R.\n  05 A PIC X(4).\n  05 B PIC X(2).\n  05 V REDEFINES A PIC X(5).\n",
+// D3（2026-12-04 验收修复）：视图向后越出目标、压到后续字段上在 IBM 是合法的
+// （非 external 的被重定义项没有长度约束）。旧实现用「视图不得吞掉同层其他
+// 字段」的窗口判据拒绝它，属于误拒；这里锁正确形态。
+test "D3: 视图溢出到后续字段是合法的（非 external 无长度约束）" {
+  let layout = compile_layout(
+    parse_copybook(
+      "01 R.\n  05 A PIC X(4).\n  05 B PIC X(2).\n  05 V REDEFINES A PIC X(5).\n",
+    ),
   )
-  assert_true(r.has_prefix("err:"))
-  assert_true(r.contains("'R.V'"))
-  assert_true(r.contains("'R.B'"))
-  assert_true(r.contains("overlaps field"))
+  assert_eq(layout.byte_length, 6)
+  inspect(layout.find("R.B").unwrap().offset, content="4")
+  inspect(layout.find("R.V").unwrap().offset, content="0")
+  inspect(layout.find("R.V").unwrap().total_length, content="5")
 }
 
 ///|

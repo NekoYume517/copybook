@@ -70,12 +70,18 @@ test "zoned and COMP preserve zero for extreme Decimal scales" {
       let row : Map[String, CellValue] = Map([])
       row["R.A"] = Decimal(Decimal::from_parts(0L, scale, false))
       match encode_record(layout, row) {
-        Ok(encoded) => {
-          let expected = if pic == "S9(3)" { 0xF0 } else { 0 }
-          for b in encoded {
-            assert_eq(b.to_int(), expected)
+        Ok(encoded) =>
+          if pic == "S9(3)" {
+            // 有符号 zoned：数字半字节 F0，末字节符号半字节 C（有符号正号）
+            assert_eq(encoded.length(), 3)
+            assert_eq(encoded[0].to_int(), 0xF0)
+            assert_eq(encoded[1].to_int(), 0xF0)
+            assert_eq(encoded[2].to_int(), 0xC0)
+          } else {
+            for b in encoded {
+              assert_eq(b.to_int(), 0)
+            }
           }
-        }
         Err(e) =>
           fail("PIC \{pic} rejected zero scale \{scale}: \{e.to_display()}")
       }

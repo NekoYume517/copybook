@@ -52,10 +52,10 @@ test "null view + __nibbles must not overwrite the primary view (zoned)" {
     ) {
     Err(e) => fail("legal row must encode: \{e}")
     Ok(b) => {
-      // 主视图 R.M = 123 的默认 zoned 写法：F1 F2 F3（视图被跳过）
+      // 主视图 R.M = 123 的默认 zoned 写法：F1 F2 C3（有符号正号 = C；视图被跳过）
       assert_eq(b[0].to_int(), 0xF1)
       assert_eq(b[1].to_int(), 0xF2)
-      assert_eq(b[2].to_int(), 0xF3)
+      assert_eq(b[2].to_int(), 0xC3)
     }
   }
 }
@@ -107,7 +107,7 @@ test "a view with an explicit value still wins (last-wins contract)" {
     Ok(b) => {
       assert_eq(b[0].to_int(), 0xF4)
       assert_eq(b[1].to_int(), 0xF5)
-      assert_eq(b[2].to_int(), 0xF6)
+      assert_eq(b[2].to_int(), 0xC6)
     }
   }
 }

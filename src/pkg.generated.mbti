@@ -161,6 +161,7 @@ pub(all) struct FieldLayout {
   level : Int32
   redefine_group : Int32
   is_redefining : Bool
+  is_group : Bool
   is_synced : Bool
 }
 
@@ -221,9 +222,12 @@ pub(all) struct RecordLayout {
   fields : Array[FieldLayout]
   all_fields : Array[FieldLayout]
   float_mode : FloatMode
+  source_specs : Array[FieldSpec]
 }
 pub fn RecordLayout::covered_bytes(Self) -> Int32
 pub fn RecordLayout::find(Self, StringView) -> FieldLayout?
+pub fn RecordLayout::has_odo(Self) -> Bool
+pub fn RecordLayout::record_length_for_data(Self, BytesView) -> Result[Int32, DecodeError]
 pub fn RecordLayout::sync_summary(Self) -> SyncSummary
 
 pub(all) struct RenamesEntry {
@@ -267,6 +271,7 @@ pub(all) enum Usage {
   Comp3
   Comp1
   Comp2
+  Comp5
 }
 pub fn Usage::name(Self) -> String
 

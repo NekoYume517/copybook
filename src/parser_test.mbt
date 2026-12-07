@@ -424,7 +424,11 @@ test "clause: OCCURS 5 TIMES" {
   let src = "01 R.\n  05 T OCCURS 5 TIMES PIC X(2)."
   let roots = @src.parse_copybook(src)
   assert_eq(roots[0].children[0].occurs, 5)
-  assert_eq(roots[0].children[0].occurs_min, 5)
+  // **下界是 1，不是 5**（ODO-1，2026-12-06 审计）。IBM「OCCURS clause」：
+  // "If integer-1 is omitted, a value of 1 is assumed". 旧断言锁的是实现的
+  // 错误假设（`occurs_min = first`），于是 `OCCURS 5 TIMES DEPENDING ON x`
+  // 被当成 `5 TO 5`，运行期 count=2 的合法记录被区间检查拒绝。
+  assert_eq(roots[0].children[0].occurs_min, 1)
 }
 
 ///|

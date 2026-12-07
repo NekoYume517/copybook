@@ -61,6 +61,7 @@ test "OCCURS: a nested REDEFINES chain compiles the same with and without OCCURS
         "a group OCCURS must not change the validity of a nested REDEFINES: \{e}",
       )
     Ok(l) => {
+      // 元素尺寸取 max(目标跨度 2, 视图末端 4) = 4；2 个元素 = 8。
       assert_eq(l.byte_length, 8)
       assert_eq(
         roe_paths(l),
@@ -91,22 +92,26 @@ test "OCCURS: nested group OCCURS keeps every element's exemption" {
 }
 
 ///|
-test "OCCURS reverse lock: a view spanning a sibling is still rejected" {
-  // 视图 X(6) 的目标 M 只有 2 字节，第 3..6 字节里的 W 不在 M 的跨度内 ——
-  // 无论有没有 OCCURS，都必须是 InvalidLayout（豁免只到目标跨度为止）。
+test "D3 reverse lock: a view may span a later sibling (IBM, 2026-12-04)" {
+  // IBM 非 external 的 REDEFINES 视图没有长度约束：M 2 字节、W 2 字节、
+  // V 6 字节重定义 M —— V 的 2..6 覆盖 W 是规格允许的，只是同一段存储的
+  // 另一种描述。旧实现把它误判成 InvalidLayout；修复后记录长度取
+  // max(目标+后续=4, 视图末端=6) = 6。
   let plain = roe_compile(
     "01 R.\n  05 M.\n    10 A PIC X(2).\n  05 W PIC X(2).\n  05 V REDEFINES M PIC X(6).\n",
   )
   match plain {
-    Ok(_) => fail("a view spanning another leaf must be rejected")
-    Err(_) => ()
+    Ok(l) => assert_eq(l.byte_length, 6)
+    Err(e) => fail("a view spanning a later sibling is legal: \{e}")
   }
+  // 组级 OCCURS 下同一形态：元素尺寸取 max(目标跨度 4, 视图末端 6) = 6；
+  // 最后一个元素的视图末端 6+6 = 12 是高水位。
   let occ = roe_compile(
     "01 R.\n  05 G OCCURS 2.\n    10 M.\n      15 A PIC X(2).\n    10 W PIC X(2).\n    10 V REDEFINES M PIC X(6).\n",
   )
   match occ {
-    Ok(_) =>
-      fail("a view spanning another leaf must be rejected under OCCURS too")
-    Err(_) => ()
+    Ok(l) => assert_eq(l.byte_length, 12)
+    Err(e) =>
+      fail("a view spanning a later sibling is legal under OCCURS: \{e}")
   }
 }

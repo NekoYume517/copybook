@@ -37,15 +37,21 @@ fn redef_err(cb : String) -> String {
 }
 
 ///|
-test "CB-B10: 视图吞掉兄弟字段的字节被拒绝（p07）" {
-  // C X(4) 覆盖 A(0..2) + B(2..4)：B 的字节被 C 无声吃掉
-  let msg = redef_err(
-    "01 R.\n  05 A PIC X(2).\n  05 B PIC X(2).\n  05 C REDEFINES A PIC X(4).\n",
+test "CB-B10: 视图向后越出目标区间是合法的（IBM，D3，2026-12-04）" {
+  // IBM「REDEFINES clause」：非 external 的被重定义项**没有长度约束**；
+  // 重定义不分配新存储，后续字段从**被重定义项**末端开始。C X(4) 覆盖
+  // A(0..2) + B(2..4) 是规格允许的，B 不会被“吃掉”——两者是同一段存储的
+  // 不同描述。旧实现把这种形态判成 InvalidLayout，属于误拒（D3）。
+  let layout = compile_layout(
+    parse_copybook(
+      "01 R.\n  05 A PIC X(2).\n  05 B PIC X(2).\n  05 C REDEFINES A PIC X(4).\n",
+    ),
   )
-  assert_true(msg.contains("REDEFINES"))
-  // 报错必须指出是哪个视图、撞上了谁 —— 否则用户无从下手
-  assert_true(msg.contains("R.C"))
-  assert_true(msg.contains("R.B"))
+  inspect(layout.byte_length, content="4")
+  inspect(layout.find("R.C").unwrap().offset, content="0")
+  inspect(layout.find("R.C").unwrap().total_length, content="4")
+  // 视图不推进游标：C 之后的字段仍从 A 末端开始。
+  inspect(layout.find("R.B").unwrap().offset, content="2")
 }
 
 ///|

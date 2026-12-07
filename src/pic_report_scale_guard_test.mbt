@@ -86,7 +86,9 @@ test "pic report guard: parser-produced pics render exactly as before" {
     ("R.E", "N(5) DISPLAY"),
     ("R.F", "EDITED(5) DISPLAY"),
     ("R.G", "S9(7)V99 COMP-3"),
-    ("R.H", "S9(9) COMP"),
+    // **COMP-5 必须保留自己的 USAGE 名**（D8，2026-12-04 验收修复）：
+    // 旧实现把它并进 Comp，报告里也写成 COMP，使用者看不出取值范围差异。
+    ("R.H", "S9(9) COMP-5"),
     ("R.I", "9(5) DISPLAY"),
     ("R.J", "9(3)V999 DISPLAY"),
   ]

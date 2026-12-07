@@ -204,13 +204,40 @@ test "zoned 非法数字半字节报错带偏移" {
 }
 
 ///|
-test "zoned 非法符号半字节报错" {
+// D2（2026-12-04 验收修复）：IBM 的 zoned 正号是 A / C / E / F，负号是 B / D。
+// 0xA3 是合法的 +123，必须解出而不是 InvalidNumeric。
+test "zoned 正号半字节 0xA 合法（D2）" {
   let layout = one_numeric(3, 0, true, Display)
   let r = decode_record_ordered(layout, bs([0xF1, 0xF2, 0xA3]))
   match r {
-    Ok(_) => fail("expected error")
-    Err(InvalidNumeric(offset, _)) => inspect(offset, content="2")
-    Err(_) => fail("expected InvalidNumeric")
+    Ok(v) =>
+      match v[0] {
+        Decimal(d) => {
+          assert_eq(d.coefficient, 123L)
+          assert_true(!d.negative)
+          assert_eq(d.sign_nibble, Some(0xA))
+        }
+        _ => fail("expected Decimal")
+      }
+    Err(e) => fail("0xA is a legal positive sign: " + e.to_display())
+  }
+}
+
+///|
+test "zoned 负号半字节 0xB 合法（D2）" {
+  let layout = one_numeric(3, 0, true, Display)
+  let r = decode_record_ordered(layout, bs([0xF1, 0xF2, 0xB3]))
+  match r {
+    Ok(v) =>
+      match v[0] {
+        Decimal(d) => {
+          assert_eq(d.coefficient, 123L)
+          assert_true(d.negative)
+          assert_eq(d.sign_nibble, Some(0xB))
+        }
+        _ => fail("expected Decimal")
+      }
+    Err(e) => fail("0xB is a legal negative sign: " + e.to_display())
   }
 }
 
@@ -281,13 +308,25 @@ test "packed 非零前导填充拒绝" {
 }
 
 ///|
-test "packed 非法符号报错" {
+test "packed 正号 A/E 与负号 B 合法（D2，2026-12-04）" {
   let layout = one_numeric(3, 0, true, Comp3)
-  let r = decode_record_ordered(layout, bs([0x12, 0x3A]))
-  match r {
-    Ok(_) => fail("expected error")
-    Err(InvalidNumeric(offset, _)) => inspect(offset, content="1")
-    Err(_) => fail("expected InvalidNumeric")
+  for
+    (rec, want_neg) in [
+      (b"\x12\x3A", false),
+      (b"\x12\x3E", false),
+      (b"\x12\x3B", true),
+    ] {
+    match decode_record_ordered(layout, rec) {
+      Ok(v) =>
+        match v[0] {
+          Decimal(d) => {
+            assert_eq(d.coefficient, 123L)
+            assert_eq(d.negative, want_neg)
+          }
+          _ => fail("expected Decimal")
+        }
+      Err(e) => fail("legal packed sign rejected: " + e.to_display())
+    }
   }
 }
 
