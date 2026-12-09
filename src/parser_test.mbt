@@ -187,8 +187,14 @@ test "pic: 括号里次数为 0 报错" {
 }
 
 ///|
-test "pic: 混用 X 与 9 报错" {
-  assert_true(pic_err("X9").contains("混用"))
+test "pic: X 与 9 / A 与 9 组合是 alphanumeric（IBM 规则，宽度=字符位置）" {
+  // IBM「Alphanumeric items」：A/X/9 的组合按 X 处理。旧实现报「混用了
+  // 多种占位符」把 `PIC X9` / `PIC A9` 在解析期拒收（2026-12-09 审查修复）。
+  // X9 = 2 字节，A(2)9(2) = 4 字节，合计 6。
+  let l = compile_layout(
+    parse_copybook("01 R.\n  05 A PIC X9.\n  05 B PIC A(2)9(2).\n"),
+  )
+  assert_eq(l.byte_length, 6)
 }
 
 ///|

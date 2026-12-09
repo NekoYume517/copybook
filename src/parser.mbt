@@ -1178,7 +1178,6 @@ fn parse_entry_clauses(
               "字符项 PIC '\{pc.pic_text}' 不允许 SIGN 子句：SIGN 只能用于数值项（zoned 的符号覆盖末位区号，SIGN ... SEPARATE 独占一个符号字节）；字符项没有任何符号位置（IBM 规则）",
             )
           }
-        _ => ()
       }
       let u = match explicit_usage {
         Some(u) => u
@@ -1617,21 +1616,44 @@ pub fn parse_pic_clause(
   let has_n = array_has(chars, 'N')
   let has_9 = array_has(chars, '9')
 
-  if has_x || has_a || has_n {
-    if has_9 || count_of(has_x) + count_of(has_a) + count_of(has_n) > 1 {
+  // NATIONAL（`N`）是独立类别，不能与 X/A/9 混用（IBM「Data categories and
+  // PICTURE rules → National items」：NATIONAL 只能由 N 组成）。
+  if has_n {
+    if has_x || has_a || has_9 {
       raise SyntaxError(
         line,
         column,
-        "PIC '\{text}' 混用了多种占位符（X/A/N/9），COBOL 不允许",
+        "PIC '\{text}' 把 N 与其它占位符混用：NATIONAL 项只能是纯 N（IBM 规定 N 不能与 X/A/9 组合）",
       )
     }
-    let category = if has_n {
-      National
-    } else if has_x {
-      Alphanumeric
-    } else {
-      Alphabetic
+    return {
+      category: National,
+      digits: count_placeholder(chars),
+      scale: 0,
+      storage_digits: count_placeholder(chars),
+      signed: false,
+      usage: Display,
+      sign_separate: false,
+      sign_leading: false,
+      justified_right: false,
+      blank_when_zero: false,
+      pic_text: text,
     }
+  }
+
+  // **A / X / 9 的组合是 alphanumeric**（2026-12-09 审查）：IBM「Data
+  // categories and PICTURE rules → Alphanumeric items」逐字 —— "Combinations
+  // of the symbols A, X, and 9. (A character-string containing all As or all
+  // 9s does not define an alphanumeric item.) The item is treated as if the
+  // character-string contained only the symbol X."
+  //
+  // 旧实现只要出现 X/A 又带 9、或 X/A 互相组合，就报「混用了多种占位符」，
+  // 把一整类合法 copybook（如「3 位字母 + 2 位数字」的代码型字段 `PIC X(3)9(2)`、
+  // `PIC A9`）在解析期拒收。判据改为：
+  //   - 只有 A（且无 X、无 9）→ Alphabetic
+  //   - 出现 X，或 A 与 9 组合 → Alphanumeric（宽度 = 全部字符位置）
+  if has_x || has_a {
+    let category = if has_x || has_9 { Alphanumeric } else { Alphabetic }
     return {
       category,
       digits: count_placeholder(chars),
@@ -1813,16 +1835,6 @@ pub fn parse_pic_clause(
 }
 
 ///|
-/// `has_x` 之类的布尔转 0/1 计数，仅用于"是否混用"的判定
-fn count_of(b : Bool) -> Int32 {
-  if b {
-    1
-  } else {
-    0
-  }
-}
-
-///|
 /// 数组是否含某字符
 fn array_has(cs : Array[Char], c : Char) -> Bool {
   for x in cs {
@@ -1921,12 +1933,15 @@ fn parse_edited(
 }
 
 ///|
-/// 统计字符占位符个数（X/A/N，已展开）
+/// 统计字符占位符个数（X/A/N/9，已展开）。
 fn count_placeholder(chars : Array[Char]) -> Int32 {
   let mut n = 0
   for c in chars {
     match c {
-      'X' | 'A' | 'N' => n = n + 1
+      // `9` 计入：alphanumeric 项允许 A/X/9 组合，宽度是**全部字符位置**
+      // （`PIC X(3)9(2)` = 5）。纯数字型不会走到这个函数（无 X/A 时直接进
+      // 第三步），所以这里多算 9 不污染数值路径。
+      'X' | 'A' | 'N' | '9' => n = n + 1
       _ => ()
     }
   }
