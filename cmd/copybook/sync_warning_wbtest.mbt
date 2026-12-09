@@ -93,29 +93,31 @@ test "CB-20-1: SYNC 警告文案只有一个实现，count=0 时为空串（不�
 
 ///|
 test "CB-21-2: 权威口径 —— 组级 SYNC 数受影响的基本项，不是声明条数" {
-  // `05 M SYNC.` + 2 个孩子：受影响 2、声明 1（修复前 layout 2 / verify 1）
+  // `05 M SYNC.` + 2 个 X(1) 孩子：X(1) 是 DISPLAY，SYNC 无效果，因此
+  // 受影响 0；组声明本身报「空声明」（2026-12-10 修正：只数真正被对齐的）。
   let lay = @lib.compile_layout(
     @lib.parse_copybook(
       "01 R.\n    05 M SYNC.\n       10 B PIC X(1).\n       10 C PIC X(1).\n",
     ),
   )
   let s = lay.sync_summary()
-  inspect(s.affected_leaves, content="2")
-  inspect(s.inert_groups.length(), content="0")
-  // 报告与 summary 同源
-  assert_true(@lib.render_layout(lay).contains("2 field(s) declare SYNC"))
+  inspect(s.affected_leaves, content="0")
+  inspect(s.inert_groups.length(), content="1")
+  inspect(s.inert_groups[0], content="R.M")
+  // 报告不再谎称 slack 被插入
+  assert_false(@lib.render_layout(lay).contains("slack bytes are inserted"))
 }
 
 ///|
-test "CB-21-2: 两处组级 SYNC 影响 3 个基本项（声明 2 条）" {
+test "CB-21-2: 两处组级 SYNC 影响 0 个基本项（全是 DISPLAY 子项）" {
   let lay = @lib.compile_layout(
     @lib.parse_copybook(
       "01 R.\n    05 A PIC X(1).\n    05 M1 SYNC.\n       10 B PIC X(1).\n    05 M2 SYNC.\n       10 C PIC X(1).\n       10 D PIC X(1).\n",
     ),
   )
   let s = lay.sync_summary()
-  inspect(s.affected_leaves, content="3")
-  inspect(s.inert_groups.length(), content="0")
+  inspect(s.affected_leaves, content="0")
+  inspect(s.inert_groups.length(), content="2")
 }
 
 ///|

@@ -821,6 +821,33 @@ fn tokenize_lines(
         continue
       }
 
+      // 带符号数字字面量（VALUE -1 / +1 / -0.01 等，2026-12-10 修正）。
+      // 旧实现把 '-' / '+' 当「无法识别的字符」：`VALUE -1` 整份 copybook
+      // 直接报词法错。这里把「符号 + 数字[.数字]」收成一个字面量 token
+      // （用 StringLiteral 承载原文，parse_value_literal / 88 条件值都接受它）。
+      if (c == '-' || c == '+') && i + 1 < hi && is_digit_char(cs[i + 1]) {
+        let mut j = i + 1
+        while j < hi && is_digit_char(cs[j]) {
+          j = j + 1
+        }
+        if j < hi && cs[j] == '.' && j + 1 < hi && is_digit_char(cs[j + 1]) {
+          j = j + 1
+          while j < hi && is_digit_char(cs[j]) {
+            j = j + 1
+          }
+        }
+        toks.push({
+          kind: StringLiteral(chars_sub(cs, i, j)),
+          line: line_no,
+          column: col,
+        })
+        stmt_start = false
+        i = j
+        last_line = line_no
+        last_col = col
+        continue
+      }
+
       // 数字：语句起点处 1-2 位且属合法级别 → Level，否则 Number
       if is_digit_char(c) {
         let mut j = i

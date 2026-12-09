@@ -1,7 +1,7 @@
 # 报名复审补充说明
 
 > 本文件是**第二轮复审**（2026-10-30）提交的材料，逐条回应初审驳回意见。
-> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（941 测试 / `0.1.7`）见 `README.md`、`PLAN.md` 与 mooncakes 页面。
+> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（950 测试 / `0.1.8`）见 `README.md`、`PLAN.md` 与 mooncakes 页面。
 > 仓库：<https://github.com/NekoYume517/copybook> · 发布包：<https://mooncakes.io/docs/NekoYume517/copybook>
 > 当时 HEAD：`869de1e` · 测试 **367 / 367** · CI 四门全绿
 

@@ -105,7 +105,17 @@ fn parse_options(args : ArrayView[String]) -> Result[Options, String] {
       }
       None => ()
     }
-    // 取值辅助：有 inline 用 inline，否则吃下一个 token。
+    // **`--` 结束选项**（POSIX 惯例，2026-12-10 修正）：旧实现把 `--` 当未知
+    // 选项报错（`layout --copybook=x --` → exit 2）。这里把 `--` 当终止符；
+    // 本 CLI 没有位置参数，因此 `--` 之后若还有 token 一律报「多余参数」。
+    if key == "--" && inline_value.is_none() {
+      if i + 1 < n {
+        return Err(
+          "unexpected argument '\{args[i + 1]}' after '--' (this command takes no positional arguments)",
+        )
+      }
+      break
+    }
     //
     // **值位不许吞掉另一个选项**（2026-11-21 审计）：`--copybook --data c.dat`
     // 旧实现把 `--data` 当作 `--copybook` 的值吃掉，随后 `c.dat` 变成

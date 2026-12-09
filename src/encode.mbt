@@ -2178,7 +2178,11 @@ fn encode_record_with(
   // 照旧逐条记录执行，只有「算空洞集」这一步被跳过。
   let empty_gaps : Array[(Int32, Int32)] = []
   let report : GapCarrierReport = if facts.has_static_gaps() {
-    gap_carrier_report(layout, values)
+    // **用实际布局算空洞**（2026-12-10 修正）：ODO 的实际记录可能短于静态
+    // 上界；旧实现传静态 `layout`，于是 `__record_bytes`（实际记录长度）被
+    // 要求覆盖静态布局的空洞，误报 "does not cover every remaining hole byte"。
+    // `facts` 在上面已按 `actual_layout` 重算，这里必须同源。
+    gap_carrier_report(actual_layout, values)
   } else {
     {
       gaps: empty_gaps,

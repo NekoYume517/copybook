@@ -571,8 +571,24 @@ fn check_pic_digit_limit(
   pic : PicClause,
   line : Int32,
 ) -> Unit raise ParseError {
-  if !is_numeric_category(pic.category) {
-    return
+  // **numeric-edited 也有 digit positions 上限**（2026-12-10 修正）：
+  // IBM「Numeric-edited items」规定 digit positions 最多 18（ARITH(COMPAT)）
+  // / 31（ARITH(EXTEND)）。本实现整体按 ARITH(EXTEND) 口径，故取 31。
+  // 旧实现对 Edited 直接 return，`PIC 9(40).99`（42 位）被静默接受。
+  // Edited 的 digit positions = storage_digits（9/Z/*/0 的个数，V/P/插入符不占）。
+  match pic.category {
+    Edited => {
+      if pic.storage_digits > 31 {
+        raise SyntaxError(
+          line,
+          1,
+          "PIC '\{pic.pic_text}' 有 \{pic.storage_digits} 位数字位，超过 numeric-edited 的上限 31 位（ARITH(EXTEND)）",
+        )
+      }
+      return
+    }
+    Numeric => ()
+    _ => return
   }
   match pic.usage {
     Comp1 | Comp2 => return

@@ -87,7 +87,9 @@ test "layout report warns for group-level SYNC too" {
   )
   let text = render_layout(layout)
   assert_true(text.contains("[SYNC: aligned to"))
-  assert_true(text.contains("NOTE: 2 field(s) declare SYNC/SYNCHRONIZED"))
+  // 只有 A（S9(4) COMP）真正被对齐；B 是 X(2)（DISPLAY，无效果）不计入
+  // （2026-12-10 修正：affected_leaves 只数被对齐的叶子）。
+  assert_true(text.contains("NOTE: 1 field(s) declare SYNC/SYNCHRONIZED"))
 }
 
 ///|

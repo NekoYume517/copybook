@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.7`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.8`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -187,7 +187,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `PIC X(n)` / `A(n)` 字符 | ✅ |
 | `PIC N(n)` 国家字符 | ✅ UTF-16BE；**n 是 UTF-16 码元数**（不是字符数），空位补 U+0020 |
 | `PIC S9(n)V9(m)` 隐含小数 | ✅ |
-| 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节） |
+| 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节）；数字位上限 31（ARITH(EXTEND)），超限（如 `PIC 9(40).99`）解析期报错 |
 | `COMP` / `COMP-4` 二进制 | ✅ |
 | `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程；2/4 字节完整，8 字节 ≤ Int64（上半段显式拒绝，见数值容量说明） |
 | `COMP-3` 打包十进制 | ✅ |

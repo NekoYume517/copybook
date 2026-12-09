@@ -142,7 +142,10 @@ pub(all) struct RecordLayout {
 /// 叶子的那几处。调用方据此给一条**不同的**诊断（「这处 SYNC 没有作用对象」），
 /// 而不是把它混进字段数。
 pub(all) struct SyncSummary {
-  /// 受 SYNC 影响的基本项数（= `fields` 里 `is_synced` 的叶子数）
+  /// 真正**被 SYNC 改动偏移**的基本项数（`is_synced` 且该 USAGE 的
+  /// 对齐边界 `sync_alignment_boundary > 0`）。DISPLAY / COMP-3 上的 SYNC
+  /// 不产生 slack，不计入（2026-12-10 修正：此前把所有继承 SYNC 的叶子都
+  /// 数进来，NOTE 因此谎称「slack bytes are inserted」）。
   affected_leaves : Int32
   /// 声明了 SYNC 却**没有**影响任何基本项的组项路径（源文件里的「空声明」）
   inert_groups : Array[String]
@@ -157,9 +160,13 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   // （可解码叶子），FILLER 落在 `fields` 之外，于是 f12 这种「FILLER 上写
   // SYNC 且偏移确实变了」的布局反而报「空声明、无影响」—— 诊断与自己的
   // 输出矛盾（D5，2026-12-04 验收修复）。
+  //
+  // **只数真正被对齐的**（2026-12-10 修正）：`sync_alignment_boundary(pic) == 0`
+  // 的叶子（DISPLAY / COMP-3）上写 SYNC 不产生任何 slack，旧实现照样计入，
+  // 汇总 NOTE 于是对它们谎称「slack bytes are inserted」。
   let mut affected = 0
   for f in self.all_fields {
-    if f.is_synced && !f.is_group {
+    if f.is_synced && !f.is_group && sync_alignment_boundary(f.pic) > 0 {
       affected = affected + 1
     }
   }
@@ -176,6 +183,12 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
     let mut covered = false
     for l in self.all_fields {
       if !l.is_synced || l.is_group {
+        continue
+      }
+      // 只有**真正被对齐**的子项才算「点亮了这个组声明」（2026-12-10 修正）：
+      // 组内子项全是 DISPLAY/COMP-3（boundary 0）时，这个组级 SYNC 实际
+      // 什么也没做，应报「空声明」而不是谎称已对齐。
+      if sync_alignment_boundary(l.pic) == 0 {
         continue
       }
       let ls = l.offset
