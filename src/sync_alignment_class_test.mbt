@@ -531,3 +531,25 @@ test "SYNC L: IBM WORK-RECORD 例题 —— 记录 161 字节，逐字段偏移�
     154,
   )
 }
+
+///|
+test "Fujitsu EXAMPLE 7-29：G@0 / H@8 / 记录 12（A、B 各 12 字节）" {
+  // 期望值来自 Fujitsu COBOL2000 手册原句（本文件头引用的第二份规范）：
+  // 「H is aligned on fullword boundary; H is therefore preceded by 3 slack
+  //  bytes. As data item A as a whole occupies 12 bytes, data item B must
+  //  also occupy 12 bytes.」
+  // README 曾声明这道外部例题「已由本文件锁定」，但此前本文件并无该用例
+  // （2026-12-09 复审补上，让声明属实）。
+  let layout = compile_layout(
+    parse_copybook(
+      "01 RECORD.\n  02 A.\n    03 G PIC X(5).\n    03 H PIC S9(9) SYNC USAGE BINARY.\n  02 B REDEFINES A.\n    03 I PIC X(12).\n",
+    ),
+  )
+  assert_eq(layout.byte_length, 12)
+  assert_eq(sac_leaf(layout, "RECORD.A.G").offset, 0)
+  assert_eq(sac_leaf(layout, "RECORD.A.G").byte_length, 5)
+  assert_eq(sac_leaf(layout, "RECORD.A.H").offset, 8)
+  assert_eq(sac_leaf(layout, "RECORD.A.H").byte_length, 4)
+  assert_eq(sac_leaf(layout, "RECORD.B.I").offset, 0)
+  assert_eq(sac_leaf(layout, "RECORD.B.I").byte_length, 12)
+}

@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.5`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.6`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -174,9 +174,11 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | Micro Focus 生成的数据 | ⚠️ 浮点需声明 | `--float-mode ieee` |
 | ASCII 编码的 COBOL 文件 | ❌ 不支持 | 本项目只解 EBCDIC |
 | 变长记录（RDW/BDW 头） | ❌ 不支持 | 需先剥离头部再喂进来 |
-| 多个 `01` 层级混排的记录型态 | ⚠️ 有简化 | 见「已声明的简化」 |
+| 多个 `01` 层级混排的记录型态 | ✅ IBM 隐式重定义 | 所有 `01` 从同一存储起点开始，记录长度取 max（见「已声明的简化」） |
 
 
+
+### 支持的 COBOL 子集
 
 | 特性 | 状态 |
 |---|---|

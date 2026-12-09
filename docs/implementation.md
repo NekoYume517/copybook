@@ -71,7 +71,7 @@ cursor = 0
 拆成两个入口：
 
 - `decode_record`（宽容）：主视图（`group == 0`）失败 → 整条报错；重定义视图失败 → 该键置 `Null`，键保留
-- `decode_record_strict`（严格）：所有视图任一失败即报错，供 `verify` 用
+- `decode_record_strict`（严格）：所有视图任一失败即报错。**`verify` 不用它**——`verify` 的 `roundtrip_check` 走的是 `decode_record_with(..., strict=false)`（宽容版），因为 `verify` 的判据是「bytes 能否逐字节回来」，不是「每个重定义视图都自洽」。需要严格语义的调用方自己显式调 `decode_record_strict`。
 
 ## 5. COMP 没有负零
 

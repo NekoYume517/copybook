@@ -2,6 +2,14 @@
 
 > **这是实现依据，不得更改签名。** 内部实现自由，但这些公开 API 必须存在且签名一致。
 
+> **权威接口清单以编译产物 `src/pkg.generated.mbti` 为准**（`moon info` 生成）。本文件是**叙述性参考**，随功能演进可能滞后于 mbti。已知差异（2026-12-09 复审，历史遗留，未逐一重写正文）：
+>
+> - 以下类型的字段/变体已比正文多：`Usage`（+`Comp5`）、`TokenKind`（+`StringLiteral`）、`PicClause`（+`justified_right`/`blank_when_zero`）、`FieldSpec`（+`is_synced`）、`FieldLayout`（+`is_redefining`/`is_group`/`is_synced`）、`RecordLayout`（+`float_mode`/`source_specs`）。
+> - 已导出但正文未列签名的函数（节选）：`roundtrip_check`、`parse_jsonl_row(s)`、`compile_layout_with_float_mode`、`layout_sync_warning`、`layout_sync_inert_warning`、`layout_hole_warning`、`layout_static_gaps`、`pic_type_name`、`pic_storage_len`、`parse_pic_clause`、`hfp_encode/decode_short/long`、`ebcdic_*`、`parse_copybook_conditions/renames/with_extras` 等。
+> - 已导出但正文未记录的公开类型：`ConditionName`、`RenamesEntry`、`GapCarrierReport`、`SyncSummary`。
+>
+> 反向（正文有、代码无）为 0 —— 正文里的每个 `pub fn` 都在 mbti 中真实存在。取签名请直接看 `src/pkg.generated.mbti`。
+
 模块名：`NekoYume517/copybook`，库包：`src`，CLI 包：`cmd/copybook`。
 
 ## 1. 编码层 `src/ebcdic.mbt`
