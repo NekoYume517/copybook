@@ -262,6 +262,18 @@ fn parse_jsonl_row_indexed(
             }
             match jv {
               Object(entry) => {
+                // **条目里的子键只允许 sign / pad**（2026-12-09 审查）：
+                // 旧实现只读这两个键，其余一律不管；于是把 `sign` 拼成
+                // `Sign`/`sgin` 时，那半字节声明被静默吃掉、encode 落默认
+                // 区号，字节改了而 exit 0。与同族的「整键非对象 / 条目非对象
+                // / sign 超域 / sign 非数字」四类显式报错口径不一致。
+                for ek, _ in entry {
+                  if ek != "sign" && ek != "pad" {
+                    return Err(
+                      "__nibbles['\{k}'] has unknown key '\{ek}' (only 'sign' and 'pad' are accepted); a misspelled key would silently drop the nibble declaration",
+                    )
+                  }
+                }
                 let nib_val = fn(key : String) -> Result[Int32?, String] {
                   match entry.get(key) {
                     Some(Json::Number(v, repr~)) =>
@@ -279,21 +291,29 @@ fn parse_jsonl_row_indexed(
                           "__nibbles['\{k}'].\{key} must be an integer in 0..=15, got \{shown}",
                         )
                       } else if key == "sign" &&
+                        v.to_int64() != 10L &&
+                        v.to_int64() != 11L &&
                         v.to_int64() != 12L &&
                         v.to_int64() != 13L &&
+                        v.to_int64() != 14L &&
                         v.to_int64() != 15L {
-                        // **sign 只认 C/D/F**（CB-A3，2026-11-10 审计）：
-                        // decode 的 zoned/packed 侧只接受 0xC/0xF 正号、
-                        // 0xD 负号（其余区号本来就是 InvalidNumeric），
-                        // 所以 sign=10/11/14 是 decode 永远写不出来的值——
-                        // 静默收下会落进 encode 默认分支丢掉符号
-                        // （sign 12 → 写出 F 区号，exit 0）。
+                        // **sign 认 A/B/C/D/E/F**（2026-12-09 审查）：
+                        // decode 的 zoned/packed 侧从 D2（2026-12-04）起
+                        // 接受 IBM 的完整符号表 —— 正号 A/C/E/F、负号 B/D
+                        // （IBM「Sign representation of zoned and
+                        // packed-decimal data」），并把实际读到的半字节写进
+                        // `__nibbles.sign`。旧白名单只放 C/D/F，于是
+                        //     PIC S9(3) 喂 `F1 F2 A3`
+                        //     → decode {"R.A":123,"__nibbles":{...,"sign":10}}
+                        //     → encode 报 "must be one of 12/13/15"，exit 1
+                        // 而同一份数据 `verify` 报 byte-identical：主工作流
+                        // 对 IBM 合法数据直接拒收，两个入口结论相反。
                         let shown = match repr {
                           Some(r) => r
                           None => v.to_string()
                         }
                         Err(
-                          "__nibbles['\{k}'].sign must be one of 12 (C, positive), 13 (D, negative), 15 (F, unsigned), got \{shown}",
+                          "__nibbles['\{k}'].sign must be one of 10 (A), 11 (B), 12 (C), 13 (D), 14 (E), 15 (F); positives are A/C/E/F, negatives are B/D; got \{shown}",
                         )
                       } else {
                         Ok(Some(v.to_int()))

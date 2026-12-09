@@ -863,6 +863,23 @@ fn compile_field(
       }
     None => declared_occurs
   }
+  // **ODO 表的下标键必须与静态布局同一套**（2026-12-09 审查）。
+  //
+  // 静态编译按上界展开 → 叶子键是 `R.T.A(1)..R.T.A(n)`；运行期按实际 count
+  // 重编译。旧实现只在 `occurs > 1` 时展开，于是 count == 1 的 ODO 表拿到
+  // **裸路径** `R.T.A`：
+  //
+  //   `CNT PIC 9(1). T OCCURS 1 TO 5 DEPENDING ON CNT. 10 A PIC 9(3).`
+  //   CNT=1, A=123  → decode {"R.CNT":1,"R.T.A":123,...}
+  //   静态索引把该值存到 `R.T.A(1)`，encode 用实际布局按 `R.T.A` 查不到
+  //   → 按 Null 写默认值 → 记录变成 `F1 F0 F0 F0`，**静默 exit 0**，
+  //   而 `verify` 走内存路径仍报 byte-identical。
+  //
+  // 判据：声明上界 > 1 的 ODO 表，即使运行时 count 是 1，也按展开形态给
+  // `(1)` 下标 —— 键空间由**声明**决定，与静态布局一致；非 ODO 的
+  // `OCCURS 1` 仍然走裸路径（现有行为不变）。
+  let expand_slots = occurs > 1 ||
+    (spec.occurs > 1 && spec.occurs_depending_on is Some(_))
   let sync_m = match spec.pic {
     Some(pic) =>
       // **只有「自身带 REDEFINES 子句」的那一项不参与对齐**（IBM
@@ -947,7 +964,7 @@ fn compile_field(
         is_synced: spec.is_synced,
         is_group: false,
       }
-      if occurs > 1 {
+      if expand_slots {
         // 展开成 occurs 份独立叶子：offset 逐元素推进，键带 1 起始下标，
         // occurs 归 1（数据面不再看到任何展开语义）。第 1 份同时登记
         // 裸路径别名（by_name），手写 JSON 用裸路径仍能命中第一个元素。
@@ -1099,7 +1116,7 @@ fn compile_field(
           "group '\{spec.name}'",
         )
       }
-      if occurs > 1 {
+      if expand_slots {
         let mut i = leaf_mark
         while i < b.leaves.length() {
           let leaf = b.leaves[i]

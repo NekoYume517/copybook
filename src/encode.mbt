@@ -615,12 +615,22 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
   } else if text[0] == '+' {
     i = 1
   }
-  let mut coef : Int64 = 0
+  // **先把数字位收成字符串**（2026-12-09 审查）：COMP-5 8 字节下界
+  // `-2^63` = `-9223372036854775808` 的系数幅值 `2^63` 装不进 Int64::MAX，
+  // 但它是合法值（decode_binary 用 `Int64::MIN` + negative 表示）。
+  // 旧实现逐位 `coef = coef*10 + digit` 时溢出守卫直接返回 None，于是
+  //     PIC S9(18) COMP-5 喂 `80 00 00 00 00 00 00 00`
+  //     → decode {"R.A":-9223372036854775808} → verify OK
+  //     → encode 报 "cannot parse '-9223372036854776000'"（先退化成 double 文本）
+  // 收集成串后可以精确识别这一个边界值，其余走同一套溢出守卫。
+  let cs = text.to_array()
+  let mut i = i
+  let digits_arr : Array[Char] = []
   let mut scale = 0
   let mut seen_dot = false
   let mut seen_digit = false
-  while i < n {
-    let c = text[i]
+  while i < cs.length() {
+    let c = cs[i]
     if c == '.' {
       if seen_dot {
         return None
@@ -628,12 +638,7 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
       seen_dot = true
     } else if c >= '0' && c <= '9' {
       seen_digit = true
-      let digit = (c.to_int() - '0'.to_int()).to_int64()
-      // Check before multiplication: a wrapped coefficient may fit a small PIC.
-      if coef > (9223372036854775807L - digit) / 10L {
-        return None
-      }
-      coef = coef * 10L + digit
+      digits_arr.push(c)
       if seen_dot {
         scale = scale + 1
       }
@@ -644,6 +649,21 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
   }
   if !seen_digit {
     return None
+  }
+  let digits = String::from_array(digits_arr)
+  // `-2^63`：幅值恰为 2^63，只有负号能到达；encode_binary 认 Int64::MIN
+  // 这个表示（与 decode_binary 同源）。
+  if negative && digits == "9223372036854775808" {
+    return Some(Decimal::from_parts(-9223372036854775808L, scale, true))
+  }
+  let mut coef : Int64 = 0
+  for c in digits {
+    let digit = (c.to_int() - '0'.to_int()).to_int64()
+    // Check before multiplication: a wrapped coefficient may fit a small PIC.
+    if coef > (9223372036854775807L - digit) / 10L {
+      return None
+    }
+    coef = coef * 10L + digit
   }
   Some(Decimal::from_parts(coef, scale, negative))
 }

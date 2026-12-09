@@ -690,7 +690,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
     Some(n) => n
     None => layout.byte_length
   }
-  if rec_len < layout.byte_length {
+  if rec_len < layout.byte_length && !layout.has_odo() {
     diag(
       "decode: --record-length \{rec_len} is smaller than the layout length \{layout.byte_length}",
     )

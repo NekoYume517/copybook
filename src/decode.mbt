@@ -1031,15 +1031,25 @@ fn decode_field(
           match r {
             Ok(d) =>
               // scale == 0 的无符号整数用 Int 表示，避免下游把整数当小数
-              // 处理——但**末字节区号非 F 时例外**（P1-3）：主机实务里无符号
-              // 字段常被写 C 区号（同一份数据按 S9 与 9 两种 copybook 解释），
-              // Int 承载会丢 sign_nibble，encode 只能默认写 F，往返变
-              // F1 F2 F3 ≠ 原始 F1 F2 C3。保留 Decimal 让 nibble 走
-              // __nibbles 旁路；标准 F 区号（未符号化）仍走 Int，普通数据
-              // 的 JSONL 形态不变。
+              // 处理。但**只有「未符号化」的 F 区号（以及 SIGN SEPARATE 的
+              // 无 sign_nibble 形态）可以折成 Int**：Int 承载会丢 sign_nibble，
+              // encode 只能默认写 F。
+              //
+              // **旧判据是 `d.sign_nibble != Some(0xC)`，只给 C 开了后门**
+              // （2026-12-09 审查）：decode_zoned 从 D2 起把 A/C/E/F 都当正号
+              // 接受（IBM「Sign representation of zoned and packed-decimal
+              // data」），但折叠判据只排除 C，于是
+              //     PIC 9(3) 喂 `F1 F2 A3` → {"R.A":123} → encode 写回 `F1 F2 F3`
+              // 数值没变、字节静默改了，exit 0；`verify` 只在内存路径报
+              // `byte mismatch`，JSONL 路径连提示都没有。E 同理。判据改成
+              // 「sign_nibble 是 F 或没有（SEPARATE）」才折叠，A/C/E 一律保留
+              // Decimal 让它走 __nibbles 旁路。
               if pic.scale == 0 &&
                 !pic.signed &&
-                d.sign_nibble != Some(0xC) &&
+                (match d.sign_nibble {
+                  Some(nib) => nib == 0xF
+                  None => true
+                }) &&
                 // BWZ 的数值 0 必须保留 Decimal：全空格零（sign=None）与
                 // 非空格零（sign=F/C）要被 encode 区分，collapse 成 Int
                 // 会丢掉字节身份（2026-11-11 审计）。
