@@ -68,9 +68,10 @@ fn zseo_manual(
 
 ///|
 test "zoned: an embedded LEADING sign points at the first byte" {
-  let msg = zseo_decode("01 R.\n  05 A PIC 9(3) SIGN IS LEADING.\n", [
-    0xD1, 0xF2, 0xF3,
-  ])
+  // 2026-12-10：`PIC 9(3) SIGN IS LEADING`（无符号 + SIGN）已改为解析期拒绝，
+  // 这里改用等价的手建布局（signed=false, sign_leading=true）驱动同一条
+  // 解码/报错路径，断言原样保留。
+  let msg = zseo_manual(true, false, [0xD1, 0xF2, 0xF3])
   assert_true(msg.contains("offset 0"))
   assert_true(msg.contains("0xD1"))
 }

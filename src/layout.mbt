@@ -1025,6 +1025,12 @@ fn compile_field(
       // 第 2..n 个元素的视图就会落进「不同组、重叠、无豁免」的判据里，
       // 一份合法 copybook 被整个拒收（同一结构去掉 OCCURS 却能通过）。
       let span_mark = b.exempt_spans.length()
+      // 组内子项编译会把 `max_end` 推到「单个元素」的末端。当运行时
+      // `occurs == 0`（`OCCURS 0 TO n` 的 count=0）时，这个组占 **0** 字节，
+      // 单元素末端的那些字节不属于本记录 —— 不撤回就会把记录长度撑成
+      // `field_base + inner`（2026-12-10 修正：`OCCURS 0 TO 5` count=0 记录
+      // 本该 2 字节，却被算成 4 字节，decode 直接 RecordTooShort）。
+      let save_max_before = b.max_end
       for child in spec.children {
         let _ = compile_field(b, child, path, groups, group_id, is_redefining)
       }
@@ -1100,6 +1106,10 @@ fn compile_field(
         }
       }
       let total = checked_mul(inner, occurs, "group '\{spec.name}'")
+      if occurs == 0 {
+        // 组占 0 字节：丢弃子项编译推进的高水位，记录末端回到进组之前。
+        b.max_end = save_max_before
+      }
 
       // 摊平组级 OCCURS：把递归期间新增的每个叶子重写为 occurs 份。
       // 叶子分支已保证新叶子 occurs==1（叶子自带 OCCURS 同样在叶子分支
@@ -1323,7 +1333,11 @@ fn compile_layout_with_counts(
     // the first entry.」）。每个 01 都从**同一存储起点** 0 开始，记录长度取
     // 各 01 的最大值；旧实现把它们并列拼接（偏移连续、长度相加），第二个 01
     // 的所有字段与记录长度都错。
-    if spec.level == 1 {
+    //
+    // **level-77 同起点**（2026-12-10 修正）：77 是独立项，与 01 不属于同一条
+    // 记录的存储，也从 0 开始，且不撑大 01 记录（除非它本身更长）。这样 77
+    // 的偏移与「写在 01 之前还是之后」无关。
+    if spec.level == 1 || spec.level == 77 {
       b.cursor = 0
     }
     let _ = compile_field(b, spec, "", groups, 0, false)

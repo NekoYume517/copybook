@@ -124,11 +124,15 @@ test "C2: SIGN SEPARATE stays inert on COMP-1 / COMP-2" {
 }
 
 ///|
-test "C2: zoned SIGN SEPARATE keeps making the field signed" {
+test "C2: zoned SIGN SEPARATE keeps making a SIGNED field signed" {
   // zoned（DISPLAY 数值）上 SIGN SEPARATE 是**真的**让字段带符号：符号独占
   // 一个字节，`F0 F0 F0 60` 是 -0。这条修复不能碰它。
+  //
+  // 2026-12-10 修正：SIGN 子句在 IBM 里只允许用于 PICTURE 含 `S` 的项。
+  // 无符号（`PIC 9(3)`）写 SIGN 已改为解析期拒绝（见 review2 回归），所以
+  // 这里改用合法的 `PIC S9(3)` —— 断言逐字不变（4 字节、有符号、-0 往返）。
   let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC 9(3) SIGN IS SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS SEPARATE.\n"),
   )
   inspect(layout.fields[0].byte_length, content="4")
   assert_true(layout.fields[0].pic.signed)

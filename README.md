@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.6`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.7`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -192,14 +192,14 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程；2/4 字节完整，8 字节 ≤ Int64（上半段显式拒绝，见数值容量说明） |
 | `COMP-3` 打包十进制 | ✅ |
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
-| `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
+| `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
-| `SIGN ... SEPARATE` | ✅ 仅数值项：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；字符项/编辑型上写 `SIGN ... SEPARATE` 在解析期拒绝 |
+| `SIGN ... SEPARATE` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项） |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
 | `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错 |
-| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明） |
+| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始且不撑大 01 记录 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |

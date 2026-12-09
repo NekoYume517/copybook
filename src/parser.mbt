@@ -630,7 +630,13 @@ fn build_children(
 ) -> (Array[FieldSpec], Int32) raise ParseError {
   let out : Array[FieldSpec] = []
   let mut i = start
-  while i < flat.length() && flat[i].level > parent_level {
+  // **level-77 永不作为子项**（2026-12-10 修正）：77 是 standalone item，不属于
+  // 任何组。旧的 `level > parent_level` 会把 `01 R. 05 G. 77 C` 里的 77 收成
+  // G 的子项（造出 `R.G.C`）。根层（parent_level == 0）照常收它当顶层项；
+  // 非根层遇到 77 就停下，交回根层处理。
+  while i < flat.length() &&
+        flat[i].level > parent_level &&
+        (parent_level == 0 || flat[i].level != 77) {
     let e = flat[i]
     i = i + 1
     // USAGE 继承（R6）分两件事：
@@ -670,24 +676,11 @@ fn build_children(
       down_sync,
     )
     i = next_i
-    // 77 是**独立项**（standalone item）：COBOL 规定它只能是顶层项，
-    // 不参与层级号建树、不能挂在任何组里（CB-B11，2026-11-10 审计）。
-    //
-    // 旧实现只按 `level > parent_level` 判子树，77 便自然成了前一个组的
-    // 子项：`01 R. 05 G. 77 C PIC X(1).` 给出 `R.G.C` 这个 COBOL 里不存在
-    // 的路径，记录长度静默变成 1，exit 0。
-    //
-    // 不「帮忙提到顶层」：本实现把多个顶层项并列拼接（见 compile_layout），
-    // 提升会静默改变记录长度与偏移；留在组内则造假路径。两者都是静默修正，
-    // 按第一原则显式报错。`parent_level == 0` 时是顶层 77（`77 WS-FLAG
-    // PIC X(1).` 与 01 并列的合法用法），保持既有处理。
-    if e.level == 77 && parent_level != 0 {
-      raise SyntaxError(
-        e.line,
-        1,
-        "77 级项 '\{e.name}' 不能出现在组内（第 \{parent_level} 级项的子树里）：COBOL 规定 77 是独立项，只能作为顶层数据项出现，不参与层级号建树",
-      )
-    }
+    // 77 是**独立项**（stand-alone item）：COBOL 规定它只能是顶层项，不参与
+    // 层级号建树、不能挂在任何组里。`build_children` 的非根层循环已在遇到
+    // 77 时停下（见该函数 while 条件），所以 77 永远不会以 `parent_level != 0`
+    // 的身份进入这里 —— 它只会由根层当作顶层项消费。此处不再需要「组内 77
+    // 报错」的分支（2026-12-10 修正：IBM 层面 `01` 之后写 77 合法）。
     // 基本项（有 PIC）不能再挂子项
     if kids.length() > 0 {
       match e.pic {
@@ -1011,11 +1004,16 @@ fn parse_entry_clauses(
           None => ()
         }
       }
-      if occurs < 1 || occurs_min < 1 {
+      // **`OCCURS 0 TO n` 合法**（2026-12-10 修正）：IBM「OCCURS clause」允许
+      // 下界 integer-1 为 0（此时必须同时给出上界 integer-2，即可变长表）。
+      // 旧实现一刀切 `occurs_min < 1` 拒绝，把合法的 `OCCURS 0 TO 5 TIMES
+      // DEPENDING ON x` 在解析期挡下。上界仍必须 >= 1；单独 `OCCURS 0 TIMES`
+      //（无 TO）仍报错，因为上界是 0。
+      if occurs < 1 || occurs_min < 0 {
         raise SyntaxError(
           occ_tok.line,
           occ_tok.column,
-          "OCCURS 次数必须 >= 1，得到 \{occurs_min} TO \{occurs}",
+          "OCCURS 次数非法，得到 \{occurs_min} TO \{occurs}（上界必须 >= 1；下界可为 0 但必须同时给出上界）",
         )
       }
       if saw_to && occurs_min > occurs {
@@ -1182,6 +1180,22 @@ fn parse_entry_clauses(
       let u = match explicit_usage {
         Some(u) => u
         None => pc.usage
+      }
+      // **无符号 DISPLAY 数值项不许写 SIGN**（2026-12-10 修正）。IBM：SIGN
+      // 子句只能用于 PICTURE 含 `S` 的项。旧实现对 `PIC 9(3) SIGN IS SEPARATE`
+      // 凭空加 1 个符号字节（4 字节，其后所有字段整体错位），对 `SIGN IS
+      // LEADING/TRAILING` 又静默吞掉声明 —— 两种都是「凭空发明存储」。
+      // 只收紧 DISPLAY（zoned）这一条会改字节的形态；COMP 族的 SIGN 在表示
+      // 内部，本实现已声明「照 IBM 忽略、+0 字节」并有 C2 回归锁着，保持不动。
+      if sign_declared &&
+        !pc.signed &&
+        is_numeric_category(pc.category) &&
+        usage_same(u, Display) {
+        raise SyntaxError(
+          pic_line,
+          1,
+          "无符号数值项 PIC '\{pc.pic_text}' 不允许 SIGN 子句：SIGN 只能用于 PICTURE 含 S 的有符号项；无符号项写 SIGN 要么凭空加一个符号字节（SIGN ... SEPARATE），要么静默丢弃声明（LEADING/TRAILING）。请改成 S\{pc.pic_text} 或去掉 SIGN（IBM 规则）",
+        )
       }
       // **`SIGN ... SEPARATE` 只对 zoned（DISPLAY 数值）改变符号性**
       // （C2，2026-11-17 审计）。API.md §3 的表、README「特性」表、

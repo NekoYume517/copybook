@@ -1,27 +1,23 @@
-// CB-B11（2026-11-10 审计）：77 层级被当普通数据项静默挂进前面的组。
+// CB-B11（2026-11-10 审计）→ 2026-12-10 第二轮语义修正：level-77 的归属。
 //
-// ## 缺陷形态（修复前）
+// ## 历史
 //
-// `_probe/p09c_l77.cpy`：
+// 更早的实现只按 `level > parent_level` 判子树，`01 R. 05 G. 77 C` 里 77
+// 自然成了 `05 G` 的子项，布局出现 COBOL 里不存在的路径 `R.G.C`。
+// 2026-11-10 的修复选择「报错」而不是「当作兄弟」，理由是「意图无法判定」。
 //
-//     01 R.
-//        05 G.
-//        77 C PIC X(1).
+// ## 现在的判据（IBM 规范优先）
 //
-// exit 0，布局里出现叶子 `R.G.C` —— 77 是**独立独立项**（standalone item），
-// 不参与层级号建树，COBOL 规定它必须是顶层项、不能出现在任何组内。旧实现
-// 只按 `level > parent_level` 判子树，77 自然成了 `05 G` 的子项。
+// IBM Enterprise COBOL：level-77 是**独立项**（stand-alone item），不参与
+// 层级号建树、不从属于任何前驱组。`01` 之后出现 `77` 是**合法**的独立项
+// 声明，不是「组内项」，因此不应报错。
 //
-// ## 为什么必须报错而不是「当作兄弟」
+// 本实现的布局模型：每个 `01` / `77` 顶层项都从**同一存储起点 0** 开始
+// （与「多个 01 = 隐式重定义」同一手法），记录长度取各顶层项最大值。
+// 因此 77 无论写在 01 之前还是之后，都落在 offset 0，且**不撑大** 01 记录
+// （除非它本身更长）。这样 77 的布局与书写顺序无关。
 //
-// 一条记录里 77 出现在组内时，作者的意图无法判定（是想写成两个独立项？
-// 还是缩进/层级号写错了？）。本实现把多个顶层项**并列拼接**（见
-// `compile_layout`），若把 77 提升成顶层会静默改变记录长度与偏移；若留在
-// 组内则给出 `R.G.C` 这种 COBOL 里不存在的路径。两者都是静默修正，
-// 所以按项目第一原则显式报错。
-//
-// 顶层 77（`77 WS-FLAG PIC X(1).` 与 `01` 并列）保持既有行为 ——
-// `parser_test.mbt` 的「tree: 77 独立项」锁定了它。
+// 顶层单独的 77（`77 WS-FLAG PIC X(1).`）行为不变。
 
 ///|
 fn l77_err(cb : String) -> String {
@@ -36,44 +32,50 @@ fn l77_err(cb : String) -> String {
 }
 
 ///|
-test "CB-B11: 组内出现 77 被拒绝（p09c）" {
-  let msg = l77_err("01 R.\n    05 G.\n    77 C PIC X(1).\n")
-  assert_true(msg != "ok")
-  // 报错点名 77 与字段名，并说明 77 必须是顶层项
-  assert_true(msg.contains("77"))
-  assert_true(msg.contains("'C'"))
+fn l77_paths(l : RecordLayout) -> String {
+  let parts : Array[String] = []
+  for f in l.all_fields {
+    parts.push(f.path)
+  }
+  parts.join(",")
 }
 
 ///|
-test "CB-B11: 77 出现在 01 组内同样被拒绝" {
-  let msg = l77_err("01 R.\n    77 A PIC X(1).\n")
-  assert_true(msg != "ok")
-  assert_true(msg.contains("77"))
-}
-
-///|
-test "CB-B11: 顶层 77 的既有行为不变（p09 / p09b 仍被拒绝）" {
-  // 基线实测（_probe/p09_l77.layout.err、p09b_l77.layout.err）：77 跟在
-  // 01 之后时，本实现按层级号把它当上一项的子项 —— 两者都 exit 1，
-  // 报「基本项 'A'/'X' 带 PIC 子句，不能有下级项」。
-  //
-  // 修复后两者**仍然被拒绝**（行为不变），文案换成指向真因的那条：
-  // 「77 级项 'B'/'C' 不能出现在组内」。旧文案把根因说成 A / X 带 PIC
-  // （两者本身完全合法），属误导，随语义修正一并更新 —— 这是本提交唯一
-  // 的对外可见文案变更，已在 commit 正文写明。
-  let p09 = l77_err("01 R.\n    05 A PIC X(1).\n    77 B PIC X(1).\n")
-  assert_true(p09 != "ok")
-  assert_true(p09.contains("77"))
-  assert_true(p09.contains("'B'"))
-
-  let p09b = l77_err(
-    "01 R.\n    05 G.\n        10 X PIC X(1).\n    77 C PIC X(1).\n",
+test "CB-B11: 组内出现的 77 被当作独立顶层项（不再报错）" {
+  let l = compile_layout(
+    parse_copybook("01 R.\n    05 G.\n    77 C PIC X(1).\n"),
   )
-  assert_true(p09b != "ok")
-  assert_true(p09b.contains("77"))
-  assert_true(p09b.contains("'C'"))
+  // 顶层独立项路径是 `C`，不是 COBOL 里不存在的 `R.G.C`
+  assert_true(l77_paths(l).contains("C"))
+  assert_true(!l77_paths(l).contains("R.G.C"))
+}
 
-  // 单独一个 77 文件（真正的独立项用法）保持既有行为，exit 0
+///|
+test "CB-B11: 77 直接跟在 01 之后同样合法" {
+  let l = compile_layout(parse_copybook("01 R.\n    77 A PIC X(1).\n"))
+  assert_true(l77_paths(l).contains("A"))
+  assert_true(!l77_paths(l).contains("R.A"))
+}
+
+///|
+test "CB-B11: 77 的偏移与书写顺序无关（01 前 / 后都在 0）" {
+  let before = compile_layout(
+    parse_copybook("77 B PIC X(2).\n01 R.\n    05 A PIC X(3).\n"),
+  )
+  let after = compile_layout(
+    parse_copybook("01 R.\n    05 A PIC X(3).\n77 B PIC X(2).\n"),
+  )
+  let b_off = before.find("B").unwrap().offset
+  let a_off = after.find("B").unwrap().offset
+  assert_eq(b_off, 0)
+  assert_eq(a_off, 0)
+  // 01 记录长度仍是 3；77 的 2 字节不撑大它。
+  assert_eq(before.byte_length, 3)
+  assert_eq(after.byte_length, 3)
+}
+
+///|
+test "CB-B11: 单独一个 77（真正独立项）行为不变" {
   let only = compile_layout(parse_copybook("77 WS-FLAG PIC X(1).\n"))
   inspect(only.byte_length, content="1")
   inspect(only.name, content="WS-FLAG")
