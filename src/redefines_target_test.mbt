@@ -30,7 +30,7 @@ fn p11_layout() -> RecordLayout raise ParseError {
 fn p11_record(limit : Array[Byte]) -> Bytes {
   let zone : Int32 = 0xF0
   let out : Array[Byte] = []
-  for i in 1..<=12 {
+  for _ in 1..<=12 {
     out.push(zone.to_byte())
   }
   out.push(b'\xC1')
@@ -38,7 +38,7 @@ fn p11_record(limit : Array[Byte]) -> Bytes {
   for b in limit {
     out.push(b)
   }
-  for i in 1..<=9 {
+  for _ in 1..<=9 {
     out.push(zone.to_byte())
   }
   Bytes::from_array(out)
@@ -96,7 +96,6 @@ test "P1-1: corrupt REDEFINES target fails strict decode and roundtrip" {
 ///|
 test "P1-1: encode skips Null only for redefining views, never the target" {
   let layout = p11_layout()
-  let bad = p11_record([0xAB, 0xCD, 0x56, 0x78, 0x90, 0x1D])
   // 宽容解码在修复后直接报错；这里手工构造 map 验证 encode 侧判定：
   // 目标字段缺失/Null 时不得跳过（按未赋值处理写默认值并受容量校验），
   // 视图字段缺失/Null 才跳过（保留主视图字节）。
@@ -111,15 +110,6 @@ test "P1-1: encode skips Null only for redefining views, never the target" {
   for i in 0..<6 {
     inspect(encoded[14 + i].to_int(), content=expect[i].to_string())
   }
-}
-
-///|
-fn bs_p11(arr : Array[Int32]) -> Bytes {
-  let out : Array[Byte] = []
-  for v in arr {
-    out.push(v.to_byte())
-  }
-  Bytes::from_array(out)
 }
 
 ///|

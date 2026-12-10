@@ -18,10 +18,10 @@ EBCDIC ↔ ASCII 映射。使用 **cp037（美国/加拿大）** 作为默认表
 
 ```moonbit
 /// EBCDIC 单字节 -> Unicode 码点
-pub fn ebcdic_to_unicode(byte : Int) -> Int
+pub fn ebcdic_to_unicode(byte : Int32) -> Int32
 
 /// Unicode 码点 -> EBCDIC 单字节（不可表示时返回 None）
-pub fn unicode_to_ebcdic(cp : Int) -> Int?
+pub fn unicode_to_ebcdic(cp : Int32) -> Int32?
 
 /// 整块解码，跳过不可打印控制字符由调用方决定
 pub fn ebcdic_decode(bytes : BytesView) -> String
@@ -30,10 +30,10 @@ pub fn ebcdic_decode(bytes : BytesView) -> String
 pub fn ebcdic_encode(s : StringView) -> Bytes
 
 /// 是否合法的 EBCDIC 数字（0xF0..0xF9）
-pub fn is_ebcdic_digit(b : Int) -> Bool
+pub fn is_ebcdic_digit(b : Int32) -> Bool
 
 /// EBCDIC 空格 0x40
-pub fn is_ebcdic_space(b : Int) -> Bool
+pub fn is_ebcdic_space(b : Int32) -> Bool
 ```
 
 要求：
@@ -47,11 +47,11 @@ pub fn is_ebcdic_space(b : Int) -> Bool
 ```moonbit
 pub(all) enum TokenKind {
   Identifier(String)   // CUST-ID
-  Level(Int)           // 01, 05, 88
+  Level(Int32)         // 01, 05, 88
   PicString(String)    // PIC 9(8) 里的 9(8)，已剥离 PIC 关键字
   PicX
   PicN
-  Number(Int)
+  Number(Int32)
   LParen
   RParen
   Dot
@@ -294,7 +294,7 @@ pub(all) enum DecodeError {
   RecordTooShort(expected : Int, actual : Int)
   RecordRemainder(total : Int, record_length : Int, trailing : Int)  // 追加（CB-5）
   InvalidNumeric(offset : Int, detail : String)
-  InvalidEbcdic(offset : Int, byte : Int)
+  InvalidEbcdic(offset : Int32, byte : Int32)
   FieldOutOfBounds(field : String, offset : Int, length : Int)
   EncodeFailed(detail : String)            // 追加（CB-19）：自检的编码阶段失败
   InvalidBypass(detail : String)           // 追加（CB-A2）：旁路键字节数与空洞几何不符
@@ -512,12 +512,18 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
     52       2       1  9(2) DISPLAY      CUSTOMER-RECORD.FLAGS.TIER
 ```
 
-**行数契约（CB-21-3，2026-11-29 修订）**：
+**行数契约（CB-21-3，2026-11-29 修订；2026-12-10 补 SYNC）**：
 
 | 布局有空洞？ | 行数 |
 |---|---|
 | 无 | `2 + 1 + fields.length()`（标题 + 空行 + 表头 + 每个字段一行） |
 | 有 | `2 + 1 + fields.length() + 2`（末尾多「空行 + `HOLES:` 行」） |
+
+**SYNC 另计**（2026-12-04 实现 IBM 对齐后新增的输出，此前契约没跟上）：布局里
+有 `SYNC`/`SYNCHRONIZED` 项时，再追加「空行 + 一行 `NOTE:`（说明 slack 字节的
+来源与归属）」，并在受影响的字段行加 `[SYNC: aligned to <m>]` 标注。所以带 SYNC
+且带洞的布局实测是 `2 + 1 + fields + 2 + 2` 行。`NOTE:` 只出现一次，与
+`HOLES:` 是否出现无关。
 
 **`HOLES:` 是新增的对外输出**（不是「补上一直缺的」）——它回答一个此前
 四个子命令都没有回答的问题：「这份布局有几段没有字段承载、只能靠旁路键
@@ -564,6 +570,20 @@ decode  : {"R.M":"ABCD","R.V2":"ABCDEF","R.V3":null,
 `HOLES:` 行，重复会让 `2>&1` 合并后出现两遍）。回归：
 `src/layout_hole_warning_test.mbt`、`cmd/copybook/hole_warning_wiring_wbtest.mbt`。
 
+**wasm-gc 后端没有独立 stderr**（2026-12-10 评审实测）：`wasm-gc` 上
+`eprintln` 与 stdout 合流，`js` / `wasm` 各自独立。因此在这个后端上：
+
+| 诊断类别 | wasm / js | wasm-gc |
+|---|---|---|
+| Advisory（空洞告警、`--record-length` 超长提示） | stderr | **被丢弃**（`diag_enabled` 判后端后不输出） |
+| Fatal（`decode: ...` 等） | stderr | **落进 stdout** |
+
+后果很具体：`moon run --target wasm-gc cmd/copybook -- decode ... --format jsonl
+> out.jsonl` 失败时，`out.jsonl` 里会混进一行英文错误句（`wasm` 上是 0 字节）。
+机读输出请跑 `wasm` 或 `js`，或先检查退出码再读文件。
+回归：`cmd/copybook/wasm_gc_stdout_regression_wbtest.mbt`、
+`cmd/copybook/wasm_gc_diag_policy_wbtest.mbt`。
+
 ## 7. CLI `cmd/copybook/main.mbt`
 
 ```
@@ -576,10 +596,29 @@ copybook verify --copybook <file.cpy> --data <file.dat>     # 往返自检
 退出码：0 成功，1 数据错误，2 用法错误。
 
 `--record-length N` 语义：按 N 字节切分数据文件，每条记录按布局解码
-前 `布局长度` 字节；`N < 布局长度` 是用法错误（exit 2）；`N > 布局长度`
-时每条记录**超出布局的尾部字节被跳过**（适合自定义尾部填充；
-RDW/BDW 头仍需先剥离），`encode` 不会还原这些字节（输出记录长恒等于布局长度）——decode 会在
-stderr 打一条 warning 说明每条跳过多少字节，退出码仍为 0。
+前 `布局长度` 字节；`N > 布局长度` 时每条记录**超出布局的尾部字节被跳过**
+（适合自定义尾部填充；RDW/BDW 头仍需先剥离），`encode` 不会还原这些字节——
+decode 会在 stderr 打一条 warning 说明每条跳过多少字节，退出码仍为 0。
+
+**`--record-length` 是权威，不给才自动推导**（2026-12-10 评审）：
+- 不给时，非 ODO 布局取 `layout.byte_length`；带 `OCCURS DEPENDING ON` 的
+  布局取**首条记录按对象值重编译后的实际长度**（`RecordLayout::record_length_for_data`）。
+  同一文件里各记录 count 不同时请显式给 N —— 本工具没有 RDW，一条记录多长
+  本来就只能由调用方声明。
+- 给了就按 N 切，绝不再用记录内容覆盖它。旧实现分不出「没给」与「给的正好等于
+  静态上界」，于是 `decode --record-length 9` 被悄悄按 6 切（exit 0），而同一
+  份数据的 `verify --record-length 9` 报 byte mismatch（exit 1）——两个子命令
+  对同一条命令给出相反结论。
+- `N < 布局长度` 是用法错误（exit 2）**只对非 ODO 布局成立**：ODO 的合法记录
+  本来就可能短于静态上界，所以 ODO 上 N 小于上界不算用法错误；N 与数据对不上
+  时按数据错误 exit 1 报（`RecordRemainder`）。
+
+`encode` **只产出定长记录流**（2026-12-10 评审）：`OCCURS DEPENDING ON` 让每条
+记录的字节数由行里的对象值决定，`encode` 逐行重编译布局；一旦两张行算出的长度
+不同，`encode_records` 返回 `DecodeError::VariableRecordLength(row, first_length,
+this_length)`、CLI exit 1、**不写输出文件**。此前它照拼不误：两行 `CNT=2` /
+`CNT=3` 写出 6 + 7 = 13 字节、报 `encoded 2 record(s), 13 bytes`、exit 0，而
+同一份文件 `decode` / `verify` 都读不回（RDW/BDW 未实现，见第 7 节末尾的路线图）。
 
 空数据文件对 decode / verify 都 exit 1（"data file ... is empty"），
 不是「成功处理了 0 条记录」。
@@ -594,3 +633,4 @@ stderr 打一条 warning 说明每条跳过多少字节，退出码仍为 0。
 - REDEFINES
 - 记录过短报错
 - 随机数据 create→decode→encode→compare（属性测试）
+

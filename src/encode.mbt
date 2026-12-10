@@ -2534,8 +2534,18 @@ pub fn encode_records(
   // **ODO 的记录长度不是固定上界**（D3，2026-12-04 验收修复）：每条行里的
   // 对象值决定该记录的实际长度。这里逐条重编译后拼接，不再按静态
   // `layout.byte_length` 预算 stride。非 ODO 布局保持原来的批量快路径。
+  //
+  // **但所有行必须等长**（2026-12-10 评审修复）：本工具产出的是定长记录流
+  // （RDW/BDW 未实现）。各行 ODO count 不同时，旧实现照拼不误 ——
+  // 6 字节 + 7 字节拼成 13 字节文件、`encoded 2 record(s), 13 bytes`、
+  // exit 0，而同一份文件 `verify` 报 `data length 13 is not a multiple of
+  // record length 6`、`decode` 报 `2 complete record(s) plus 1 trailing
+  // byte(s)`：encode 报成功，自家两个读路径都读不回。这里显式失败，
+  // 记录到底多长由调用方决定（`encode_record` 逐条写、自行组织记录流）。
   if layout_has_odo(layout) {
     let out : Array[Byte] = []
+    let mut first_len = -1
+    let mut index = 0
     for row in rows {
       let actual = match layout_with_odo_counts_from_values(layout, row) {
         Ok(l) => l
@@ -2545,6 +2555,12 @@ pub fn encode_records(
         Ok(b) => b
         Err(e) => return Err(e)
       }
+      if first_len < 0 {
+        first_len = bytes.length()
+      } else if bytes.length() != first_len {
+        return Err(VariableRecordLength(index, first_len, bytes.length()))
+      }
+      index = index + 1
       for i = 0; i < bytes.length(); i = i + 1 {
         out.push(bytes[i])
       }

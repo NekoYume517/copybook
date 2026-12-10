@@ -18,7 +18,7 @@ test "C3: SIGN SEPARATE LEADING 的数字是 [1..n)，不再丢末位" {
           inspect(d.coefficient, content="123")
           inspect(d.negative, content="false")
         }
-        other => {
+        _ => {
           println("unexpected cell (not a Decimal)")
           inspect(false, content="true")
         }
@@ -133,7 +133,7 @@ test "C5: 组级 USAGE 继承改变存储形态" {
     Ok(m) =>
       match m.get("R.G.X") {
         Some(Decimal(d)) => inspect(d.coefficient, content="123")
-        other => {
+        _ => {
           println("unexpected cell (not a Decimal)")
           inspect(false, content="true")
         }
@@ -194,7 +194,7 @@ test "C1: 组级 OCCURS 展开全部元素且逐字节往返" {
       // 修复前只能看到第 0 组的 2 个键
       match m.get("R.G.Y(2)") {
         Some(Decimal(d)) => inspect(d.coefficient, content="222")
-        other => {
+        _ => {
           println("Y(2) missing or not Decimal")
           inspect(false, content="true")
         }
@@ -238,7 +238,7 @@ test "C2: 重定义视图为 Null 时不覆盖主视图字节" {
       // B 视图宽容置 Null
       match m.get("R.B") {
         Some(Null) => inspect(true, content="true")
-        other => {
+        _ => {
           println("B expected Null")
           inspect(false, content="true")
         }
@@ -283,7 +283,7 @@ test "R1: 尾随 P 折算为负 scale，值语义 123 → 12300" {
           inspect(d.scale, content="-2")
           inspect(d.to_string(), content="12300")
         }
-        other => {
+        _ => {
           println("unexpected cell (not a Decimal)")
           inspect(false, content="true")
         }
@@ -313,7 +313,7 @@ test "R1b: 前导 P 计入 scale，值语义 123 → 0.00123" {
           inspect(d.scale, content="5")
           inspect(d.to_string(), content="0.00123")
         }
-        other => {
+        _ => {
           println("unexpected cell (not a Decimal)")
           inspect(false, content="true")
         }
@@ -344,28 +344,28 @@ test "R2: 嵌套 OCCURS 键名下标按外层→内层顺序" {
     Ok(m) => {
       match m.get("R.G1.G2.X(1)(1)") {
         Some(Int(v)) => inspect(v, content="11")
-        other => {
+        _ => {
           println("X(1)(1) wrong: not Int")
           inspect(false, content="true")
         }
       }
       match m.get("R.G1.G2.X(1)(2)") {
         Some(Int(v)) => inspect(v, content="12")
-        other => {
+        _ => {
           println("X(1)(2) wrong: not Int")
           inspect(false, content="true")
         }
       }
       match m.get("R.G1.G2.X(2)(1)") {
         Some(Int(v)) => inspect(v, content="21")
-        other => {
+        _ => {
           println("X(2)(1) wrong: not Int")
           inspect(false, content="true")
         }
       }
       match m.get("R.G1.G2.X(2)(2)") {
         Some(Int(v)) => inspect(v, content="22")
-        other => {
+        _ => {
           println("X(2)(2) wrong: not Int")
           inspect(false, content="true")
         }
@@ -441,7 +441,7 @@ test "R3: COMP-1/2 的 Inf/NaN 输出合法 JSON 并可回读" {
         Some(Float(f)) =>
           // +Inf == +Inf 成立；用相等而不是减法（Inf-Inf = NaN）
           inspect(f == pos_inf, content="true")
-        other => {
+        _ => {
           println("F1 expected Float(Inf)")
           inspect(false, content="true")
         }
@@ -455,7 +455,7 @@ test "R3: COMP-1/2 的 Inf/NaN 输出合法 JSON 并可回读" {
     Ok(m) =>
       match m.get("R.F1") {
         Some(Float(f)) => inspect(f != f, content="true") // NaN != NaN
-        other => {
+        _ => {
           println("F1 expected Float(NaN)")
           inspect(false, content="true")
         }

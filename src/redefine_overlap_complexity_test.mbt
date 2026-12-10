@@ -48,19 +48,6 @@
 // 扫描写回来，这条用例立刻从毫秒级退化到十秒级。
 
 ///|
-fn redef_ov_cb(src : String) -> String {
-  try {
-    let _ = compile_layout(parse_copybook(src))
-    "ok"
-  } catch {
-    InvalidLayout(msg) => "err:" + msg
-    _ => "other"
-  } noraise {
-    v => v
-  }
-}
-
-///|
 test "CB-2026-11-24-1: 视图内 OCCURS 10 万条不再二次爆炸（旧实现 ~33s）" {
   let layout = compile_layout(
     parse_copybook(

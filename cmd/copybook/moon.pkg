@@ -7,3 +7,12 @@ import {
 }
 
 pkgtype(kind: "executable")
+
+options(
+  // `result_error_return`：本库的失败面**故意**是 `Result[T, E]` 而不是
+  // `T raise E` —— 错误要能被调用方当数据匹配、逐条分类，CLI 也要按
+  // 「数据错误 / 用法错误」给出不同退出码（见 API.md 第 7 节）。这条 lint
+  // 建议的是另一种风格，不是缺陷，所以显式声明而不是让它淹没输出：
+  // `moon run cmd/copybook -- ...` 每次编译都会打几十行这种提示。
+  warn_list: "-result_error_return",
+)

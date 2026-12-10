@@ -241,6 +241,21 @@ pub(all) suberror DecodeError {
   /// 追加变体（与 `RecordRemainder` / `EncodeFailed` 同类），不属于签名变更。
   /// `(offset, detail)`：detail 里带字段路径、码点与对应 EBCDIC 字节。
   TextNotEncodable(Int32, String)
+  /// **批量编码时各行长度不一致**（2026-12-10 评审修复）。
+  ///
+  /// `OCCURS DEPENDING ON` 让每条记录的字节数由行里的对象值决定；`encode`
+  /// 逐行重编译布局后再拼接，于是各行长度可以不同。但本工具只产出**定长
+  /// 记录流**（没有 RDW/BDW），拼出来的文件连自家的 `decode` / `verify`
+  /// 都读不回：
+  ///
+  ///   两行 CNT=2 / CNT=3 → 写出 6 字节 + 7 字节 = 13 字节，
+  ///   `verify` 报 `data length 13 is not a multiple of record length 6`，
+  ///   `decode` 报 `2 complete record(s) plus 1 trailing byte(s)`，
+  ///   而 `encode` 自己 exit 0。
+  ///
+  /// 记录的语义是「一份数据文件里所有记录等长」，所以这里显式失败，而不是
+  /// 产出一个只能靠再猜才能读回的文件。`(row_index, first_length, this_length)`。
+  VariableRecordLength(Int32, Int32, Int32)
 }
 
 ///|
@@ -261,6 +276,8 @@ pub fn DecodeError::to_display(self : DecodeError) -> String {
     InvalidBypass(detail) => "invalid bypass key: \{detail}"
     TextNotEncodable(offset, detail) =>
       "text is not encodable at offset \{offset}: \{detail}"
+    VariableRecordLength(row, first_length, this_length) =>
+      "record \{row} is \{this_length} bytes but record 0 is \{first_length}: this tool writes fixed-length record streams only (OCCURS DEPENDING ON made the rows differ; RDW/BDW variable records are not supported)"
   }
 }
 
@@ -1552,33 +1569,21 @@ pub fn decode_records(
   if record_length <= 0 {
     return Err(RecordTooShort(layout.byte_length, 0))
   }
-  // **ODO 记录长度不是静态上界**（D3，2026-12-04 验收修复）：调用方没给
-  // `--record-length` 时 CLI 传的是 `layout.byte_length`（上界）。对 ODO
-  // 布局，先从第一条记录的对象字段算出实际布局长度，再按它切分；否则
-  // `CNT=2 + TAIL X(2)` 的 6 字节记录会被要求 9 字节，直接 RecordTooShort。
+  // **`record_length` 是权威，不再被 ODO 探测覆盖**（2026-12-10 评审修复）。
   //
-  // 边界：这假设同一文件里各记录的 ODO 实际 count 相同（本工具没有 RDW
-  // 解析，记录长度本来就由调用方声明）。count 逐条变化时请显式给
-  // `--record-length`，或逐条调用 `decode_record`。
-  let mut rec_len = record_length
+  // 旧实现在 `has_odo && record_length == layout.byte_length` 时用首条记录的
+  // 对象值重算长度，本意是「调用方没给长度时别拿静态上界切」。但它无法区分
+  // 「调用方没给」与「调用方显式给的正好等于上界」，于是：
+  //
+  //   `decode --record-length 9`（ODO 静态布局 9、18 字节数据）
+  //     → 被悄悄按 6 切，输出 3 条记录，exit 0；
+  //   `verify   --record-length 9` → 按 9 切，报 byte mismatch，exit 1。
+  //
+  // 同一份输入、同一个显式长度，两个子命令给出相反结论，且静默的那条是
+  // decode。现在默认长度由调用方（CLI 用 `RecordLayout::record_length_for_data`）
+  // 显式算好再传进来；这里对传入值不做二次猜测 —— 「不猜」是本库的第一原则。
+  let rec_len = record_length
   let has_odo = layout_has_odo(layout)
-  if has_odo && record_length == layout.byte_length {
-    let probe_len = if data.length() < layout.byte_length {
-      data.length()
-    } else {
-      layout.byte_length
-    }
-    if probe_len > 0 {
-      let probe = data[:probe_len]
-      match layout_with_odo_counts_from_bytes(layout, probe) {
-        Ok(actual) =>
-          if actual.byte_length > 0 && actual.byte_length < layout.byte_length {
-            rec_len = actual.byte_length
-          }
-        Err(_) => ()
-      }
-    }
-  }
   if rec_len < layout.byte_length && !has_odo {
     return Err(RecordTooShort(layout.byte_length, rec_len))
   }

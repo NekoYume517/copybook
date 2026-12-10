@@ -15,7 +15,18 @@ bench/*.dat
 bench/*.jsonl
 bench/*.cpy
 bench/*.txt
-bench/*.json
 bench/*.sha256
 bench/*.cpuprofile
 bench/*.prof
+# 注：`bench/callsites.json` 与 `bench/results-final.json` **故意入库**——前者是
+# 「每个顶层声明被谁引用」的评审证据（DELETED.md 的删除判据），后者是 RESULTS.md
+# 引用的那一份跑分。它们可复现，但删掉之后评审记录就只剩结论没有数据。
+# 早期这里有一行 `bench/*.json`，与被跟踪的这两个文件直接矛盾（git 不会因为
+# 规则而停止跟踪已跟踪文件），于是规则形同虚设、还让发布包缺文件。
+
+# ── 发布包内容（`moon publish` 按 .gitignore 过滤，moon.mod 没有 exclude 字段）──
+# 开发脚手架与内部流程文档不发给消费者；它们在仓库里仍然保留、仍然可评审。
+/bench/
+/scripts/
+/PLAN.md
+/SUBMISSION-NOTES.md

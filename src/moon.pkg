@@ -11,5 +11,11 @@ import {
 pkgtype(kind: "library")
 
 options(
-  warn_list: "-implicit_impl_as_method-unused_package-test_unqualified_package-deprecated",
+  // - `result_error_return`（2026-12-10 评审）：失败面**故意**是
+  //   `Result[T, E]` 而不是 `T raise E` —— 错误要能被调用方当数据匹配、逐条
+  //   分类，CLI 也要按「数据错误 / 用法错误」给不同退出码（API.md 第 7 节）。
+  //   这条 lint 建议的是另一种风格，不是缺陷；不声明的话 `moon run` 每次编译
+  //   都先刷几十行提示，把真正的输出挤到屏幕外。
+  // - 其余四项是既有约定：trait 无 object、包内接口自引用、测试里不带包名。
+  warn_list: "-result_error_return-implicit_impl_as_method-unused_package-test_unqualified_package-deprecated",
 )

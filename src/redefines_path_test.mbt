@@ -18,16 +18,6 @@
 // 用户的编辑被静默丢弃。
 
 ///|
-fn rp_layout_err(src : String) -> String {
-  try {
-    let _ = compile_layout(parse_copybook(src))
-    ""
-  } catch {
-    e => e.to_display()
-  }
-}
-
-///|
 test "redefines path: a view may extend past its target onto a later sibling (D3)" {
   // D3（2026-12-04 验收修复）：REDEFINES 视图不推进游标，但可以比目标更长
   // （IBM 非 external 无长度约束）。`R.Y` 只重定义 `R.A`，其超出部分物理上

@@ -235,7 +235,7 @@ L1」在实际数据上一直是假的。现在空洞字节一律带出，于是
 - **文本字段不受影响**：`PIC X` / `PIC N` 的 `""` 是合法值 —— 若干空格
   （`0x40` / `0x0020`），既有测试锁定，行为不变。
 
-对应回归：`src/empty_string_no_value_test.mbt`（13 条，覆盖 HFP 与 IEEE
+对应回归：`src/empty_string_no_value_test.mbt`（11 条，覆盖 HFP 与 IEEE
 两种 `--float-mode`）。
 
 ---
@@ -259,7 +259,7 @@ IBM HFP 的 `COMP-2` 尾数是 **56 位**，比 IEEE `Double` 的 53 位多 3 �
 
 于是 `41 80 00 00 00 00 00 01`（F = 2^55+1）经 `decode → JSONL → encode` 逐字节恒等，`verify` 报告 `byte-identical`。可精确表示的 COMP-2（占绝大多数真实数据）不写 `__float_hex`，输出与旧版一致。
 
-`FloatRaw` 的原样写回不限于 HFP：HFP 用它承载超 `Double` 精度的尾数与非规范零，IEEE 用它承载 NaN / ±Infinity 的符号位和 payload。两种模式都通过 `__float_hex` 走 JSONL；`layout.float_mode` 保证同一次 decode/encode 使用同一种解释，不把一份 JSONL 旁路跨模式复用。
+`FloatRaw` 的原样写回不限于 HFP：HFP 用它承载超 `Double` 精度的尾数与非规范零，IEEE 用它承载 NaN / ±Infinity 的符号位和 payload。两种模式都通过 `__float_hex` 走 JSONL；`layout.float_mode` 保证同一次 decode/encode 使用同一种解释。**JSONL 本身不携带模式**：把 HFP 下 decode 出来的 `__float_hex` 用 `--float-mode ieee` 编码回去是「按数值重编码」（旁路键被丢弃、字节会变），跨模式复用一份 JSONL 时这一点必须自己确认。
 
 **仍然存在的边界**（不影响 L1，但与数值精度有关）：主机的两个不同 COMP-2 值若只差尾数低 3 位，读成 `Double` 后数值会合并。`.f` 字段本身是近似值，精确值以 `__float_hex` 为准。这是 `Double` 类型表达能力所限，不是实现缺陷。
 
@@ -304,3 +304,4 @@ copybook verify --copybook app.cpy --data app.dat --float-mode ieee
 ```
 
 代码层面：`src/fidelity_test.mbt` 是这一节所有断言的实现，`moon test` 直接覆盖。
+

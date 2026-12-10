@@ -108,7 +108,7 @@ fn parse_options(args : ArrayView[String]) -> Result[Options, String] {
     // **`--` 结束选项**（POSIX 惯例，2026-12-10 修正）：旧实现把 `--` 当未知
     // 选项报错（`layout --copybook=x --` → exit 2）。这里把 `--` 当终止符；
     // 本 CLI 没有位置参数，因此 `--` 之后若还有 token 一律报「多余参数」。
-    if key == "--" && inline_value.is_none() {
+    if key == "--" && inline_value is None {
       if i + 1 < n {
         return Err(
           "unexpected argument '\{args[i + 1]}' after '--' (this command takes no positional arguments)",
@@ -696,9 +696,25 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
       return EXIT_DATA
     }
   }
+  // **默认记录长度按 ODO 实际长度算，显式 `--record-length` 才是权威**
+  // （2026-12-10 评审修复）。旧实现把 `layout.byte_length`（静态上界）交给
+  // `decode_records`，再让库里的「等于上界就重算」启发式去救 —— 那条启发式
+  // 分不出「调用方没给」和「调用方给了 9」，于是 `decode --record-length 9`
+  // 被静默按 6 切，而同一份数据的 `verify --record-length 9` 报 byte
+  // mismatch：两个子命令对同一条命令给出相反结论。现在默认值在这里算清楚，
+  // 库里不再猜（与 `cmd_verify` 同一形态）。
   let rec_len = match opts.record_length {
     Some(n) => n
-    None => layout.byte_length
+    None =>
+      match layout.record_length_for_data(data) {
+        Ok(n) => n
+        Err(e) => {
+          diag(
+            "decode: cannot determine the ODO record length: " + e.to_display(),
+          )
+          return EXIT_DATA
+        }
+      }
   }
   if rec_len < layout.byte_length && !layout.has_odo() {
     diag(

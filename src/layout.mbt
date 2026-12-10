@@ -891,8 +891,19 @@ fn compile_field(
   // 判据：声明上界 > 1 的 ODO 表，即使运行时 count 是 1，也按展开形态给
   // `(1)` 下标 —— 键空间由**声明**决定，与静态布局一致；非 ODO 的
   // `OCCURS 1` 仍然走裸路径（现有行为不变）。
-  let expand_slots = occurs > 1 ||
-    (spec.occurs > 1 && spec.occurs_depending_on is Some(_))
+  //
+  // **2026-12-10 评审修复：判据不能带 `spec.occurs > 1`（声明上界）。**
+  // 旧判据是 `occurs > 1 || (spec.occurs > 1 && ODO)`：声明上界为 1 的
+  // ODO（`OCCURS 0 TO 1` / `1 TO 1`）两条都为假，于是运行期 count=0 的
+  // 条目既不被抑制也不被移除：
+  //   - 组形态把 TAIL 的字节当成表元素输出（`{"R.T.A":"AB"}` 而记录里
+  //     没有元素，exit 0，`verify` 仍报 byte-identical）；
+  //   - 叶形态把 `occurs=0、length=0` 的条目推进 leaves，命中 encode 的
+  //     `occurs < 1` 守卫，一条合法 3 字节记录被报成假越界。
+  // 键空间由**声明**决定（与静态报告一致），所以只要写了 DEPENDING ON
+  // 就展开；count=0 时展开 0 份 = 这些键缺席。
+  let is_odo = spec.occurs_depending_on is Some(_)
+  let expand_slots = occurs > 1 || is_odo
   let sync_m = match spec.pic {
     Some(pic) =>
       // **只有「自身带 REDEFINES 子句」的那一项不参与对齐**（IBM

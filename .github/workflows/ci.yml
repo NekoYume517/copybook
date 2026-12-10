@@ -13,7 +13,7 @@ env:
   # audit). The installer below takes `latest`, then hard-fails if that turns out
   # to be *older* than the level the code is written against. That converts silent
   # drift into a clear error.
-  MOONBIT_MIN_VERSION: "0.1.20261124"
+  MOONBIT_MIN_VERSION: "0.1.20261126"
   # The compiler reports its own version separately from the build system, and a
   # 1.0 compiler is what the audit of 2026-11-30 measured all five repos on.
   MOONC_MIN_VERSION: "v1.0.0-rc1"
@@ -23,6 +23,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # A run installs the toolchain, then builds the same sources three times
+      # (wasm / js / wasm-gc). Caching the downloaded toolchain and the registry
+      # index removes the network cost; `_build` is deliberately NOT cached —
+      # incremental state that outlives a runner is a way to get red builds that
+      # nobody can reproduce locally.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.moon
+            ~/.mooncakes
+          key: moonbit-${{ runner.os }}-${{ env.MOONBIT_MIN_VERSION }}-${{ hashFiles('moon.mod', '**/moon.pkg') }}
+          restore-keys: |
+            moonbit-${{ runner.os }}-${{ env.MOONBIT_MIN_VERSION }}-
 
       - name: Install MoonBit
         run: |
@@ -40,14 +54,23 @@ jobs:
             exit 1
           fi
           # `moonc` is the compiler; the dated `moon` number does not imply which
-          # one it is. Both 0.x and 1.x rc spellings start with `v`, so a plain
-          # string sort puts anything pre-1.0 below `v1.0.0-rc1` -- which is the
-          # answer we want (a 0.x compiler is below the level this source targets).
+          # one it is. **Do not use `sort -V` here** (2026-12-10 review): GNU
+          # version-sort ranks `v1.0.0-rc1` *above* `v1.0.0`, so the day the CDN's
+          # `latest` moved from rc to the final release this gate reported the
+          # upgrade as a downgrade and CI went red for the wrong reason. Compare
+          # the semantic major instead: the level this source targets is "1.0
+          # compiler", and any 1.x (rc or release) satisfies it.
           gotc=$(moonc -v | awk '{print $1}')
           echo "moonc: installed $gotc  minimum $MOONC_MIN_VERSION"
-          newestc=$(printf '%s\n%s\n' "$MOONC_MIN_VERSION" "$gotc" | sort -V | tail -n1)
-          if [ "$newestc" != "$gotc" ]; then
-            echo "::error::compiler $gotc is older than the level this repo targets ($MOONC_MIN_VERSION)"
+          majc=$(printf '%s' "$gotc" | sed -E 's/^v([0-9]+)\..*/\1/')
+          case "$majc" in
+            ''|*[!0-9]*)
+              echo "::error::cannot parse the compiler version '$gotc' (expected v<major>.<minor>.<patch>[+hash])"
+              exit 1
+              ;;
+          esac
+          if [ "$majc" -lt 1 ]; then
+            echo "::error::compiler $gotc is older than the level this repo targets ($MOONC_MIN_VERSION): major $majc < 1"
             exit 1
           fi
 
@@ -64,6 +87,15 @@ jobs:
 
       - name: Format check
         run: moon fmt --check
+
+      # The `.mbti` files are the published interface. They are committed, so a
+      # signature change without a regenerated snapshot would make the package
+      # lie about itself to consumers. Zero noise today (regenerating produces
+      # byte-identical files), which is exactly why it is cheap to enforce.
+      - name: Interface snapshot is up to date
+        run: |
+          moon info
+          git diff --exit-code -- 'src/pkg.generated.mbti' 'cmd/copybook/pkg.generated.mbti'
 
       - name: Run tests
         run: moon test --release

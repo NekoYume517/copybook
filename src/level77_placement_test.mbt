@@ -20,18 +20,6 @@
 // 顶层单独的 77（`77 WS-FLAG PIC X(1).`）行为不变。
 
 ///|
-fn l77_err(cb : String) -> String {
-  try {
-    let _ = compile_layout(parse_copybook(cb))
-    "ok"
-  } catch {
-    e => e.to_display()
-  } noraise {
-    _ => "ok"
-  }
-}
-
-///|
 fn l77_paths(l : RecordLayout) -> String {
   let parts : Array[String] = []
   for f in l.all_fields {

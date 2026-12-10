@@ -105,6 +105,7 @@ pub(all) suberror DecodeError {
   EncodeFailed(String)
   InvalidBypass(String)
   TextNotEncodable(Int32, String)
+  VariableRecordLength(Int32, Int32, Int32)
 }
 pub fn DecodeError::to_display(Self) -> String
 

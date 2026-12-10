@@ -29,18 +29,25 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.8`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.9`）：
 
 ```bash
 moon add NekoYume517/copybook
 ```
 
 ```moonbit
+// copybook 的库包目录是 src，消费者要自己起别名（别名不随包走）
+import { "NekoYume517/copybook/src" @copybook }
+
 // 解析 copybook → 编译布局 → 解码 EBCDIC 记录
 let specs = @copybook.parse_copybook(cpy_text)
 let layout = @copybook.compile_layout(specs)
 let row = @copybook.decode_record(layout, record_bytes)
 ```
+
+> `parse_copybook` / `compile_layout` / `decode_record` 的错误面是 `Result` 与
+> `raise ParseError`（见 [API.md](API.md)），`compile_layout` 在 `fn main` 里
+> 可以直接传播。不写 import 别名时默别是 `@src`（包目录名），不是 `@copybook`。
 
 **作为命令行工具**（源码运行，需要 MoonBit 工具链：https://www.moonbitlang.com/download ）：
 
@@ -88,9 +95,10 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 > `verify` 走的是内存内 decode→encode，不经过 JSON。要验证「导出成 JSON 再导回」
 > 这条真实工作流，用上面最后两条命令，然后比较文件。这两条路径不同，都测过。
 
-> 注意 `decode --format jsonl` 把定点小数写成 JSON 数字（`1234567.89`）。
-> JSON 没有定点类型，`5.00` 会序列化成 `5`；编码器按字段声明的 scale
-> （`PIC S9(7)V99` → 2 位小数）还原，因此 `5` 仍被正确写成 `500` 分。
+> 注意 `decode --format jsonl` 把定点小数写成 JSON 数字，并**保留 PIC 声明的
+> scale**：`PIC S9(7)V99` 的 5 分导出成 `5.00`（不是 `5`，也不是 `0.05`）。
+> 手写 JSON 里 `5` 这种没有 scale 的数字，编码器按字段声明的 scale 对齐
+> （`PIC S9(7)V99` → 2 位小数），所以 `5` 仍被正确写成 `500` 分。
 > 这一点有专门的回归测试（`src/json_roundtrip_test.mbt`）。
 
 `layout` 输出：
@@ -198,8 +206,8 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
-| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错 |
-| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始且不撑大 01 记录 |
+| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度 |
+| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始；记录长度 = **max(所有 01/77 顶层项)** —— 77 本身比 01 长时会把记录撑大（这条以前只写在 `level77_placement_test.mbt` 的注释里） |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |
@@ -359,16 +367,20 @@ src/
   ebcdic.mbt       cp037 编码表与转换
   lexer.mbt        copybook 词法
   parser.mbt       copybook 语法（层级树、PIC 子句）
-  layout.mbt       字节布局计算
+  layout.mbt       字节布局计算（OCCURS 摊平、SYNC 对齐、REDEFINES 叠加）
   hfp.mbt          IBM 十六进制浮点（COMP-1 / COMP-2 主机格式）
   decode.mbt       记录 → 类型化值
   encode.mbt       类型化值 → 记录
+  jsonl.mbt        JSONL 文本 ↔ 行映射（四个旁路键的解析与还原）
   output.mbt       JSONL / 表格 / 布局报告
   fidelity_test.mbt  字节保真回归（同值不同符号字节）
   audit_test.mbt   对抗性审计回归测试
 cmd/copybook/
   main.mbt         CLI
 ```
+
+`jsonl.mbt` 是 `API.md` 第 6 节保留键契约的全部实现依托（`output.mbt` 只负责
+把行渲染成文本），此前结构图漏了它。
 
 详细 API 见 [API.md](API.md)，字节保真的完整说明见 [FIDELITY.md](FIDELITY.md)，
 MoonBit 语法要点见 [MOONBIT-GUIDE.md](MOONBIT-GUIDE.md)。
