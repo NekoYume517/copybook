@@ -15,7 +15,7 @@
 fn nbt_rejects(cb : String, line : String) -> Unit raise {
   let layout = compile_layout(parse_copybook(cb))
   match parse_jsonl_row(layout, line) {
-    Err(e) => assert_true(e.contains("__nibbles"))
+    Err(e) => assert_true(e.to_display().contains("__nibbles"))
     Ok(_) => fail("__nibbles on a non-zoned/packed field must be rejected")
   }
 }

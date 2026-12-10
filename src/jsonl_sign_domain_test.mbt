@@ -19,7 +19,7 @@
 fn sd_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
   let layout = compile_layout(parse_copybook("01  R.\n    05  N  PIC S9(3).\n"))
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())
@@ -69,7 +69,7 @@ test "CB-A3: 非零 pad 落在 zoned 字段必须报错" {
     sd_encode_line(
       "{\"R.N\":123,\"__nibbles\":{\"R.N\":{\"sign\":12,\"pad\":5}}}",
     ),
-    content="Err(__nibbles['R.N'].pad applies only to COMP-3 fields, got 5)",
+    content="Err(invalid JSONL row: __nibbles['R.N'].pad applies only to COMP-3 fields, got 5)",
   )
 }
 

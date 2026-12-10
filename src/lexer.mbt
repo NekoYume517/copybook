@@ -1095,29 +1095,3 @@ fn scan_pic(
 
   (String::from_array(pat).to_upper(), i, pat_col)
 }
-
-///|
-/// 在一组 token 里按序号取 token（越界返回 Eof），便于测试与解析器使用
-pub fn token_at(toks : Array[Token], index : Int32) -> Token {
-  if index < 0 || index >= toks.length() {
-    return { kind: Eof, line: 0, column: 0, }
-  }
-  toks[index]
-}
-
-///|
-/// 把 token 序列压成便于断言的文本形式：`Level(1) Identifier(...) Dot`
-pub fn token_kinds_text(toks : Array[Token]) -> String {
-  let parts : Array[String] = []
-  for t in toks {
-    parts.push(t.kind.describe())
-  }
-  let sb = StringBuilder()
-  for i, p in parts {
-    if i > 0 {
-      sb.write_string(" ")
-    }
-    sb.write_string(p)
-  }
-  sb.to_string()
-}

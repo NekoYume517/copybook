@@ -46,7 +46,7 @@ fn decimal_fidelity_roundtrip(
   }
   let parsed = match parse_jsonl_row(layout, lines[0].to_owned()) {
     Ok(m) => m
-    Err(msg) => return Err("parse_jsonl_row failed: " + msg)
+    Err(msg) => return Err("parse_jsonl_row failed: " + msg.to_display())
   }
   match encode_record(layout, parsed) {
     Ok(b) => Ok(b)

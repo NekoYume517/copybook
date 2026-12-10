@@ -32,7 +32,7 @@ fn fharn_layout() -> RecordLayout raise ParseError {
 fn fharn_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
   let layout = fharn_layout()
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())

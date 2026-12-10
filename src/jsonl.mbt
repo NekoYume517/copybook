@@ -60,11 +60,19 @@ fn field_accepts_nibbles(field : FieldLayout) -> Bool {
 ///   - `null`   → Null（编码时按 0/空格补齐）
 ///   - `true/false` → Bool
 ///   - 数组/对象 → 该字段跳过（不猜含义）
+///
+/// **错误面是 `DecodeError`，不是裸 `String`**（2026-12-10 评审）。此前这里
+/// 返回 `Result[_, String]`，是全库唯一一处用字符串当错误的地方：调用方只能
+/// 拼字符串判断，也拿不到统一的 `to_display`。内部实现仍按「消息文本」组织
+/// （每一处 `Err` 都带具体原因），边界上统一包成 `InvalidJson(detail)`。
 pub fn parse_jsonl_row(
   layout : RecordLayout,
   line : String,
-) -> Result[Map[String, CellValue], String] {
-  parse_jsonl_row_indexed(layout, row_key_index(layout), line)
+) -> Result[Map[String, CellValue], DecodeError] {
+  match parse_jsonl_row_indexed(layout, row_key_index(layout), line) {
+    Ok(m) => Ok(m)
+    Err(detail) => Err(InvalidJson(detail))
+  }
 }
 
 ///|
@@ -83,11 +91,14 @@ pub fn parse_jsonl_row(
 pub fn parse_jsonl_rows(
   layout : RecordLayout,
   lines : Array[String],
-) -> Array[Result[Map[String, CellValue], String]] {
+) -> Array[Result[Map[String, CellValue], DecodeError]] {
   let index = row_key_index(layout)
-  let out : Array[Result[Map[String, CellValue], String]] = []
+  let out : Array[Result[Map[String, CellValue], DecodeError]] = []
   for line in lines {
-    out.push(parse_jsonl_row_indexed(layout, index, line))
+    match parse_jsonl_row_indexed(layout, index, line) {
+      Ok(m) => out.push(Ok(m))
+      Err(detail) => out.push(Err(InvalidJson(detail)))
+    }
   }
   out
 }

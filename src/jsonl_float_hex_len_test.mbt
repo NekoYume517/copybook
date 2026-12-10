@@ -27,7 +27,7 @@ fn fhl_layout() -> RecordLayout raise ParseError {
 fn fhl_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
   let layout = fhl_layout()
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())
@@ -40,7 +40,7 @@ fn fhl_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
 test "CB-A1: __float_hex 空 hex 报错而不是 panic（COMP-2）" {
   inspect(
     fhl_encode_line("{\"R.D\":8,\"__float_hex\":{\"R.D\":\"\"}}"),
-    content="Err(__float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 0)",
+    content="Err(invalid JSONL row: __float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 0)",
   )
 }
 
@@ -48,7 +48,7 @@ test "CB-A1: __float_hex 空 hex 报错而不是 panic（COMP-2）" {
 test "CB-A1: __float_hex 短 hex 报错（COMP-2 收到 4 字节）" {
   inspect(
     fhl_encode_line("{\"R.D\":8,\"__float_hex\":{\"R.D\":\"41800000\"}}"),
-    content="Err(__float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 4)",
+    content="Err(invalid JSONL row: __float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 4)",
   )
 }
 
@@ -58,7 +58,7 @@ test "CB-A1: __float_hex 超 8 字节报错而不是静默截断" {
     fhl_encode_line(
       "{\"R.D\":8,\"__float_hex\":{\"R.D\":\"41800000000000010000000000000000\"}}",
     ),
-    content="Err(__float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 16)",
+    content="Err(invalid JSONL row: __float_hex['R.D'] must be exactly 8 bytes for COMP-2, got 16)",
   )
 }
 
@@ -66,7 +66,7 @@ test "CB-A1: __float_hex 超 8 字节报错而不是静默截断" {
 test "CB-A1: __float_hex 短 hex 报错（COMP-1 收到 2 字节）" {
   inspect(
     fhl_encode_line("{\"R.F\":1.5,\"__float_hex\":{\"R.F\":\"4118\"}}"),
-    content="Err(__float_hex['R.F'] must be exactly 4 bytes for COMP-1, got 2)",
+    content="Err(invalid JSONL row: __float_hex['R.F'] must be exactly 4 bytes for COMP-1, got 2)",
   )
 }
 

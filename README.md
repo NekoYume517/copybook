@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.9`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.10`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -207,7 +207,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
 | `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度 |
-| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取 max（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始；记录长度 = **max(所有 01/77 顶层项)** —— 77 本身比 01 长时会把记录撑大（这条以前只写在 `level77_placement_test.mbt` 的注释里） |
+| 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |

@@ -735,6 +735,36 @@ pub fn render_layout(layout : RecordLayout) -> String {
       "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (scale beyond [-18, 18] or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
     )
   }
+  // **standalone level-77 的说明行**（2026-12-10 评审）：有 01 时 77 不属于
+  // 这条记录（IBM：77 分配在 WORKING-STORAGE），因此不进数据面、也不出现
+  // 在上面的字段表里；但它是用户写在 copybook 里的声明，不能连提都不提。
+  let standalone : Array[String] = []
+  for f in layout.all_fields {
+    if f.level == 77 {
+      let mut decodable = false
+      for g in layout.fields {
+        if g.path == f.path {
+          decodable = true
+        }
+      }
+      if !decodable {
+        standalone.push(f.path)
+      }
+    }
+  }
+  if standalone.length() > 0 {
+    let names = StringBuilder::new()
+    for i = 0; i < standalone.length(); i = i + 1 {
+      if i > 0 {
+        names.write_string(", ")
+      }
+      names.write_string(standalone[i])
+    }
+    sb.write_char('\n')
+    sb.write_string(
+      "NOTE: \{standalone.length()} level-77 item(s) are stand-alone and NOT part of this record: \{names.to_string()}. Record length is decided by the level-01 items; decode / encode neither read nor write these bytes (they stay queryable through RecordLayout::find).\n",
+    )
+  }
   // **ODO 的静态报告口径**（2026-12-04 验收修复）：`layout` 没有数据，只能按
   // 声明上界给出**最大**布局；实际元素数与后续字段偏移由运行时对象值决定。
   // 不说清楚的话，用户会拿这份上界布局去读实际 6 字节的记录（IBM 的

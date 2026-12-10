@@ -256,10 +256,27 @@ pub(all) suberror DecodeError {
   /// 记录的语义是「一份数据文件里所有记录等长」，所以这里显式失败，而不是
   /// 产出一个只能靠再猜才能读回的文件。`(row_index, first_length, this_length)`。
   VariableRecordLength(Int32, Int32, Int32)
+  /// **JSONL 行解析失败**（2026-12-10 评审：错误面收口）。
+  ///
+  /// `parse_jsonl_row` / `parse_jsonl_rows` 此前返回 `Result[_, String]` ——
+  /// 全库唯一一处用裸字符串当错误的地方，调用方没法按类别匹配，也拿不到
+  /// `to_display` 的统一文案。现在包成 `DecodeError`，detail 仍是原来那句
+  /// 具体原因（未知键、旁路键字节数不符、歧义裸名、`invalid JSON` 等）。
+  InvalidJson(String)
 }
 
 ///|
-/// 渲染错误为一行人类可读文本（CLI 与测试用）。
+/// `Show` 与 `to_display` 同源（2026-12-10 评审）。
+///
+/// `parse_jsonl_row` 的错误面从裸 `String` 改成 `DecodeError` 之后，测试与
+/// 调用方的 `.unwrap()` 在失败时要打印这个值，于是需要 `Show`。工具链已把
+/// `derive(Show)` 标成弃用（`deprecated_syntax`），所以手写这一行；实现直接
+/// 复用 `to_display`，避免两套文案漂移。
+pub impl Show for DecodeError with fn output(self, logger) {
+  logger.write_string(self.to_display())
+}
+
+///|
 pub fn DecodeError::to_display(self : DecodeError) -> String {
   match self {
     RecordTooShort(expected, actual) =>
@@ -278,6 +295,7 @@ pub fn DecodeError::to_display(self : DecodeError) -> String {
       "text is not encodable at offset \{offset}: \{detail}"
     VariableRecordLength(row, first_length, this_length) =>
       "record \{row} is \{this_length} bytes but record 0 is \{first_length}: this tool writes fixed-length record streams only (OCCURS DEPENDING ON made the rows differ; RDW/BDW variable records are not supported)"
+    InvalidJson(detail) => "invalid JSONL row: \{detail}"
   }
 }
 

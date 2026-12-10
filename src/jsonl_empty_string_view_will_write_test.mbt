@@ -34,7 +34,7 @@ fn evw_layout() -> RecordLayout raise ParseError {
 ///|
 fn evw_encode(layout : RecordLayout, line : String) -> Result[Bytes, String] {
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())

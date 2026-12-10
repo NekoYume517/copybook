@@ -129,7 +129,7 @@ test "复审: __nibbles 条目里的未知子键必须报错而非静默丢符�
     parse_jsonl_row(
       layout, "{\"R.N\":12,\"__nibbles\":{\"R.N\":{\"sgin\":15}}}",
     ) {
-    Err(e) => assert_true(e.contains("unknown key"))
+    Err(e) => assert_true(e.to_display().contains("unknown key"))
     Ok(_) => fail("misspelled subkey must be rejected")
   }
 }

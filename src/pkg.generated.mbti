@@ -66,9 +66,9 @@ pub fn parse_copybook_renames(StringView) -> Array[RenamesEntry] raise ParseErro
 
 pub fn parse_copybook_with_extras(StringView) -> (Array[FieldSpec], Array[ConditionName], Array[RenamesEntry]) raise ParseError
 
-pub fn parse_jsonl_row(RecordLayout, String) -> Result[Map[String, CellValue], String]
+pub fn parse_jsonl_row(RecordLayout, String) -> Result[Map[String, CellValue], DecodeError]
 
-pub fn parse_jsonl_rows(RecordLayout, Array[String]) -> Array[Result[Map[String, CellValue], String]]
+pub fn parse_jsonl_rows(RecordLayout, Array[String]) -> Array[Result[Map[String, CellValue], DecodeError]]
 
 pub fn parse_pic_clause(String, Int32, Int32) -> PicClause raise ParseError
 
@@ -83,10 +83,6 @@ pub fn render_layout(RecordLayout) -> String
 pub fn render_table(RecordLayout, Array[Map[String, CellValue]]) -> String
 
 pub fn roundtrip_check(RecordLayout, BytesView) -> Result[Int32?, DecodeError]
-
-pub fn token_at(Array[Token], Int32) -> Token
-
-pub fn token_kinds_text(Array[Token]) -> String
 
 pub fn tokenize(StringView) -> Array[Token] raise ParseError
 
@@ -106,8 +102,10 @@ pub(all) suberror DecodeError {
   InvalidBypass(String)
   TextNotEncodable(Int32, String)
   VariableRecordLength(Int32, Int32, Int32)
+  InvalidJson(String)
 }
 pub fn DecodeError::to_display(Self) -> String
+pub impl Show for DecodeError
 
 pub(all) suberror ParseError {
   LexError(Int32, Int32, String)

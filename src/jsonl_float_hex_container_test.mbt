@@ -7,7 +7,7 @@ test "__float_hex rejects a non-object container instead of discarding byte iden
   for bad in ["[]", "null", "\"4180000000000001\"", "1", "true"] {
     let line = "{\"R.D\":8,\"__float_hex\":\{bad}}"
     match parse_jsonl_row(layout, line) {
-      Err(e) => assert_true(e.contains("__float_hex"))
+      Err(e) => assert_true(e.to_display().contains("__float_hex"))
       Ok(_) => fail("non-object __float_hex must be rejected: \{bad}")
     }
   }

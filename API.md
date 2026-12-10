@@ -299,7 +299,13 @@ pub(all) enum DecodeError {
   EncodeFailed(detail : String)            // 追加（CB-19）：自检的编码阶段失败
   InvalidBypass(detail : String)           // 追加（CB-A2）：旁路键字节数与空洞几何不符
   TextNotEncodable(offset : Int, detail : String)  // 追加（C5）：文本值含 decode 会拒收的码点
+  VariableRecordLength(row : Int32, first : Int32, this_length : Int32)
+                                           // 追加（0.1.9）：批量 encode 的各行 ODO 长度不一致
+  InvalidJson(detail : String)             // 追加（0.1.10）：JSONL 行解析失败（见第 6 节）
 } derive(Debug)
+
+/// `Show` 手写实现，正文与 `to_display` 相同（`derive(Show)` 已被工具链标为弃用）
+pub impl Show for DecodeError
 
 /// 解码一条记录为 Map[字段路径, 值]
 pub fn decode_record(layout : RecordLayout, record : BytesView) -> Result[Map[String, CellValue], DecodeError]
@@ -405,6 +411,18 @@ JSON 字面量**，按 IEEE 754 文本约定输出带引号字符串 `"Infinity"
 
 **保留键（`__` 前缀）**：JSONL 行里的这些键不是字段，而是字节保真的旁路
 信息；`parse_jsonl_row` 还原它们，`encode_record` 消费它们。
+
+**解析入口的错误面是 `DecodeError`**（0.1.10 起；此前是裸 `String`）：
+
+```moonbit
+pub fn parse_jsonl_row(layout : RecordLayout, line : String) -> Result[Map[String, CellValue], DecodeError]
+pub fn parse_jsonl_rows(layout : RecordLayout, lines : Array[String]) -> Array[Result[Map[String, CellValue], DecodeError]]
+```
+
+具体原因包在 `DecodeError::InvalidJson(detail)` 里，`to_display()` 给出
+`invalid JSONL row: <detail>`。这样调用方能按类别匹配（`InvalidJson` vs
+解码/编码错误），不必和字符串比 `<`；CLI 的 `encode: line N:` 前缀仍在，
+两者拼起来就是 `encode: line 3: invalid JSONL row: __nibbles must be an object …`。
 
 | 键 | 含义 | 何时写出 |
 |---|---|---|
@@ -522,8 +540,12 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 **SYNC 另计**（2026-12-04 实现 IBM 对齐后新增的输出，此前契约没跟上）：布局里
 有 `SYNC`/`SYNCHRONIZED` 项时，再追加「空行 + 一行 `NOTE:`（说明 slack 字节的
 来源与归属）」，并在受影响的字段行加 `[SYNC: aligned to <m>]` 标注。所以带 SYNC
-且带洞的布局实测是 `2 + 1 + fields + 2 + 2` 行。`NOTE:` 只出现一次，与
-`HOLES:` 是否出现无关。
+且带洞的布局实测是 `2 + 1 + fields + 2 + 2` 行。`NOTE:` 只出现一次，与`HOLES:` 是否出现无关。
+
+**standalone level-77 另计**（0.1.10）：有 level-01 时，77 不属于这条记录，
+因此不出现在字段表里；为了让「用户写的声明」不凭空消失，报告再追加
+「空行 + 一行 `NOTE:`」列出这些 77 的路径（`RecordLayout::find` 仍可查到它们）。
+所以带 77 的布局是 `2 + 1 + fields + 2` 行，叠加 SYNC / HOLES 时再各加 2 行。
 
 **`HOLES:` 是新增的对外输出**（不是「补上一直缺的」）——它回答一个此前
 四个子命令都没有回答的问题：「这份布局有几段没有字段承载、只能靠旁路键

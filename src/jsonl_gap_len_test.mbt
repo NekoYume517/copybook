@@ -18,7 +18,7 @@ fn gl_encode(
 ) -> Result[Bytes, String] raise ParseError {
   let layout = compile_layout(parse_copybook(cb))
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())

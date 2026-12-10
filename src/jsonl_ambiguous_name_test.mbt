@@ -67,9 +67,9 @@ test "C9: a bare name matching two different fields is an ambiguity error" {
   let layout = c9_dup_leaf()
   match parse_jsonl_row(layout, "{\"A\":5}") {
     Err(e) => {
-      assert_true(e.contains("ambiguous"))
-      assert_true(e.contains("R.G1.A"))
-      assert_true(e.contains("R.G2.A"))
+      assert_true(e.to_display().contains("ambiguous"))
+      assert_true(e.to_display().contains("R.G1.A"))
+      assert_true(e.to_display().contains("R.G2.A"))
     }
     Ok(row) =>
       fail(
@@ -101,7 +101,7 @@ test "C9: ambiguous bare names in __nibbles are rejected, not first-come-first-s
   let layout = c9_dup_packed()
   // 旧行为：先到的 R.G1.N 拿走这条旁路，R.G2.N 的符号声明被无声丢弃。
   match parse_jsonl_row(layout, "{\"__nibbles\":{\"N\":{\"sign\":12}}}") {
-    Err(e) => assert_true(e.contains("ambiguous"))
+    Err(e) => assert_true(e.to_display().contains("ambiguous"))
     Ok(_) => fail("ambiguous __nibbles key must be rejected")
   }
   // 单命中仍然照写（两个字段各自用完整路径时互不干扰）
@@ -119,7 +119,7 @@ test "C9: ambiguous bare names in __float_hex are rejected too" {
   let layout = c9_dup_float()
   match
     parse_jsonl_row(layout, "{\"__float_hex\":{\"F\":\"4180000000000001\"}}") {
-    Err(e) => assert_true(e.contains("ambiguous"))
+    Err(e) => assert_true(e.to_display().contains("ambiguous"))
     Ok(_) => fail("ambiguous __float_hex key must be rejected")
   }
 }

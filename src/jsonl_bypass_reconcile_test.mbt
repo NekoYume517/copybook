@@ -22,7 +22,7 @@ fn bk_encode_line(
 ) -> Result[Bytes, String] raise ParseError {
   let layout = compile_layout(parse_copybook(cb))
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())
@@ -43,7 +43,7 @@ test "CB-A4: __nibbles 指向不存在字段必须报错" {
     bk_encode_line(
       bk_nib_cb, "{\"R.N\":123,\"__nibbles\":{\"R.Q\":{\"sign\":12}}}",
     ),
-    content="Err(__nibbles['R.Q'] does not match any field in this copybook)",
+    content="Err(invalid JSONL row: __nibbles['R.Q'] does not match any field in this copybook)",
   )
 }
 
@@ -53,7 +53,7 @@ test "CB-A4: __float_hex 指向不存在字段必须报错" {
     bk_encode_line(
       bk_float_cb, "{\"R.D\":8,\"__float_hex\":{\"R.X\":\"4180000000000001\"}}",
     ),
-    content="Err(__float_hex['R.X'] does not match any COMP-1/COMP-2 field in this copybook)",
+    content="Err(invalid JSONL row: __float_hex['R.X'] does not match any COMP-1/COMP-2 field in this copybook)",
   )
 }
 

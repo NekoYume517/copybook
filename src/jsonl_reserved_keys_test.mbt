@@ -33,7 +33,7 @@ test "C3: a misspelled reserved key is rejected instead of silently dropped" {
     parse_jsonl_row(
       layout, "{\"R.N\":123,\"__nibble\":{\"R.N\":{\"sign\":13}}}",
     ) {
-    Err(e) => assert_true(e.contains("__nibble"))
+    Err(e) => assert_true(e.to_display().contains("__nibble"))
     Ok(_) => fail("a misspelled reserved key must be rejected")
   }
 }
@@ -59,7 +59,7 @@ test "C3: __record_bytes is not a JSONL key" {
   // 写进 JSONL 说明行被手改坏了，必须报错而不是当未知字段放过。
   let layout = c3_filler_layout()
   match parse_jsonl_row(layout, "{\"__record_bytes\":\"c1c2\"}") {
-    Err(e) => assert_true(e.contains("__record_bytes"))
+    Err(e) => assert_true(e.to_display().contains("__record_bytes"))
     Ok(_) => fail("__record_bytes must not be accepted from JSONL")
   }
 }

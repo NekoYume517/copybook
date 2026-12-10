@@ -39,8 +39,8 @@ test "NEW-5: 已知字段收到对象时报错，不静默跳过" {
   match r {
     Ok(_) => fail("object value for a known field must be rejected")
     Err(msg) => {
-      assert_true(msg.contains("R.B"))
-      assert_true(msg.contains("an object"))
+      assert_true(msg.to_display().contains("R.B"))
+      assert_true(msg.to_display().contains("an object"))
     }
   }
 }
@@ -51,7 +51,7 @@ test "NEW-5: 已知字段收到数组时报错" {
   let line = "{\"R.A\":[1,2]}"
   match parse_jsonl_row(layout, line) {
     Ok(_) => fail("array value for a known field must be rejected")
-    Err(msg) => assert_true(msg.contains("an array"))
+    Err(msg) => assert_true(msg.to_display().contains("an array"))
   }
 }
 
@@ -77,7 +77,7 @@ test "NEW-6: __filler_hex 奇数长度报错，不再静默写 0x40" {
   let r = parse_jsonl_row(layout, "{\"__filler_hex\":\"e\"}")
   match r {
     Ok(_) => fail("odd-length __filler_hex must be rejected")
-    Err(msg) => assert_true(msg.contains("__filler_hex"))
+    Err(msg) => assert_true(msg.to_display().contains("__filler_hex"))
   }
 }
 
@@ -87,7 +87,7 @@ test "NEW-6: __filler_hex 含非十六进制字符报错" {
   let r = parse_jsonl_row(layout, "{\"__filler_hex\":\"zz\"}")
   match r {
     Ok(_) => fail("non-hex __filler_hex must be rejected")
-    Err(msg) => assert_true(msg.contains("__filler_hex"))
+    Err(msg) => assert_true(msg.to_display().contains("__filler_hex"))
   }
 }
 
@@ -97,7 +97,7 @@ test "NEW-6: __tail_hex 损坏同样报错" {
   let r = parse_jsonl_row(layout, "{\"__tail_hex\":\"abc\"}")
   match r {
     Ok(_) => fail("odd-length __tail_hex must be rejected")
-    Err(msg) => assert_true(msg.contains("__tail_hex"))
+    Err(msg) => assert_true(msg.to_display().contains("__tail_hex"))
   }
 }
 

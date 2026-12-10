@@ -91,7 +91,7 @@ test "ODO: runtime count 2 makes TAIL follow the actual table (TAIL@4, record 6)
   let jsonl = render_jsonl(layout, [row])
   let parsed = match parse_jsonl_row(layout, jsonl) {
     Ok(p) => p
-    Err(e) => fail("ODO JSONL row must parse: " + e)
+    Err(e) => fail("ODO JSONL row must parse: " + e.to_display())
   }
   match encode_record(layout, parsed) {
     Ok(b) => assert_eq(b, rec)

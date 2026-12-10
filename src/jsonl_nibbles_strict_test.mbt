@@ -29,7 +29,7 @@ fn cb3_layout() -> RecordLayout raise ParseError {
 fn cb3_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
   let layout = cb3_layout()
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())
@@ -42,7 +42,7 @@ fn cb3_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
 test "NEW-6b: __nibbles 整键非对象必须报错" {
   inspect(
     cb3_encode_line("{\"R.N\":1,\"__nibbles\":\"x\"}"),
-    content="Err(__nibbles must be an object of {field: {sign?, pad?}}, got a string)",
+    content="Err(invalid JSONL row: __nibbles must be an object of {field: {sign?, pad?}}, got a string)",
   )
 }
 
@@ -50,7 +50,7 @@ test "NEW-6b: __nibbles 整键非对象必须报错" {
 test "NEW-6b: __nibbles 条目非对象必须报错" {
   inspect(
     cb3_encode_line("{\"R.N\":1,\"__nibbles\":{\"R.N\":\"x\"}}"),
-    content="Err(__nibbles['R.N'] must be an object of {sign?, pad?}, got a string)",
+    content="Err(invalid JSONL row: __nibbles['R.N'] must be an object of {sign?, pad?}, got a string)",
   )
 }
 
@@ -59,7 +59,7 @@ test "NEW-6b: __nibbles sign 超 0..15 必须报错" {
   // 256 超出半字节值域；旧实现静默落 encode 默认分支丢符号
   inspect(
     cb3_encode_line("{\"R.N\":1,\"__nibbles\":{\"R.N\":{\"sign\":256}}}"),
-    content="Err(__nibbles['R.N'].sign must be an integer in 0..=15, got 256)",
+    content="Err(invalid JSONL row: __nibbles['R.N'].sign must be an integer in 0..=15, got 256)",
   )
 }
 
@@ -70,7 +70,7 @@ test "NEW-6b: __nibbles sign 非有限大数必须报错" {
     cb3_encode_line(
       "{\"R.N\":1,\"__nibbles\":{\"R.N\":{\"sign\":100000000000000000000}}}",
     ),
-    content="Err(__nibbles['R.N'].sign must be an integer in 0..=15, got 100000000000000000000)",
+    content="Err(invalid JSONL row: __nibbles['R.N'].sign must be an integer in 0..=15, got 100000000000000000000)",
   )
 }
 
@@ -78,6 +78,6 @@ test "NEW-6b: __nibbles sign 非有限大数必须报错" {
 test "NEW-6b: pad 超值域同样报错" {
   inspect(
     cb3_encode_line("{\"R.N\":1,\"__nibbles\":{\"R.N\":{\"pad\":16}}}"),
-    content="Err(__nibbles['R.N'].pad must be an integer in 0..=15, got 16)",
+    content="Err(invalid JSONL row: __nibbles['R.N'].pad must be an integer in 0..=15, got 16)",
   )
 }

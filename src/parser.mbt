@@ -198,6 +198,9 @@ priv struct RawEntry {
   level : Int32
   name : String
   line : Int32
+  /// 层级号 token 的列（1 起始）。诊断定位用：扁平表里原本只有行号，
+  /// 于是「位数上限 / 字符项 SIGN」这类错误一律报 1 列（2026-12-10 评审）。
+  col : Int32
   pic : PicClause?
   redefines : String?
   occurs : Int32
@@ -508,6 +511,7 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
       level: lvl,
       name,
       line: start.line,
+      col: start.column,
       pic: entry.pic,
       redefines: entry.redefines,
       occurs: entry.occurs,
@@ -570,6 +574,7 @@ fn is_numeric_category(c : PicCategory) -> Bool {
 fn check_pic_digit_limit(
   pic : PicClause,
   line : Int32,
+  col : Int32,
 ) -> Unit raise ParseError {
   // **numeric-edited 也有 digit positions 上限**（2026-12-10 修正）：
   // IBM「Numeric-edited items」规定 digit positions 最多 18（ARITH(COMPAT)）
@@ -581,7 +586,7 @@ fn check_pic_digit_limit(
       if pic.storage_digits > 31 {
         raise SyntaxError(
           line,
-          1,
+          col,
           "PIC '\{pic.pic_text}' 有 \{pic.storage_digits} 位数字位，超过 numeric-edited 的上限 31 位（ARITH(EXTEND)）",
         )
       }
@@ -606,7 +611,7 @@ fn check_pic_digit_limit(
       if total > 31 {
         raise SyntaxError(
           line,
-          1,
+          col,
           "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 PACKED-DECIMAL 在 ARITH(EXTEND) 下的上限 31 位",
         )
       }
@@ -614,7 +619,7 @@ fn check_pic_digit_limit(
       if total > 18 {
         raise SyntaxError(
           line,
-          1,
+          col,
           "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 COBOL 上限 18 位（只有 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）",
         )
       }
@@ -793,7 +798,33 @@ fn build_children(
     // 到这里 `final_pic` 已经合并了显式 USAGE 与组级继承，是唯一权威的
     // 最终 shape。`PIC 9(25) COMP-3` 合法；`PIC 9(19)`（Display）仍拒绝。
     match final_pic {
-      Some(pc) => check_pic_digit_limit(pc, e.line)
+      Some(pc) => check_pic_digit_limit(pc, e.line, e.col)
+      None => ()
+    }
+    // **字符类 PIC 不能配数值 USAGE**（2026-12-10 评审：判据上移到解析期）。
+    //
+    // 旧实现在 `pic_byte_length` 里报 `PIC X/A cannot use numeric USAGE (...)`，
+    // 那条消息里**没有字段名、没有行号、没有列号**：一百个字段的 copybook 里
+    // 只能二分寻找；组级继承的形态（`05 G USAGE COMP-3.` + `10 A PIC X(2).`）
+    // 连 PIC 文本都看不出来。这里 `final_pic` 已经把显式 USAGE 与组级继承
+    // 合并完，`e.name` / `e.line` / `e.col` 又都在手上，是唯一能定位的位置。
+    //
+    // `layout.mbt` 的同名守卫保留：手建 `PicClause`（公开 API）不走这里。
+    match final_pic {
+      Some(pc) =>
+        match pc.category {
+          Alphabetic | Alphanumeric | National =>
+            match pc.usage {
+              Display => ()
+              u =>
+                raise SyntaxError(
+                  e.line,
+                  e.col,
+                  "基本项 '\{e.name}' 的 PIC '\{pc.pic_text}' 不能配 USAGE \{u.name()}：字符类 PIC（X / A / N）没有数字位，字节宽度只由字符数决定，数值 USAGE（COMP / COMP-3 / COMP-1 / COMP-2 / COMP-5）在这里没有意义。组级 USAGE 继承到字符项也算（IBM 规则）",
+                )
+            }
+          _ => ()
+        }
       None => ()
     }
     out.push({
@@ -843,6 +874,28 @@ priv struct EntryClauses {
 }
 
 ///|
+/// 同一数据项上重复出现的子句（2026-12-10 评审）。
+///
+/// 旧实现让后者原地覆盖前者，exit 0、stderr 零字节：
+/// `05 A PIC 9(3) PIC X(5).` 的 `PIC 9(3)` 凭空消失，`A` 变成 5 字节，
+/// **其后每个字段的偏移整体后移**（同一形态见 OCCURS / SIGN / USAGE /
+/// REDEFINES / VALUE）。COBOL 句法里每个子句至多出现一次，重复即语法错误，
+/// 所以这里显式拒绝，并指出首次声明的行以便定位。
+fn reject_duplicate_clause(
+  name : String,
+  clause : String,
+  line : Int32,
+  col : Int32,
+  first_line : Int32,
+) -> Unit raise ParseError {
+  raise SyntaxError(
+    line,
+    col,
+    "数据项 '\{name}' 有重复的 \{clause} 子句（第 \{first_line} 行已声明）：同一个数据项上每个子句只允许出现一次；静默采用后者会让前一份声明凭空消失，其后所有字段的偏移整体错位",
+  )
+}
+
+///|
 /// 解析级别号与名字之后的全部子句，直到句点。
 fn parse_entry_clauses(
   p : ParserState,
@@ -866,6 +919,16 @@ fn parse_entry_clauses(
   // PIC 子句所在行（CB-B12 的报错定位用）。parse_entry_clauses 没有行号
   // 参数，这里就地记下唯一需要的那个位置。
   let mut pic_line = 0
+  // PIC 模式串的列号（2026-12-10 评审）：旧实现只存行号，编辑型 / 位数上限
+  // 这两条报错因此一律写 1 列，而同一份文件里 `parse_pic_clause` 报的是真列号
+  // —— 同一类错误两个精度。
+  let mut pic_col = 0
+  // 各子句首次出现的行，用于「重复子句」的定位（2026-12-10 评审）。
+  let mut usage_line = 0
+  let mut sign_line = 0
+  let mut occurs_line = 0
+  let mut redefines_line = 0
+  let mut value_line = 0
   // 本项**自己写了** SIGN 子句（CB-B6）：组级 SIGN 只在叶子未声明时继承。
   // 必须独立记标志 —— `sign_leading = false`（TRAILING）与「没写」同值。
   let mut sign_declared = false
@@ -883,6 +946,11 @@ fn parse_entry_clauses(
 
     // ---- PIC / PICTURE ----
     if p.at_keyword("PIC") {
+      match pic {
+        Some(_) =>
+          reject_duplicate_clause(name, "PIC", tok.line, tok.column, pic_line)
+        None => ()
+      }
       let _ = p.advance()
       let (text, text_tok) = match p.peek().kind {
         PicString(s) => (s, p.advance())
@@ -897,11 +965,24 @@ fn parse_entry_clauses(
       }
       pic = Some(parse_pic_clause(text, text_tok.line, text_tok.column))
       pic_line = text_tok.line
+      pic_col = text_tok.column
       continue
     }
 
     // ---- USAGE [IS] ... ----
     if p.at_keyword("USAGE") {
+      match explicit_usage {
+        Some(_) =>
+          reject_duplicate_clause(
+            name,
+            "USAGE",
+            tok.line,
+            tok.column,
+            usage_line,
+          )
+        None => ()
+      }
+      usage_line = tok.line
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       explicit_usage = Some(parse_usage_word(p))
@@ -913,6 +994,18 @@ fn parse_entry_clauses(
       Keyword(w) =>
         match usage_from_word(w) {
           Some(u) => {
+            match explicit_usage {
+              Some(_) =>
+                reject_duplicate_clause(
+                  name,
+                  "USAGE",
+                  tok.line,
+                  tok.column,
+                  usage_line,
+                )
+              None => ()
+            }
+            usage_line = tok.line
             let _ = p.advance()
             explicit_usage = Some(u)
             continue
@@ -933,6 +1026,10 @@ fn parse_entry_clauses(
     // 关键字 —— 一份完全合法的 copybook 直接解析失败（误报）。
     // 两个子句各自最多出现一次，剩下的 `SEPARATE` 仍由下面的独立分支接住。
     if p.at_keyword("SIGN") {
+      if sign_declared {
+        reject_duplicate_clause(name, "SIGN", tok.line, tok.column, sign_line)
+      }
+      sign_line = tok.line
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       // 叶子自己写了 SIGN：这决定组级 SIGN 能否被继承（CB-B6）。
@@ -971,6 +1068,10 @@ fn parse_entry_clauses(
     }
     // 单独的 SEPARATE（SIGN IS 被省略的写法）
     if p.at_keyword("SEPARATE") {
+      if sign_declared {
+        reject_duplicate_clause(name, "SIGN", tok.line, tok.column, sign_line)
+      }
+      sign_line = tok.line
       let _ = p.advance()
       sign_declared = true
       sign_separate = true
@@ -981,6 +1082,18 @@ fn parse_entry_clauses(
 
     // ---- REDEFINES ----
     if p.at_keyword("REDEFINES") {
+      match redefines {
+        Some(_) =>
+          reject_duplicate_clause(
+            name,
+            "REDEFINES",
+            tok.line,
+            tok.column,
+            redefines_line,
+          )
+        None => ()
+      }
+      redefines_line = tok.line
       let _ = p.advance()
       redefines = Some(expect_ident(p, "REDEFINES 缺少目标字段名"))
       continue
@@ -988,6 +1101,16 @@ fn parse_entry_clauses(
 
     // ---- OCCURS n [TO m] TIMES [DEPENDING ON x] ----
     if p.at_keyword("OCCURS") {
+      if saw_occurs {
+        reject_duplicate_clause(
+          name,
+          "OCCURS",
+          tok.line,
+          tok.column,
+          occurs_line,
+        )
+      }
+      occurs_line = tok.line
       let occ_tok = p.advance()
       saw_occurs = true
       let first = expect_number(p, "OCCURS")
@@ -1044,6 +1167,18 @@ fn parse_entry_clauses(
 
     // ---- VALUE [IS] literal ----
     if p.at_keyword("VALUE") || p.at_keyword("VALUES") {
+      match value_literal {
+        Some(_) =>
+          reject_duplicate_clause(
+            name,
+            "VALUE",
+            tok.line,
+            tok.column,
+            value_line,
+          )
+        None => ()
+      }
+      value_line = tok.line
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       value_literal = Some(parse_value_literal(p))
@@ -1154,7 +1289,7 @@ fn parse_entry_clauses(
           if sign_separate {
             raise SyntaxError(
               pic_line,
-              1,
+              pic_col,
               "编辑型 PIC '\{pc.pic_text}' 不允许 SIGN ... SEPARATE：edited item 的符号位置由模式串自身表达（+ / - / CR / DB / S），不能再叠加独立的符号字节（IBM 规则）",
             )
           }
@@ -1188,7 +1323,7 @@ fn parse_entry_clauses(
           if sign_declared {
             raise SyntaxError(
               pic_line,
-              1,
+              pic_col,
               "字符项 PIC '\{pc.pic_text}' 不允许 SIGN 子句：SIGN 只能用于数值项（zoned 的符号覆盖末位区号，SIGN ... SEPARATE 独占一个符号字节）；字符项没有任何符号位置（IBM 规则）",
             )
           }
@@ -1209,7 +1344,7 @@ fn parse_entry_clauses(
         usage_same(u, Display) {
         raise SyntaxError(
           pic_line,
-          1,
+          pic_col,
           "无符号数值项 PIC '\{pc.pic_text}' 不允许 SIGN 子句：SIGN 只能用于 PICTURE 含 S 的有符号项；无符号项写 SIGN 要么凭空加一个符号字节（SIGN ... SEPARATE），要么静默丢弃声明（LEADING/TRAILING）。请改成 S\{pc.pic_text} 或去掉 SIGN（IBM 规则）",
         )
       }

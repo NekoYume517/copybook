@@ -190,3 +190,51 @@ expected 0..9` 会指向偏移 0 —— 让人以为是数据坏了，不是构�
 假设。凡是「我们有意不实现 X」的条目，都要同时写「X 的权威判据是什么、
 用它测会得到什么数」。
 
+
+---
+
+## 2026-12-10 第三轮：三条「静默面」的判据
+
+这一轮不对应新的功能，只把三处「代码里没写出来的规矩」显式化。每条的判据
+都是**外部**的（COBOL 句法 / IBM 存储模型 / 错误面一致性），不是自洽检查。
+
+### P-4 同一数据项上每个子句至多出现一次
+
+**陈述**：重复的 `PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`
+在解析期报 `SyntaxError`，消息带首次声明的行。
+
+**为什么需要**：旧实现后者覆盖前者，`exit 0` 且 `stderr` 零字节。被吞掉的
+是**布局**：`PIC 9(3) PIC X(5)` 让 `A` 变 5 字节，其后每个字段偏移整体后移 2，
+下游按错偏移读整条记录。自洽往返（`verify`）在这种错法下照样绿 —— 与 C-7 的
+SYNC 同一形状：错得很稳定。
+
+**判据**：COBOL 的 data description entry 语法里每个子句出现零次或一次。
+
+**锁**：`src/duplicate_clause_test.mbt`（7 条）。
+
+### P-5 level-77 不属于记录
+
+**陈述**：存在 level-01 时，`RecordLayout::byte_length` 等于各 01 的最大值，
+与 77 的长度无关；77 不进 `fields`（不进数据面），但仍在 `all_fields` 里可查，
+`render_layout` 用一行 `NOTE:` 列出。
+
+**为什么需要**：旧实现把 01 与 77 混进同一个高水位取 max。`01` 4 字节 +
+`77 X(200)` 得到 LENGTH 200，于是**这份 copybook 读不了任何 4 字节的真实记录**
+（`record too short: expected 200, got 4`）。这不是精度问题，是可用性问题。
+
+**判据**：IBM 的 level-77 是 stand-alone item，分配在 WORKING-STORAGE，
+从来不参与 FD 的记录布局。
+
+**锁**：`src/level77_record_length_test.mbt`（4 条）、`level77_placement_test.mbt`。
+
+### P-6 JSONL 解析的错误面是 `DecodeError`
+
+**陈述**：`parse_jsonl_row` / `parse_jsonl_rows` 返回
+`Result[_, DecodeError]`，具体原因包在 `InvalidJson(detail)` 里。
+
+**为什么需要**：此前是全库唯一一处 `Result[_, String]`。调用方无法按类别匹配，
+也拿不到统一 `to_display`；而 CLI 的其他错误都走 `DecodeError`，同一条命令的
+两个失败源在文案与类型上分家。
+
+**锁**：`src/jsonl_strictness_test.mbt` 等 30+ 条断言（已改为
+`e.to_display().contains(...)`）。

@@ -41,7 +41,7 @@ fn esnv_layout(mode : FloatMode) -> RecordLayout raise ParseError {
 fn esnv_encode_line(line : String) -> Result[Bytes, String] raise ParseError {
   let layout = esnv_layout(FloatMode::Hfp)
   match parse_jsonl_row(layout, line) {
-    Err(e) => Err(e)
+    Err(e) => Err(e.to_display())
     Ok(row) =>
       match encode_record(layout, row) {
         Err(e) => Err(e.to_display())

@@ -52,8 +52,8 @@ test "CB-33: a typo'd OCCURS key is rejected instead of silently dropped" {
   match parse_jsonl_row(layout, "{\"T.G(1).A\":\"AB\",\"T.G(2).A\":\"CD\"}") {
     Ok(_) => fail("an unrecognised key must not be accepted silently")
     Err(e) => {
-      assert_true(e.contains("T.G(1).A"))
-      assert_true(e.contains("OCCURS"))
+      assert_true(e.to_display().contains("T.G(1).A"))
+      assert_true(e.to_display().contains("OCCURS"))
     }
   }
 }
@@ -83,7 +83,7 @@ test "CB-33: reserved __ keys are still validated by their own rules" {
   }
   match parse_jsonl_row(layout, "{\"R.A\":5,\"__nibble\":{}}") {
     Ok(_) => fail("unknown reserved key must still be rejected")
-    Err(e) => assert_true(e.contains("__nibble"))
+    Err(e) => assert_true(e.to_display().contains("__nibble"))
   }
 }
 
@@ -98,8 +98,8 @@ test "CB-33: a bare name that is ambiguous is still reported as ambiguous" {
   match parse_jsonl_row(layout, "{\"A\":\"X\"}") {
     Ok(_) => fail("ambiguous bare name must be rejected")
     Err(e) => {
-      assert_true(e.contains("ambiguous"))
-      assert_true(e.contains("R.G1.A"))
+      assert_true(e.to_display().contains("ambiguous"))
+      assert_true(e.to_display().contains("R.G1.A"))
     }
   }
 }

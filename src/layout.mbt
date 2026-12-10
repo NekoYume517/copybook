@@ -1345,10 +1345,33 @@ fn compile_layout_with_counts(
     max_end: 0L,
   }
   let mut record_name = ""
-  let mut record_len : Int64 = 0L
+  // **记录长度只由「主项」决定，77 不参与**（2026-12-10 评审）。
+  //
+  // IBM 的 level-77 是 stand-alone item，分配在 WORKING-STORAGE，从不属于文件
+  // 记录；它出现在本实现的布局里只是为了支持「只写 77 的 copybook」。旧实现
+  // 把 01 与 77 混在同一个高水位里取 max，于是
+  //
+  //     01 R. 05 A PIC X(4). 77 WS-FLAG PIC X(200).
+  //
+  // 报 `LENGTH: 200`，真实 4 字节记录被 `decode` 拒收（expected 200, got 4）：
+  // 只要 copybook 里带一个比记录长的 77 常量，这份 copybook 就读不了任何真实
+  // 数据。现在：有主项（level-01，或没有 01 时的任一非 77 顶层项）时记录长度
+  // 只由主项决定；全 77 copybook 才用 77 的最大值。
+  let mut record_len_primary : Int64 = 0L
+  let mut record_len_77 : Int64 = 0L
+  let mut saw_primary = false
+  let mut name_77 = ""
+  // 有主项时，77 只是**可查询的独立项**，不进数据面（见下）。
+  let has_primary = specs.any(fn(s) { s.level != 77 })
   for spec in specs {
-    if record_name == "" {
-      record_name = spec.name
+    let is_77 = spec.level == 77
+    if !is_77 {
+      if !saw_primary {
+        record_name = spec.name
+        saw_primary = true
+      }
+    } else if name_77 == "" {
+      name_77 = spec.name
     }
     // **多个 01 是隐式重定义**（D4，2026-12-04 验收修复；IBM「REDEFINES
     // clause」：「When more than one level-01 entry is written subordinate to
@@ -1359,20 +1382,43 @@ fn compile_layout_with_counts(
     // 的所有字段与记录长度都错。
     //
     // **level-77 同起点**（2026-12-10 修正）：77 是独立项，与 01 不属于同一条
-    // 记录的存储，也从 0 开始，且不撑大 01 记录（除非它本身更长）。这样 77
-    // 的偏移与「写在 01 之前还是之后」无关。
-    if spec.level == 1 || spec.level == 77 {
+    // 记录的存储，也从 0 开始。这样 77 的偏移与「写在 01 之前还是之后」无关。
+    if spec.level == 1 || is_77 {
       b.cursor = 0
+      // 高水位也要按顶层项重置：`max_end` 是「视图末端」的全局高水位，
+      // 不重置就不会有「本项自己的长度」这个概念——77 比 01 长时会把它的
+      // 长度带进 01 的那一份（这正是那条缺陷的第二条泄露路径）。
+      b.max_end = 0
     }
+    let leaf_mark = b.leaves.length()
     let _ = compile_field(b, spec, "", groups, 0, false)
+    // **77 不进数据面**（2026-12-10 评审）：它是 WORKING-STORAGE 的独立项，
+    // 不属于文件记录。留着它会让 decode/encode 把 77 的字节当成记录的一部分
+    // （`field 'WS-FLAG' out of bounds` 就是这么来的），也让「记录长度只由
+    // 01 决定」在数据面上自相矛盾。它仍在 `all_fields` 里：`layout` 报告、
+    // `RecordLayout::find` 都看得见（报告另有 NOTE 说明它不属于记录）。
+    if is_77 && has_primary {
+      while b.leaves.length() > leaf_mark {
+        let _ = b.leaves.pop()
+      }
+    }
     let end = if b.cursor.to_int64() > b.max_end {
       b.cursor.to_int64()
     } else {
       b.max_end
     }
-    if end > record_len {
-      record_len = end
+    if is_77 {
+      if end > record_len_77 {
+        record_len_77 = end
+      }
+    } else if end > record_len_primary {
+      record_len_primary = end
     }
+  }
+  let record_len = if saw_primary { record_len_primary } else { record_len_77 }
+  // 没有主项（全 77 copybook）时，报告名取第一个 77 的名字。
+  if record_name == "" {
+    record_name = name_77
   }
   // 叶子按偏移排序（稳定：同偏移保持定义顺序，便于 REDEFINES 可预测）
   let leaves = b.leaves

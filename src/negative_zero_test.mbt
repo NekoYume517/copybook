@@ -61,7 +61,7 @@ fn negzero_jsonl_roundtrip(layout : RecordLayout, rec : Bytes) -> Bytes raise {
   let line = lines[0].to_owned()
   let parsed = match parse_jsonl_row(layout, line) {
     Ok(m) => m
-    Err(msg) => fail("parse_jsonl_row failed: " + msg)
+    Err(msg) => fail("parse_jsonl_row failed: " + msg.to_display())
   }
   match encode_record(layout, parsed) {
     Ok(b) => b

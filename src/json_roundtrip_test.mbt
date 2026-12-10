@@ -31,7 +31,7 @@ fn json_roundtrip(
   let line = lines[0].to_owned()
   let parsed = match parse_jsonl_row(layout, line) {
     Ok(m) => m
-    Err(msg) => return Err("parse_jsonl_row failed: " + msg)
+    Err(msg) => return Err("parse_jsonl_row failed: " + msg.to_display())
   }
   match encode_record(layout, parsed) {
     Ok(b) => Ok(b)
