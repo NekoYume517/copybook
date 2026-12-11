@@ -396,6 +396,19 @@ pub(all) suberror DecodeError {
   InvalidNumeric(Int32, String)
   /// 文本字段出现不可打印的 EBCDIC 字节
   InvalidEbcdic(Int32, Int32)
+  /// **NATIONAL（UTF-16BE）文本字段的非法字节形态**（2026-12-12 评审）。
+  ///
+  /// NATIONAL 和 `PIC X/A` 是两条不同的解码路径：`PIC X/A` 用
+  /// `ebcdic_is_printable` 逐字节校验（`InvalidEbcdic`），NATIONAL 校验的是
+  /// UTF-16BE 的**码元结构**（奇数字节、孤立/错序代理对、码元容量）。
+  /// 旧实现把这类错误塞进 `InvalidNumeric`，于是 CLI 把一个根本没有数字的
+  /// `PIC N` 字段报成 `invalid numeric at offset N: truncated UTF-16BE surrogate
+  /// pair` —— 类别和文案都把排查方向指错（去看数值半字节，而问题在代理对）。
+  /// 现在 NATIONAL 有独立类别，文案是 `invalid national text at offset N: …`。
+  ///
+  /// 追加变体（与 `RecordRemainder` / `EncodeFailed` / `TextNotEncodable` 同类），
+  /// 不属于签名变更。`(offset, detail)`。
+  InvalidNational(Int32, String)
   /// 字段区间越界（防御性检查，正常 layout 不会触发）
   FieldOutOfBounds(String, Int32, Int32)
   /// `roundtrip_check` 的**编码阶段**失败（CB-19）。
@@ -472,6 +485,8 @@ pub fn DecodeError::to_display(self : DecodeError) -> String {
       "invalid numeric at offset \{offset}: \{detail}"
     InvalidEbcdic(offset, byte) =>
       "invalid EBCDIC byte 0x\{hex2(byte)} at offset \{offset}"
+    InvalidNational(offset, detail) =>
+      "invalid national text at offset \{offset}: \{detail}"
     FieldOutOfBounds(field, offset, length) =>
       "field '\{field}' out of bounds: offset \{offset}, length \{length}"
     EncodeFailed(detail) => "encode failed after a successful decode: \{detail}"
@@ -1183,7 +1198,7 @@ fn decode_field(
   match pic.category {
     National => {
       if length % 2 != 0 {
-        return Err(InvalidNumeric(offset, "NATIONAL byte length must be even"))
+        return Err(InvalidNational(offset, "NATIONAL byte length must be even"))
       }
       let out = StringBuilder()
       let mut i = 0
@@ -1192,13 +1207,13 @@ fn decode_field(
         if unit >= 0xD800 && unit <= 0xDBFF {
           if i + 3 >= length {
             return Err(
-              InvalidNumeric(offset + i, "truncated UTF-16BE surrogate pair"),
+              InvalidNational(offset + i, "truncated UTF-16BE surrogate pair"),
             )
           }
           let low = (bytes[i + 2].to_int() << 8) | bytes[i + 3].to_int()
           if low < 0xDC00 || low > 0xDFFF {
             return Err(
-              InvalidNumeric(offset + i, "invalid UTF-16BE surrogate pair"),
+              InvalidNational(offset + i, "invalid UTF-16BE surrogate pair"),
             )
           }
           let scalar = 0x10000 + ((unit - 0xD800) << 10) + low - 0xDC00
@@ -1206,7 +1221,7 @@ fn decode_field(
           i = i + 4
         } else if unit >= 0xDC00 && unit <= 0xDFFF {
           return Err(
-            InvalidNumeric(offset + i, "unpaired UTF-16BE low surrogate"),
+            InvalidNational(offset + i, "unpaired UTF-16BE low surrogate"),
           )
         } else {
           out.write_char(unit.unsafe_to_char())

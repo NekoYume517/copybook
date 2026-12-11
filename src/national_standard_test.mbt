@@ -39,7 +39,15 @@ test "IBM NATIONAL: malformed surrogate sequences report the byte offset" {
   )
   for bytes in [b"\xC1\xDC\x00\x00\x20", b"\xC1\xD8\x00\x00\x41"] {
     match decode_record(layout, bytes) {
-      Err(InvalidNumeric(offset, _)) => assert_eq(offset, 1)
+      Err(e) => {
+        // 2026-12-12 评审：NATIONAL 的码元结构错误有独立类别，不再是
+        // "invalid numeric"（那会把一个没有数字的字段指到数值排查方向）。
+        match e {
+          InvalidNational(offset, _) => assert_eq(offset, 1)
+          _ => assert_true(false)
+        }
+        assert_true(e.to_display().contains("invalid national text"))
+      }
       _ => assert_true(false)
     }
   }

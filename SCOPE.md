@@ -7,7 +7,7 @@
 > **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
 > 逐字节往返（`verify` 硬锁定）。
 >
-> 版本锚点：`0.1.11`（2026-12-11 复审修订）。
+> 版本锚点：`0.1.12`（2026-12-12 第八轮评审）。
 
 ---
 
@@ -192,6 +192,7 @@
 |---|---|---|
 | `InvalidNumeric` | 非法数字半字节、前导填充非零、非法符号半字节、无符号字段出现负号、容量越界、宽度与 PIC 不符、scale 越界 | `packed leading pad nibble must be zero`、`value … has N digits, field holds M` |
 | `InvalidEbcdic` | 文本字段出现不可打印/控制字节 | `invalid EBCDIC byte 0x00 at offset 3` |
+| `InvalidNational` | NATIONAL 码元结构非法（奇数字节、孤立/错序代理对、码元容量越界） | `invalid national text at offset 1: truncated UTF-16BE surrogate pair` |
 | `TextNotEncodable` | 文本含 cp037 表内但 decode 会拒收的码点 | 保证 encode 输出落在 decode 可接受集合内 |
 | `RecordTooShort` / `RecordRemainder` | 数据长度不足 / 不是记录长度整数倍 | 附总长与记录长 |
 | `VariableRecordLength` | `OCCURS DEPENDING ON` 让各行不等长 | 拒绝写出自己读不回的文件 |
@@ -217,6 +218,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.12` | 2026-12-12 | 第八轮评审：NATIONAL 码元结构错误独立为 `InvalidNational`（不再误报 "invalid numeric"）；错误面表同步；独立 oracle 复核（cp037 256/256、350 条随机记录往返/取值 0 失配） |
 | `0.1.11` | 2026-12-11 | 系数改为任意精度十进制：`COMP-3` 20..31 位值全量支持；`COMP-5` 8 字节无符号满量程（到 2^64−1）支持；表示层上限 38 位显式声明 |
 | `0.1.10` | 2026-12-10 | 重复子句、level-77 记录长度、JSONL 错误面收口 |
 | `0.1.9` | — | 三条静默错值修复 |

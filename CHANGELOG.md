@@ -3,9 +3,59 @@
 面向使用者的版本记录。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 SemVer（`0.x` 期间 API 仍可能微调，破坏性变更会在下面显式写出）。
 
-`0.1.0`～`0.1.8` 的逐轮修复记录在仓库根的 `HANDOVER.md`（该文件不随包发布，
-只在 git 里）与各轮的 `INVARIANTS.md` / `FIDELITY.md` 里。本文件从 `0.1.9`
-起逐版追加。
+`0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
+`copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
+
+## [0.1.12] — 2026-12-12
+
+第八轮评审。这一轮用**独立的第二实现**做交叉核对（不复用本仓任何代码），
+核心编解码路径**未发现功能性错误**；修掉一处**错误归类**的用户可见缺陷，
+并删掉一处指向不存在文件的文档引用。
+
+### 审查方法与证据（独立复核）
+
+- **cp037 码表**：把 `src/ebcdic.mbt` 的 256 项表导出，与 Python 标准库
+  `cp037` 编解码器逐项比对 —— 256/256 全等且单射（256 个互异码点）。
+- **数值编解码往返**：用 Python 独立实现 EBCDIC / zoned / packed / COMP /
+  COMP-5 / IBM HFP，随机生成 **350 条记录**（覆盖 `S9(n)`、`S9(i)V9(f)`、
+  `SIGN SEPARATE` LEADING/TRAILING、COMP-3 1..9 位、COMP / COMP-5 的 2/4/8
+  字节（含 8 字节无符号满量程 `2^64−1`）、COMP-1/COMP-2 HFP、`X`/`A`/编辑型、
+  `OCCURS` 叶级与组级、嵌套组、`REDEFINES`），`decode → JSONL → encode`
+  全部**逐字节恒等**；数值字段逐个与 Python 期望值比对，**0 失配**。
+- **HFP**：独立实现 HFP 编解码，先对 IBM 官方示例复算自检
+  （1.5→`41 18 00 00`、0.5→`40 80 00 00`、2.0→`41 20 00 00`），再对同一批
+  字节与 CLI 的 decode 结果逐值比对，0 失配。
+- **边界与错误面**：COMP 十进制容量越界、COMP-5 容器满量程、31 位 COMP-3、
+  多 `01` 隐式重定义、`OCCURS DEPENDING ON`（含 TAIL 与 count=0/2/3）、
+  NATIONAL 代理对（孤立高/低代理、错序）、`encode` 出错时**不产出/不改写**输出
+  文件 —— 逐条实测符合文档承诺。
+- **三后端**：wasm / wasm-gc / js 各跑一遍 983 测试全绿；`moon fmt --check`、
+  `moon check` 干净；`moon info` 无差异。
+
+### Fixed — NATIONAL 的码元结构错误被误报成 "invalid numeric"
+
+`PIC N(n)`（UTF-16BE）的非法字节 —— 奇数字节、孤立/错序代理对、码元容量越界
+—— 此前复用 `InvalidNumeric`，CLI 于是把一个**没有数字**的文本字段报成：
+
+```
+$ copybook decode --copybook n1.cpy --data lone.dat
+decode: invalid numeric at offset 0: truncated UTF-16BE surrogate pair
+```
+
+类别和文案都把排查方向指错（去看数值半字节，实际问题在代理对）。现在 NATIONAL
+有独立的 `DecodeError::InvalidNational(offset, detail)`，文案是
+`invalid national text at offset N: …`。这是**追加变体**（与 `RecordRemainder`
+/ `EncodeFailed` / `TextNotEncodable` 同类），不是签名变更；`to_display`、
+`API.md`、`SCOPE.md` 错误面表同步。回归：`src/national_standard_test.mbt`
+（malformed surrogate 用例同时断言类别与文案）、`src/national_capacity_test.mbt`。
+
+### Docs — 去掉指向不存在文件的引用
+
+`CHANGELOG` 开头曾让读者去看「仓库根的 `HANDOVER.md`」，但本仓库（`copybook`
+单独 git 仓）里**没有**这个文件（它属于五仓合并的上级工作区）。改为：0.1.0～0.1.8
+的逐轮修复记录不随包发布，本文件从 0.1.9 起逐版追加。
+
+### Tests — 仍 983 条（只调整了两条既有 NATIONAL 断言，未新增 `test` 块）
 
 ## [0.1.11] — 2026-12-11
 

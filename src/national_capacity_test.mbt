@@ -24,11 +24,11 @@ test "PIC N(n)：emoji 在 N(1) 报错、在 N(2) 通过（CB-6）" {
   row["R.A"] = Text(emoji)
   match encode_record(narrow, row) {
     Ok(_) => fail("emoji must not fit PIC N(1) (n is UTF-16 code units)")
-    Err(InvalidNumeric(_, message)) => {
+    Err(InvalidNational(_, message)) => {
       assert_true(message.contains("code-unit"))
       assert_true(message.contains("NATIONAL"))
     }
-    Err(e) => fail("expected InvalidNumeric, got " + e.to_display())
+    Err(e) => fail("expected InvalidNational, got " + e.to_display())
   }
   // N(2) 够，且写成代理对的 4 字节 UTF-16BE
   let wide = nat_layout("N(2)")

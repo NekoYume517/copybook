@@ -817,7 +817,7 @@ fn encode_field(
       }
       if text.length() > pic.digits {
         return Err(
-          InvalidNumeric(offset, "text exceeds NATIONAL code-unit capacity"),
+          InvalidNational(offset, "text exceeds NATIONAL code-unit capacity"),
         )
       }
       let mut i = 0
