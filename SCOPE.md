@@ -1,0 +1,223 @@
+# 数据描述标准与兼容范围（SCOPE）
+
+> 这份文档回答一个问题：**本实现到底认哪一份数据描述标准、覆盖到什么边界。**
+>
+> 它是「申报者声明」与「代码实际行为」之间的唯一对照表：每条断言都指向
+> 实现里的判定点或一组回归测试。范围之外的输入不是「尽量兼容」，而是
+> **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
+> 逐字节往返（`verify` 硬锁定）。
+>
+> 版本锚点：`0.1.11`（2026-12-11 复审修订）。
+
+---
+
+## 1. 标准锚点
+
+| 维度 | 采用的标准 / 文档 | 落在代码里的判定点 |
+|---|---|---|
+| 数据描述条目语法 | ISO/IEC 1989:1985（COBOL-85）数据描述部分：层号、`PICTURE`、`USAGE`、`VALUE`、`OCCURS`、`REDEFINES`、`SIGN`、`JUSTIFIED`、`BLANK WHEN ZERO`、`SYNCHRONIZED`、`RENAMES`、条件名 | `src/lexer.mbt`、`src/parser.mbt` |
+| 主机侧扩展与数值上限 | IBM Enterprise COBOL for z/OS Language Reference（`PICTURE` / `USAGE` / `Computational items` / `Slack bytes within records` 各节），算术口径取 **ARITH(EXTEND)** | `src/parser.mbt` 的 `check_pic_digit_limit`、`src/layout.mbt` 的 `pic_byte_length` |
+| 打包十进制布局 | IBM「Sign representation of zoned and packed-decimal data」：n 位数字 + 1 符号半字节，偶数位在最左补 `0x0`，符号半字节在最低 4 位 | `src/decode.mbt` 的 `decode_packed`、`src/encode.mbt` 的 `encode_packed` |
+| 二进制整数 | IBM `USAGE COMP / COMP-4 / BINARY`：大端补码；`COMP-5` 用容器满量程 | `decode_binary` / `encode_binary` |
+| 浮点 | IBM z/Architecture 十六进制浮点（HFP，base-16 指数，excess-64）；可切换 IEEE 754（GnuCOBOL / x86 导出） | `src/hfp.mbt`、`decode_float_bytes` / `encode_float_bytes` |
+| 字符编码 | EBCDIC **cp037**（US/Canada），cp037 全 256 项双向映射 | `src/ebcdic.mbt` |
+| 记录形态 | z/OS 批量文件的**定长记录**（RECFM=F，无 RDW/BDW，记录间无填充） | `decode_records` / `encode_records` |
+
+**语言子集的性质**：本实现是 copybook **编译器与字节编解码器**，不是 COBOL 运行时。
+`PROCEDURE DIVISION`、`MOVE` 的隐式转换、运行时算术、`EVALUATE` 等过程部语义
+**不在范围内**；数据描述条目里与布局无关的声明（`VALUE`、88 条件名）
+被完整解析并保留在 AST，但不参与布局计算与求值。
+
+---
+
+## 2. 文件与记录形态
+
+| 项 | 支持情况 | 判定点 / 说明 |
+|---|---|---|
+| 定长记录（RECFM=F，整文件等长） | ✅ 完整 | `decode_records` 按记录长度切分，尾部残留字节报 `RecordRemainder` |
+| `--record-length N` 覆盖记录长度 | ✅ | 布局长度小于 N 时，尾部字节不参与往返并在 stderr 明示 |
+| 变长记录（RDW/BDW 头，RECFM=V/VB） | ❌ 不支持 | 需先剥离头部再喂入；本实现不解析记录头 |
+| 记录内含 `OCCURS DEPENDING ON`（行内变长） | ✅ 单行按对象值重编译布局 | 产出定长流；`encode` 拒绝长度不一致的行（`VariableRecordLength`），不写出自己读不回的文件 |
+| 一个文件多个记录型态（多个 `01`） | ✅ IBM 隐式重定义 | 所有 `01` 从同一存储起点 0 开始，记录长度取各 `01` 的最大值 |
+| `level-77` 独立项 | ✅ 解析并报告，**不进记录数据面** | 有 `01` 时记录长度只由 `01` 决定；只有全 77 的 copybook 才把 77 当记录 |
+| 字符编码 | EBCDIC cp037（仅此一种） | **ASCII 输入不在范围内**：不做编码探测，按 cp037 解释会得到错误字符且**不会报错**，应先转码 |
+| 字节序 | 大端（主机序） | 全部数值路径实现为显式大端 |
+
+---
+
+## 3. 数据描述条目支持矩阵
+
+### 3.1 层号
+
+| 层号 | 状态 | 说明 |
+|---|---|---|
+| `01`..`49` | ✅ | 组项与基本项；`OCCURS` 只允许 `02`..`49`（IBM IGYDS1063-E） |
+| `66`（`RENAMES`） | ✅ 解析并保留 | **不产生布局字段**：本项目按存储视图解码，`66` 的重叠视图不额外占字节 |
+| `77` | ✅ | stand-alone item，见上 |
+| `88`（条件名） | ✅ 解析并保留 | **不求值**（没有过程部，`SET` / 条件判断不存在）；可用 `parse_copybook_conditions` 取出 |
+| 其他（`78`、`50`..`65`、`88` 以外的特殊层号） | ❌ 解析期报错 | `期望级别号，得到数字 '78'（合法级别号：01..49、66、77、88）` |
+
+### 3.2 子句
+
+| 子句 | 状态 | 边界与判定点 |
+|---|---|---|
+| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3 |
+| `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先 |
+| `SIGN`（`LEADING` / `TRAILING` / `SEPARATE`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝 |
+| `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
+| `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译 |
+| `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ❌ 解析期报错 | 索引与排序键属于过程部/表处理语义，不参与字节布局；报 `数据项 'A' 的子句里出现意料之外的 关键字 'INDEXED'` |
+| `REDEFINES` | ✅ | 必须**同层同父**（跨组/跨 `01` 报 `InvalidLayout`）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写 |
+| `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局 |
+| `JUSTIFIED [RIGHT|LEFT]` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项上解析期报错 |
+| `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1） |
+| `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
+| `EXTERNAL` / `GLOBAL` | ⚠️ 接受并忽略 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标） |
+| `FILLER` | ✅ | 按 PIC 占宽、不进数据面；其字节由 `__filler_hex` / `__tail_hex` 旁路携带，缺失时 `encode` 报 `InvalidBypass` 而非静默补 `0x40` |
+| 固定格式列 7 指示符（`*` 注释、`-` 续行）、列 73-80 标识区 | ✅ | 固定格式判定见 `src/lexer.mbt`；自由格式无续行符 |
+| `RENAMES ... THRU` | ✅ 解析并保留 | 同 `66`，不参与布局 |
+
+### 3.3 `PIC` 类别与位数上限
+
+| PIC 类别 | 位数上限 | 存储 | 状态 |
+|---|---|---|---|
+| 数值 `9(n)` / `S9(n)` / `9(i)V9(f)` / `P` 缩放 | **1..18**（zoned DISPLAY） | 每位 1 字节（`SIGN SEPARATE` +1） | ✅ |
+| 数值 + `USAGE COMP-3` | **1..31**（ARITH(EXTEND)） | `ceil((n+1)/2)` 字节 | ✅ 全量，含 20..31 位值 |
+| 数值 + `USAGE COMP` / `COMP-4` / `BINARY` | **1..18** | 2 / 4 / 8 字节 | ✅ |
+| 数值 + `USAGE COMP-5` | **1..18**（宽度按位数取 2/4/8；取值按容器满量程） | 2 / 4 / 8 字节 | ✅ 满量程 |
+| 数值 + `USAGE COMP-1` / `COMP-2` | 宽度固定 4 / 8 字节，PIC 可省 | 4 / 8 字节 | ✅ |
+| 编辑型（`ZZ9.99`、`$9,999.99`、`9(5)CR`、`9(5)DB`、`B`/`0`/`/`/`*`） | 数字位 **1..31** | 按 IBM 符号表：`V`/`P`/`S` 不占位，`CR`/`DB` 各占 2 位 | ✅ 文本路径往返 |
+| 字母数字 `X(n)` | 1..（受布局 Int32 上限约束） | n 字节 | ✅ |
+| 字母 `A(n)` | 同上 | n 字节 | ✅ |
+| 国家 `N(n)` | 同上 | **2n 字节**（UTF-16BE 码元） | ✅ 代理对不截断 |
+
+超限在**解析期**报错并给出 PIC 文本与上限出处，例如
+`PIC '9(19)' 共 19 位数字，超过 COBOL 上限 18 位（只有 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）`。
+
+### 3.4 `USAGE` 关键字
+
+| 写法 | 归一到 |
+|---|---|
+| `DISPLAY` | zoned decimal / 文本 |
+| `COMP` / `COMPUTATIONAL` / `COMP-4` / `COMPUTATIONAL-4` / `BINARY` | 二进制整数（十进制容量按 PIC 位数） |
+| `COMP-3` / `COMPUTATIONAL-3` / `PACKED-DECIMAL` | 打包十进制 |
+| `COMP-5` / `COMPUTATIONAL-5` | native binary（容器满量程） |
+| `COMP-1` / `COMPUTATIONAL-1` / `FLOAT-SHORT` | 4 字节浮点 |
+| `COMP-2` / `COMPUTATIONAL-2` / `FLOAT-LONG` | 8 字节浮点 |
+
+---
+
+## 4. 数值精度模型（复审意见 2 的落点）
+
+**系数是任意精度十进制，不是 `Int64`。** 定点数值的语义是
+`coefficient × 10^(-scale)`，`coefficient` 有两条表示：
+
+| 表示 | 触发条件 | 存储 |
+|---|---|---|
+| 窄 | 幅值 ≤ `Int64::MAX`（含 `-2^63`，用 `Int64::MIN` 表示） | `Decimal.coefficient : Int64` |
+| 宽 | 幅值超出 `Int64`（19..38 位） | `Decimal.wide_digits : String`（十进制数字串，无前导零） |
+
+`Decimal` 的不变式由测试锁定：`wide_digits` 为 `Some` 时 `coefficient` 恒为 0、
+`wide_digits` 只含 `0`..`9` 且无前导零；读取系数的公开入口是
+`Decimal::magnitude_digits()`（绝对值串）与 `Decimal::as_int64()`（仅窄表示给出值）。
+
+### 4.1 各 USAGE 的取值范围
+
+| USAGE | 字段位数 n | 合法取值范围 | 越界行为 |
+|---|---|---|---|
+| `DISPLAY`（zoned） | 1..18 | \|值\| ≤ 10^n − 1 | `InvalidNumeric` + 偏移 |
+| `COMP-3` / `PACKED-DECIMAL` | 1..31 | \|值\| ≤ 10^n − 1（最大 10^31 − 1） | 同上 |
+| `COMP` / `COMP-4` / `BINARY` | 1..18 | 声明的十进制容量是权威：\|值\| ≤ 10^n − 1，且必须在 2/4/8 字节补码容器内 | 同上（两条上界都报） |
+| `COMP-5` | 1..18（宽度按位数） | **容器满量程**：2 字节有符号 −32768..32767 / 无符号 0..65535；4 字节同理；**8 字节有符号 −2^63..2^63−1 / 无符号 0..2^64−1** | 超出容器报 `overflows` |
+| `COMP-1` | — | HFP／IEEE 可表示范围（HFP 上限 `(1−2^-24)×16^63`） | `overflows COMP-1` |
+| `COMP-2` | — | HFP／IEEE 可表示范围（HFP 上限 `(1−2^-56)×16^63`） | `overflows COMP-2` |
+
+> **这是本轮修订的核心**：`PIC S9(31) COMP-3` 是 16 字节字段，其 31 位数字的
+> 合法值（到 10^31−1）不再被 `Int64` 容量挡在门外。旧实现把 20..31 位的值
+> 报成 `packed decimal exceeds supported Int64 magnitude`，与「声明支持 31 位
+> COMP-3」自相矛盾。
+
+### 4.2 scale
+
+- `scale` 是 PIC 声明的小数位数，`V` 隐含小数点、尾随 `P` 折算为负 scale。
+- 编码前所有数值统一过 `align_scale` 对齐到字段声明的 scale：
+  上移乘 `10^k`（系数位数上限 **38**），下移除 `10^k` 且要求被丢掉的低位全为 0，
+  否则报「小数位超出字段」。
+- **38 位是表示层护栏**（与 GnuCOBOL 的 38 位十进制算术同口径），比数据描述
+  上限 31 位宽；超出报
+  `decimal coefficient would need N digits after scale alignment, at most 38 are supported`。
+- 零值在任意 scale 间移动是恒等的（含 `-0`，符号位保留）。
+
+### 4.3 符号与 `-0`
+
+- zoned / packed 的符号半字节按 IBM 表：正 `A/C/E/F`，负 `B/D`；
+  decode 记录实际读到的半字节（`sign_nibble`），encode 优先原样写回。
+- `-0` 是合法的独立存储形态（zoned `F0 F0 D0`、packed `00 0D`），数值上等于 0，
+  字节上不同于 `+0`；JSONL 用 `__nibbles` 旁路键携带。
+- `COMP` 族没有 `-0`（补码无此表示），负零编码为全 0。
+
+### 4.4 浮点的两条旁路
+
+- `COMP-2` 尾数 56 位 > `Double` 53 位：decode 对低 3 位非零的值产出
+  `FloatRaw(近似值, 原始字节)`，encode 原样写回；JSONL 用 `__float_hex` 携带。
+- 未规格化尾数（HFP 允许的存储形态）decode 接受并由同一旁路写回。
+
+---
+
+## 5. 明确不在范围内 / 已声明的简化
+
+| 项 | 行为 |
+|---|---|
+| `PROCEDURE DIVISION`、`MOVE`、运行时算术、`EVALUATE` | 不实现（只做数据布局与字节编解码） |
+| 88 条件名求值 | 不求值；只解析并保留 |
+| 66 `RENAMES` 作为额外布局视图 | 不产生字段（重叠视图已由 `REDEFINES` 覆盖） |
+| `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | 解析期报错（不参与布局） |
+| RDW/BDW、RECFM=V/VB | 不支持，需先剥离头部 |
+| ASCII 记录 / 非 cp037 码表 | 不支持：按 cp037 解释不报错但字符错误，应先转码 |
+| `EXTERNAL` / `GLOBAL` 语义 | 接受并忽略（不影响记录内布局） |
+| `BLANK WHEN ZERO` on numeric-edited | 接受但无效果（见 3.2） |
+| `SIGN` on `COMP` 族 | 接受并忽略（符号在表示内部，不加字节） |
+| 重复字段路径（如两个同名 `01`、重复的 `OCCURS` 路径） | 布局阶段报 `duplicate field path`（数据面无法区分两个同路径值） |
+| 多个 `01` 并列拼接 | 不做：按 IBM 隐式重定义共享起点（见 2） |
+| 手工构造的 `PicClause` 超过 38 位 | decode/encode 显式报错（表示层上限，两侧对称） |
+
+---
+
+## 6. 拒收面（错误语义）
+
+所有数据错误返回带**记录内绝对字节偏移**的 `DecodeError`，CLI 退出码
+`0` 成功 / `1` 数据错误 / `2` 用法错误：
+
+| 类别 | 触发 | 例子 |
+|---|---|---|
+| `InvalidNumeric` | 非法数字半字节、前导填充非零、非法符号半字节、无符号字段出现负号、容量越界、宽度与 PIC 不符、scale 越界 | `packed leading pad nibble must be zero`、`value … has N digits, field holds M` |
+| `InvalidEbcdic` | 文本字段出现不可打印/控制字节 | `invalid EBCDIC byte 0x00 at offset 3` |
+| `TextNotEncodable` | 文本含 cp037 表内但 decode 会拒收的码点 | 保证 encode 输出落在 decode 可接受集合内 |
+| `RecordTooShort` / `RecordRemainder` | 数据长度不足 / 不是记录长度整数倍 | 附总长与记录长 |
+| `VariableRecordLength` | `OCCURS DEPENDING ON` 让各行不等长 | 拒绝写出自己读不回的文件 |
+| `InvalidBypass` | 旁路键（`__tail_hex` / `__filler_hex` / `__nibbles` / `__float_hex`）损坏或空洞无载体 | 不静默补 `0x40` |
+| `FieldOutOfBounds` | 手工布局与实际宽度不符（防御性） | — |
+
+---
+
+## 7. 验证方式
+
+| 手段 | 覆盖 |
+|---|---|
+| `moon test`（debug / release / js / wasm-gc 四组后端） | 见 `docs/DEMO.md` 的当前条数 |
+| 随机记录字节级往返 | 500 条随机记录 `decode∘encode == id` |
+| 独立参考实现 | `scripts/gen_copybook_data.py`（Python，零共享代码）生成测试数据 |
+| 外部例题 | IBM `Slack bytes within records` 的 161 字节、Fujitsu EXAMPLE 7-29 的 SYNC 布局 |
+| 回退验证 | 关键回归「把实现改回旧行为即变红」逐条实测 |
+| 本轮专项 | `src/wide_decimal_test.mbt`（31 位 COMP-3、19 位边界、COMP-5 满量程、32 位拒收） |
+
+---
+
+## 8. 变更记录
+
+| 版本 | 日期 | 范围变化 |
+|---|---|---|
+| `0.1.11` | 2026-12-11 | 系数改为任意精度十进制：`COMP-3` 20..31 位值全量支持；`COMP-5` 8 字节无符号满量程（到 2^64−1）支持；表示层上限 38 位显式声明 |
+| `0.1.10` | 2026-12-10 | 重复子句、level-77 记录长度、JSONL 错误面收口 |
+| `0.1.9` | — | 三条静默错值修复 |
+| `0.1.8` | — | — |

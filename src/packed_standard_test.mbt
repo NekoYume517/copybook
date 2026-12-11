@@ -65,17 +65,33 @@ test "IBM packed: 31-digit ARITH(EXTEND) field decodes values within Int64" {
 }
 
 ///|
-test "IBM packed: 31-digit field above Int64 magnitude is rejected, not wrapped" {
-  // 31 个 9 + 符号 C：PIC 宽度合法，但绝对值超过 2^63-1。
-  // `Decimal.coefficient` 是 Int64，这里必须**显式拒绝**；静默回绕会给出
-  // 一个错误的负数（比任何「不支持」都糟）。
+test "IBM packed: 31-digit field above Int64 magnitude decodes exactly (no wrap)" {
+  // 31 个 9 + 符号 C：PIC 宽度合法（ARITH(EXTEND) 上限 31 位），
+  // 绝对值 10^31-1 远超 Int64（9.2e18）。
+  //
+  // 2026-12-11 复审修订：旧实现在这里报 "packed decimal exceeds supported
+  // Int64 magnitude" —— 那等于「声明支持 31 位 COMP-3，但 20 位以上一律
+  // 拒收」。现在系数走任意精度十进制（宽表示），值必须**精确解出**，
+  // 既不能拒收，也不能静默回绕成负数。
   let layout = compile_layout(
     parse_copybook("01 R.\n  05 A PIC S9(31) COMP-3.\n"),
   )
   let rec : Bytes = b"\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x99\x9C"
+  let expected = "9999999999999999999999999999999"
   match decode_record(layout, rec) {
-    Ok(_) => fail("31 digits above Int64 magnitude must be rejected")
-    Err(e) =>
-      assert_true(e.to_display().contains("exceeds supported Int64 magnitude"))
+    Ok(m) =>
+      match m.get("R.A") {
+        Some(Decimal(d)) => {
+          assert_true(d.is_wide())
+          assert_eq(d.to_string(), expected)
+          assert_eq(d.as_int64(), None)
+        }
+        Some(other) => fail("expected Decimal, got \{other.to_display()}")
+        None => fail("missing R.A")
+      }
+    Err(e) => fail("31-digit packed value must decode: \{e.to_display()}")
   }
+  // 字节级往返：宽系数不能改变编码形态（16 字节、末半字节是符号）。
+  let row = decode_record(layout, rec).unwrap()
+  assert_eq(encode_record(layout, row).unwrap(), rec)
 }

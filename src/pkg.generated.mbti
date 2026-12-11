@@ -145,8 +145,13 @@ pub(all) struct Decimal {
   negative : Bool
   sign_nibble : Int32?
   pad_nibble : Int32?
+  wide_digits : String?
 }
+pub fn Decimal::as_int64(Self) -> Int64?
 pub fn Decimal::from_parts(Int64, Int32, Bool) -> Self
+pub fn Decimal::is_wide(Self) -> Bool
+pub fn Decimal::is_zero(Self) -> Bool
+pub fn Decimal::magnitude_digits(Self) -> String
 pub fn Decimal::to_string(Self) -> String
 
 pub(all) struct FieldLayout {

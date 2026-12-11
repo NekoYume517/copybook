@@ -238,3 +238,49 @@ SYNC 同一形状：错得很稳定。
 
 **锁**：`src/jsonl_strictness_test.mbt` 等 30+ 条断言（已改为
 `e.to_display().contains(...)`）。
+
+## 2026-12-11 第四轮：声明与实现的容量对齐
+
+### P-7 宽系数（19..38 位）在三条路径上逐字节恒等
+
+**陈述**：`PIC S9(n) COMP-3`（n ≤ 31）的任何合法值 —— 包括 20..31 位、超出
+`Int64` 的幅值 —— 都有：`encode(decode(bytes)) == bytes`、
+`encode(parse(render(decode(bytes)))) == bytes`，且 `Decimal::to_string()` 给出
+精确的十进制原文。
+
+**为什么需要**：这是复审意见 2 的正面判据。旧实现把「字段宽度上限」与「值上限」
+混为一谈：布局按 31 位算，decode 却在 19 位处报
+`packed decimal exceeds supported Int64 magnitude`。声明支持的字段拒收合法值，
+比「不支持」更糟 —— 使用者按 copybook 准备的数据会被工具判成数据错误。
+
+**构造**：系数两条表示（窄 `Int64` / 宽数字串），`wide_digits` 为 `Some` 时
+`coefficient` 恒为 0；`magnitude_digits()` 是唯一读数入口。JSONL 侧沿用
+「`repr` 原文优先」的既有设计（`Json::number(repr=to_string())`），因此 31 位
+数字在文本上不经 `Double`。
+
+**判据**（外部）：IBM `ARITH(EXTEND)` 下 `PACKED-DECIMAL` 数字位上限 31；
+`10^31 − 1` 是合法值。
+
+**反向验证**：把 `decimal_from_magnitude` 的宽分支改回「> `Int64` 报错」后，
+`wide_decimal_test.mbt` 的 31 位用例、`packed_standard_test.mbt` 的
+「31-digit field above Int64 magnitude decodes exactly」、`manual_numeric_overflow_test.mbt`
+的两条 19 位用例同时变红；恢复即绿。
+
+**锁**：`src/wide_decimal_test.mbt`（8 条）、`packed_standard_test.mbt`、
+`comp5_range_test.mbt`、`manual_numeric_overflow_test.mbt`。
+
+### C-8 「值上限 = `Int64`」曾被当作已声明边界写进 README/API
+
+**事实**：0.1.10 及以前的 README「数值容量上限（Int64 系数）」与 API.md
+「位数上限不是取值上限」都写着「值的绝对值必须 ≤ 2^63−1，超过即拒绝」。
+那句话**准确描述了当时的实现**，也通过了前六轮审查 —— 因为它是一条稳定的、
+有测试锁定的行为，问题在于它与同一份文档里「`PACKED-DECIMAL` 支持 31 位」
+的声明放在一起时，读者会得到「值域有 31 位、但实际只有 19 位」这个自相矛盾的
+结论。
+
+**教训**：把实现限制**写进范围文档**只能防止「误以为支持」，不能把限制变成
+标准语义。当声明与限制冲突时，正确做法是修实现（本轮），或者把声明的位数
+上限降到实现能兑现的水平；不能两件事都留着。`SCOPE.md` 现在把「字段位数」
+「合法取值」「表示层上限」三件事分表写明，就是为了避免下一次同类混淆。
+
+**归档**：`SCOPE.md` 第 3.3 / 4.1 节；`CHANGELOG.md` 0.1.11。

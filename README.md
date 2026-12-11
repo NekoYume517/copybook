@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.10`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.11`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -118,6 +118,8 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 ## 目标标准与兼容范围
 
 这一节回答「你实现的到底是哪个 COBOL」——**去掉这一段，任何字节级声明都站不住**。
+**逐条矩阵（层号 / 子句 / PIC / USAGE / 数值取值范围 / 拒收面）见 [SCOPE.md](SCOPE.md)；
+本节的表格是它的摘要，两者不一致时以 `SCOPE.md` 与代码为准（有测试锁定）。**
 
 ### 目标平台
 
@@ -134,7 +136,9 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 ### 语言标准
 
 - **数据描述**：ISO/IEC 1989（COBOL-85）的 `PIC` / `USAGE` / `OCCURS` / `REDEFINES` / `SIGN` 子句语义
-- **扩展**：IBM Enterprise COBOL 的 `COMP-1` / `COMP-2` / `COMP-4` / `FLOAT-SHORT` / `FLOAT-LONG` 写法
+- **扩展与数值上限**：IBM Enterprise COBOL for z/OS Language Reference 的 `PICTURE` / `USAGE` /
+  `Computational items` / `Slack bytes within records` 各节，算术口径取 **ARITH(EXTEND)**
+  （普通数值项 1..18 位；`PACKED-DECIMAL` 与 numeric-edited 的数字位 1..31）
 - **不涉及**：过程部（`PROCEDURE DIVISION`）语义、`MOVE` 的隐式转换规则、运行时算术——本项目只做**数据布局与字节编解码**，不做 COBOL 解释器
 
 ### 浮点：两种互不兼容的表示
@@ -197,8 +201,8 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `PIC S9(n)V9(m)` 隐含小数 | ✅ |
 | 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节）；数字位上限 31（ARITH(EXTEND)），超限（如 `PIC 9(40).99`）解析期报错 |
 | `COMP` / `COMP-4` 二进制 | ✅ |
-| `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程；2/4 字节完整，8 字节 ≤ Int64（上半段显式拒绝，见数值容量说明） |
-| `COMP-3` 打包十进制 | ✅ |
+| `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程：2/4 字节完整，**8 字节有符号 −2^63..2^63−1、无符号 0..2^64−1**（`PIC 9(18) COMP-5` 喂 `FF FF FF FF FF FF FF FF` 解出 `18446744073709551615`） |
+| `COMP-3` 打包十进制 | ✅ **1..31 位全量**：`PIC S9(31) COMP-3`（16 字节）的 20..31 位值精确解出，不再受 `Int64` 容量限制（见下方「数值精度模型」） |
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
@@ -212,13 +216,25 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |
 
-**数值容量上限（Int64 系数）**：`Decimal.coefficient` 是 `Int64`，所以
-`PIC` 的 18 / 31 位是**字段宽度**上限，值的绝对值必须 ≤ `2^63-1`。
-`PIC 9(31) COMP-3` 能解析、布局 16 字节；值超过 Int64 时 decode 报
-`packed decimal exceeds supported Int64 magnitude`，绝不回绕（回归：
-`packed_standard_test.mbt`）。`PIC 9(18) COMP-5` 的 8 字节无符号容器
-上半段（> 2^63-1）同样显式拒绝；2/4 字节满量程与 8 字节 ≤ Int64 都
-支持（回归：`comp5_range_test.mbt`）。
+**数值精度模型：系数是任意精度十进制，不是 `Int64`**（2026-12-11 复审修订）。
+定点值语义是 `coefficient × 10^(-scale)`，系数有两条表示：能装进 `Int64` 的走
+窄表示（`Decimal.coefficient`，含 `-2^63` 用 `Int64::MIN` 表示），装不进的走
+**宽表示**（`Decimal.wide_digits`，十进制数字串，19..38 位）。因此：
+
+| 字段 | 合法值上界 | 说明 |
+|---|---|---|
+| `PIC S9(31) COMP-3`（16 字节） | `10^31 − 1` | 20..31 位的值精确解出、逐字节写回 |
+| `PIC 9(18)`（zoned，18 字节） | `10^18 − 1` | 18 位仍在 `Int64` 内（窄表示） |
+| `PIC S9(18) COMP`（8 字节） | `10^18 − 1` | 声明的十进制容量是权威，容器更大也拒绝 |
+| `PIC 9(18) COMP-5`（8 字节） | **`2^64 − 1`** | 容器满量程；`FF×8` → `18446744073709551615` |
+| `PIC S9(18) COMP-5`（8 字节） | `−2^63 .. 2^63−1` | `80 00×7` → `−9223372036854775808` |
+
+`scale` 对齐的系数上限是 **38 位**（GnuCOBOL 的十进制算术口径，比数据描述的
+31 位宽），超出报
+`decimal coefficient would need N digits after scale alignment, at most 38 are supported`，
+不截断、不回绕。回归：`src/wide_decimal_test.mbt`（31 位正负、JSONL 往返、
+19 位边界、31 位带小数、32 位拒收）、`src/packed_standard_test.mbt`、
+`src/comp5_range_test.mbt`、`src/manual_numeric_overflow_test.mbt`。
 
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
@@ -383,6 +399,7 @@ cmd/copybook/
 把行渲染成文本），此前结构图漏了它。
 
 详细 API 见 [API.md](API.md)，字节保真的完整说明见 [FIDELITY.md](FIDELITY.md)，
+数据描述标准与逐条兼容范围见 [SCOPE.md](SCOPE.md)，
 MoonBit 语法要点见 [MOONBIT-GUIDE.md](MOONBIT-GUIDE.md)。
 
 ## 背景资料

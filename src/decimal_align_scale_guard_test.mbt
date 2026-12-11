@@ -50,11 +50,13 @@ test "align_scale short-circuits zero at arbitrary input and expected scales" {
 
 ///|
 test "align_scale nonzero extreme scales stop in the arithmetic guards" {
-  // 乘法方向最多约 19 步即 Int64 溢出；除法方向遇到非零低位立即报精度
-  // 错误。两条都不能进入数十亿次空转，也不能被 scale 域检查抢先拒绝。
+  // 乘法方向撞的是系数位数上限（38 位）：`0 - (-2^31)` 的差在 Int32 里
+  // 会回绕成负数，所以判据必须用 Int64 算 —— 否则循环空转、静默返回原值。
+  // 除法方向遇到非零低位立即报精度错误。两条都不能进入数十亿次空转，
+  // 也不能被 scale 域检查抢先拒绝。
   match align_scale(Decimal::from_parts(1L, -2147483648, false), 0, 0) {
-    Err(e) => assert_true(e.to_display().contains("overflows Int64"))
-    Ok(_) => fail("nonzero scale multiplication must overflow")
+    Err(e) => assert_true(e.to_display().contains("after scale alignment"))
+    Ok(_) => fail("nonzero scale multiplication must exceed the digit cap")
   }
   match align_scale(Decimal::from_parts(1L, 2000000000, false), 0, 0) {
     Err(e) => assert_true(e.to_display().contains("fractional digits"))

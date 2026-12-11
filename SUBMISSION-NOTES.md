@@ -1,9 +1,11 @@
 # 报名复审补充说明
 
 > 本文件是**第二轮复审**（2026-10-30）提交的材料，逐条回应初审驳回意见。
-> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（950 测试 / `0.1.8`）见 `README.md`、`PLAN.md` 与 mooncakes 页面。
+> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（983 测试 / `0.1.11`）见 `README.md`、`PLAN.md`、`SCOPE.md` 与 mooncakes 页面。
 > 仓库：<https://github.com/NekoYume517/copybook> · 发布包：<https://mooncakes.io/docs/NekoYume517/copybook>
 > 当时 HEAD：`869de1e` · 测试 **367 / 367** · CI 四门全绿
+> **最新一轮（2026-12-11 第七轮复审）的两条意见见文末第六节**：范围声明补进 `SCOPE.md`，
+> COMP-3 超过 `Int64` 的合法值已改为精确解出（不再拒收）。
 
 ---
 
@@ -187,3 +189,66 @@ moon build --target wasm   通过
 > **COMP-2 精度**：主机尾数 56 位 > `Double` 53 位。decode 对低 3 位非零的值产出 `FloatRaw(数值, 原始字节)`，encode 原样写回，实测 `41 80 00 00 00 00 00 01` 经 `decode → JSONL → encode` 逐字节恒等，`verify` 报告 `byte-identical`。`.f` 字段数值为近似值，精确值以 `__float_hex` 为准。这一条原先是实现缺口，本轮已修。
 >
 > **验证**：367 / 367 测试（debug 与 release 双模式）、四门 CI 全绿、远端干净克隆复跑通过、mooncakes 已发布并用独立消费者工程验证可用。回归测试有效性经"回退实现即变红"反向验证。
+
+---
+
+## 六、第七轮复审补充（2026-12-11）：范围声明与 COMP-3 容量
+
+### 意见 1：「申报书未说明最终完整兼容的目标数据描述标准和范围」
+
+**成立。** 旧申报书的兼容性只有一张四行速查表（数据来源 × 选项），没有把
+「目标标准文档、数据描述条目、数值取值范围」逐条写死。
+
+**已补**：仓库新增 [`SCOPE.md`](SCOPE.md)，申报书新增「目标数据描述标准」小节
+并给出逐条矩阵。内容包括：
+
+- 标准锚点：ISO/IEC 1989:1985 数据描述条目；IBM Enterprise COBOL for z/OS
+  Language Reference 的 PICTURE / USAGE / Computational items /
+  Slack bytes within records 各节；算术口径 ARITH(EXTEND)；HFP 按 z/Architecture
+  十六进制浮点；编码 cp037；记录形态 RECFM=F。
+- 层号（01..49 / 66 / 77 / 88）与子句（PIC / USAGE / SIGN / OCCURS / ODO /
+  REDEFINES / VALUE / JUSTIFIED / BLANK WHEN ZERO / SYNC / EXTERNAL / FILLER）
+  逐条状态与边界。
+- PIC 类别 × USAGE 的位数上限与存储宽度。
+- 各 USAGE 的**合法取值范围**（这是旧申报书缺的那张表）。
+- 明确不在范围的项（过程部、RDW/BDW、ASCII、INDEXED BY、88 求值、
+  66 不参与布局等）与拒收面。
+
+### 意见 2：「已声明支持的 COMP-3 字段仍会拒绝超过 Int64 容量的合法数值」
+
+**成立，且是实现缺口**，按「先修实现、再改文字」处理。
+
+`PIC S9(31) COMP-3` 是 16 字节字段，ARITH(EXTEND) 下合法值到 `10^31 − 1`；
+旧实现把系数收在 `Int64`（19 位），20..31 位的合法值被报成
+`packed decimal exceeds supported Int64 magnitude`。
+
+**修复**：`Decimal` 的系数改为任意精度十进制（窄 `Int64` / 宽十进制数字串，
+表示上限 38 位），新增 `magnitude_digits` / `is_wide` / `is_zero` / `as_int64`。
+
+实测：
+
+```
+$ copybook decode --copybook v31.cpy --data v31.dat --format jsonl
+{"R.V":9999999999999999999999999999999,"__nibbles":{"R.V":{"sign":12}}}
+
+$ copybook verify --copybook v31.cpy --data v31.dat
+verify: 1 record(s) OK, byte-identical roundtrip
+
+$ copybook encode --copybook v31.cpy --json v31.jsonl --out v31.rt.dat
+$ sha256sum v31.dat v31.rt.dat          # 两个文件的哈希相同
+```
+
+32 位值进 31 位字段仍然报错，不截断：
+
+```
+$ copybook encode --copybook v31.cpy --json v32.jsonl --out v32.dat
+encode: invalid numeric at offset 0: value 99999999999999999999999999999999 has 32 digits, field holds 31
+exit=1
+```
+
+同一族的实现边界一并清掉：`PIC 9(18) COMP-5` 的 8 字节无符号容器满量程
+（`0..2^64−1`，`FF×8` → `18446744073709551615`）不再是拒绝项。
+
+**回归**：`src/wide_decimal_test.mbt`（8 条）+ 三处旧契约改写
+（`packed_standard_test.mbt` / `comp5_range_test.mbt` /
+`manual_numeric_overflow_test.mbt`），当前 983 / 983 全绿。

@@ -7,6 +7,92 @@
 只在 git 里）与各轮的 `INVARIANTS.md` / `FIDELITY.md` 里。本文件从 `0.1.9`
 起逐版追加。
 
+## [0.1.11] — 2026-12-11
+
+第七轮复审（两条意见）。第一条是**声明缺口**，第二条是**实现缺口**，
+所以这一版先修实现、再把范围逐条写清楚（新增 `SCOPE.md`）。
+
+### Changed — `Decimal` 的系数改为任意精度十进制（复审意见 2）
+
+复审意见：「已声明支持的 COMP-3 字段仍会拒绝超过 Int64 容量的合法数值」。
+
+属实。`PIC S9(31) COMP-3` 是 16 字节字段，IBM `ARITH(EXTEND)` 下合法值到
+`10^31 − 1`；旧实现把系数收在 `Int64`（9.2e18，19 位），于是 20..31 位的
+**合法数值**被拒收：
+
+```
+$ copybook decode --copybook v31.cpy --data v31.dat     # S9(31) COMP-3，31 个 9
+decode: invalid numeric at offset 0: packed decimal exceeds supported Int64 magnitude
+exit=1
+```
+
+现在的表示是两条：
+
+| 表示 | 何时使用 | 权威字段 |
+|---|---|---|
+| 窄 | 幅值 ≤ `Int64::MAX`（含 `-2^63`，用 `Int64::MIN`） | `coefficient` |
+| 宽 | 幅值 19..38 位 | `wide_digits : String` |
+
+新增公开 API：`Decimal::magnitude_digits()` / `is_wide()` / `is_zero()` /
+`as_int64()`；`Decimal` 新增 `wide_digits` 字段。不变式：`wide_digits` 为 `Some`
+时 `coefficient` 恒为 0、串只含 `0`..`9` 且无前导零。
+
+修复后：
+
+```
+$ copybook decode --copybook v31.cpy --data v31.dat --format jsonl
+{"R.V":9999999999999999999999999999999,"__nibbles":{"R.V":{"sign":12}}}
+$ copybook verify --copybook v31.cpy --data v31.dat
+verify: 1 record(s) OK, byte-identical roundtrip
+```
+
+同一串 JSONL 再 `encode` 回去与原文件 SHA256 相同；32 位值进 31 位字段仍报
+`value … has 32 digits, field holds 31`（不截断）。
+
+覆盖范围：`decode_packed`、`decode_zoned`、`decode_binary`、`encode_packed`、
+`encode_zoned`、`encode_binary`、`align_scale`、`parse_decimal_text`、
+`Decimal::to_string`、JSONL 的 `__nibbles` 还原、表格/JSONL 输出、ODO 对象值、
+浮点字段的 Decimal 入口（宽系数走数字串转 `Double`，不再把 10^30 读成占位 0）。
+
+### Fixed — `COMP-5` 8 字节无符号满量程（同一族的实现边界）
+
+`PIC 9(18) COMP-5` 的 8 字节无符号容器是 0..2^64−1；旧实现按 `Int64` 读，
+上半段报 `unsigned COMP value exceeds supported Int64 magnitude`。现在按
+`UInt64` 读位模式、十进制串落地：`FF FF FF FF FF FF FF FF` 解出
+`18446744073709551615` 并逐字节写回；有符号 −2^63 仍精确。
+
+### Changed — `align_scale` 的输出归一为「系数 = 幅值」
+
+旧实现把负系数乘成负数并同时保留 `negative`（`from_parts(-7, 0, true)` 对齐到
+scale 3 得到 `coefficient = -7000, negative = true`）。宽系数是数字串、没有
+符号，两条表示必须收敛到同一契约：现在输出 `coefficient = 7000, negative = true`，
+`to_string()` 仍是 `-7.000`。直接依赖旧内部形态的调用方需按 `magnitude_digits()` /
+`negative` 读取。
+
+### Changed — 表示层上限 38 位，decode/encode 两侧对称
+
+手工构造的 `PicClause` 可以声明任意宽度；超过 38 位（GnuCOBOL 的十进制算术
+口径）现在在 decode 与 encode **两侧**都显式报错，而不是产出一个 JSONL 读不回来
+的值。
+
+### Added — `SCOPE.md`：数据描述标准与兼容范围（复审意见 1）
+
+复审意见：「申报书未说明最终完整兼容的目标数据描述标准和范围」。
+
+新增 `SCOPE.md`，逐条列出：标准锚点（ISO/IEC 1989:1985 数据描述条目 + IBM
+Enterprise COBOL Language Reference 的 PICTURE / USAGE / Computational items /
+Slack bytes 各节，算术口径 ARITH(EXTEND)）、文件与记录形态、层号/子句/PIC/USAGE
+支持矩阵、各 USAGE 的合法取值范围、scale 与符号规则、明确不在范围的项
+（RDW/BDW、ASCII、`INDEXED BY`、88 求值、66 不参与布局、过程部）、拒收面与
+验证方式。README、API.md、申报书与 PLAN 都指向它。
+
+### Tests — 975 → 983
+
+新增 `src/wide_decimal_test.mbt`（8 条）；`manual_numeric_overflow_test.mbt`、
+`packed_standard_test.mbt`、`comp5_range_test.mbt` 三处旧契约（「19/31 位拒绝」）
+改写为「精确解出」。`decimal_align_scale_guard_test.mbt` 的乘法护栏断言随
+表示上限改变。
+
 ## [0.1.10] — 2026-12-10
 
 第三轮评审（评审清单的第 1、2、3 条）。三条都不是「再加一个功能」，而是把

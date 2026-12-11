@@ -53,20 +53,15 @@ fn Writer::to_bytes(self : Writer) -> Bytes {
 ///|
 /// 把 `Decimal` 拆成"数字串 + 符号"。
 ///
-/// 数字串是 `coefficient` 的十进制表示（不含符号），长度可能**短于**
+/// 数字串是系数**绝对值**的十进制表示（不含符号），长度可能**短于**
 /// 字段需要的位数（此时左侧补 0），也可能**长于**（溢出，报错）。
 ///
-/// Int64::MIN 的 `abs()` 回绕仍为负，直接 `.abs().to_string()` 会产出
-/// 带负号的串——与调用方再拼的负号叠加成 "--..."。用同 decode 侧的
-/// 先除后余方案（两函数在同一契约上，串格式必须一致）。
+/// 串的来源由 `Decimal::magnitude_digits` 决定：窄系数走 `Int64`
+/// （`Int64::MIN` 的先除后余方案在 decode 侧 `int64_abs_string`，两函数在
+/// 同一契约上），宽系数直接是 20..38 位数字串。编码路径不再假设系数装得进
+/// `Int64` —— 旧实现在这里也只处理窄系数，20 位以上根本到不了。
 fn decimal_digits(d : Decimal) -> String {
-  let c = d.coefficient
-  if c == -9223372036854775807L - 1L {
-    // 与 decode 侧 int64_abs_string 同构：MIN/10 的 abs 拼 "8"
-    "\{(-9223372036854775808L / 10L).abs()}8"
-  } else {
-    c.abs().to_string()
-  }
+  d.magnitude_digits()
 }
 
 ///|
@@ -115,6 +110,16 @@ fn encode_zoned(
   d : Decimal,
 ) -> Result[Unit, DecodeError] {
   let width = field_storage_digits(pic)
+  // 与 decode_zoned 同一条表示上限：字段声明超过 38 位数字时，编码会写出
+  // 一个 decode 自己拒收的记录 —— encode 的输出必须落在 decode 的可接受集合里。
+  if width > max_decimal_coefficient_digits {
+    return Err(
+      InvalidNumeric(
+        offset,
+        "zoned decimal field declares \{width} digits, at most \{max_decimal_coefficient_digits} are supported",
+      ),
+    )
+  }
   // BLANK WHEN ZERO（CB-B7，2026-11-10 审计）：该字段取值为 0 时主机写的是
   // **全空格**（0x40），不是 `F0 F0 F0`。这一半必须与 decode 侧对称，否则
   // `decode(40 40 40) → 0 → encode` 会写出 `F0 F0 F0`，字节不再一致 ——
@@ -131,7 +136,7 @@ fn encode_zoned(
     Some(_) => true
   }
   if pic.blank_when_zero &&
-    d.coefficient == 0L &&
+    d.is_zero() &&
     !d.negative &&
     !has_original_zero_form {
     for i = 0; i < width; i = i + 1 {
@@ -226,6 +231,15 @@ fn encode_packed(
   // 存储宽度按 storage_digits（P 不占存储，见 field_storage_digits）；
   // bytes_needed 与布局层 pic_byte_length 的 Comp3 公式同源。
   let width = field_storage_digits(pic)
+  // 与 decode_packed 同一条表示上限（38 位）。
+  if width > max_decimal_coefficient_digits {
+    return Err(
+      InvalidNumeric(
+        offset,
+        "packed decimal field declares \{width} digits, at most \{max_decimal_coefficient_digits} are supported",
+      ),
+    )
+  }
   let bytes_needed = (width + 2) / 2
   let digits = decimal_digits(d)
   let padded = match pad_digits(digits, width) {
@@ -320,14 +334,16 @@ fn encode_binary(
       InvalidNumeric(offset, "COMP supports at most 18 digits, got \{total}"),
     )
   }
+  // 系数在这里**只有幅值串**一个来源：窄值（Int64）与宽值（20..38 位）
+  // 都走同一条十进制比较。旧实现读 `d.coefficient`，宽值的占位 0 会被
+  // 当成「值 = 0」写进容器 —— 一个 10^30 静默变成 0。
+  let digits = strip_leading_zeros(d.magnitude_digits())
   // 容量检查：n 字节有符号能表示 -2^(8n-1) .. 2^(8n-1)-1。
   // **十进制位数也必须校验**（C8）：`PIC S9(2) COMP` 占 2 字节，二进制
   // 容量 -32768..32767 足够装 100，但 COBOL 的字段语义是「最多 2 位十进制数」
   // —— 写 100 会静默改变字段的数值含义（MOVE 99 与 MOVE 100 走不同的
   // 显示路径）。zoned/packed 都按位数拒绝，COMP 不能例外。
   let bits = width * 8
-  let limit : Int64 = if width < 8 { 1L << (bits - 1) } else { 0L }
-  let declared_coef = d.coefficient
   // 十进制容量：声明的位数是权威，容器放得下不算数（与 decode_binary 同源）。
   // **COMP-5 例外**：native binary 用容器满量程，不受 PIC 位数限制
   // （IBM「Computational items」COMPUTATIONAL-5 段）。下面只保留二进制容器
@@ -337,52 +353,71 @@ fn encode_binary(
     for i = 0; i < total; i = i + 1 {
       dec_limit = dec_limit * 10L
     }
-    if declared_coef >= dec_limit || declared_coef <= -dec_limit {
+    if digits.length() > total {
       return Err(
         InvalidNumeric(
           offset,
-          "value \{declared_coef} exceeds \{field_storage_digits(pic)} decimal digits (field holds at most \{dec_limit - 1})",
+          "value \{if d.negative { "-" } else { "" }}\{digits} exceeds \{total} decimal digits (field holds at most \{dec_limit - 1})",
         ),
       )
     }
   }
-  // coefficient 是幅值载体，negative 才是符号权威。公开 from_parts 允许
-  // coefficient < 0 且 negative = false；to_string / zoned / packed / float
-  // 都把它解释为正数，COMP 不能直接把这个负系数写进补码。上面的容量检查
-  // 已拒绝 |Int64::MIN|（19 位），所以这里取绝对值不会溢出。
-  let coef = if declared_coef < 0L { -declared_coef } else { declared_coef }
-  if pic.signed {
-    if width < 8 && d.negative && coef > limit {
+  // 幅值转无符号位模式。COMP-5 的 8 字节无符号满量程是 2^64-1（20 位），
+  // 因此这里按 UInt64 转，而不是 Int64。
+  let magnitude = match magnitude_to_uint64(digits) {
+    Some(v) => v
+    None =>
       return Err(
         InvalidNumeric(
           offset,
-          "value \{coef} overflows signed \{width}-byte COMP",
+          "value \{digits} overflows \{width}-byte COMP (the container holds at most 2^\{bits}-1)",
+        ),
+      )
+  }
+  let negative = d.negative && magnitude != 0UL
+  let raw = if pic.signed {
+    // 有符号：负数十进制幅值上限 2^(8n-1)；正数上限 2^(8n-1)-1。
+    let signed_limit = if width < 8 { 1UL << (bits - 1) } else { 1UL << 63 }
+    if negative && magnitude > signed_limit {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "value -\{digits} overflows signed \{width}-byte COMP",
         ),
       )
     }
-    if width < 8 && !d.negative && coef >= limit {
+    if !negative && magnitude >= signed_limit {
       return Err(
         InvalidNumeric(
           offset,
-          "value \{coef} overflows signed \{width}-byte COMP",
+          "value \{digits} overflows signed \{width}-byte COMP",
         ),
       )
+    }
+    if negative {
+      0UL - magnitude
+    } else {
+      magnitude
     }
   } else {
-    if d.negative && coef != 0L {
-      return Err(
-        InvalidNumeric(offset, "negative value \{coef} in unsigned COMP field"),
-      )
-    }
-    let ulimit : Int64 = if width < 8 { 1L << bits } else { 0L }
-    if width < 8 && coef >= ulimit {
+    if d.negative && magnitude != 0UL {
       return Err(
         InvalidNumeric(
           offset,
-          "value \{coef} overflows unsigned \{width}-byte COMP",
+          "negative value -\{digits} in unsigned COMP field",
         ),
       )
     }
+    let unsigned_limit = if width < 8 { 1UL << bits } else { 0UL }
+    if width < 8 && magnitude >= unsigned_limit {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "value \{digits} overflows unsigned \{width}-byte COMP",
+        ),
+      )
+    }
+    magnitude
   }
   // 转成补码的无符号位模式。
   //
@@ -390,16 +425,9 @@ fn encode_binary(
   // 同一串字节。因此 `Decimal{coefficient:0, negative:true}` 编码成全 0 字节，
   // 解码回来是 `negative:false`。这不是 bug，是 COMP 与 zoned/packed 的
   // 本质差异（后两者有独立的符号半字节，能表示 -0）。
-  let raw = if d.negative && coef != 0L {
-    // -coef 的补码：~coef + 1，在 width 字节内
-    let mask : Int64 = if width == 8 { -1L } else { (1L << bits) - 1L }
-    (((coef ^ mask) & mask) + 1L) & mask
-  } else {
-    coef
-  }
   for i = 0; i < width; i = i + 1 {
     let shift = (width - 1 - i) * 8
-    let byte_val = ((raw >> shift) & 0xFFL).to_int()
+    let byte_val = ((raw >> shift) & 0xFFUL).to_int()
     w.set(offset + i, byte_val)
   }
   Ok(())
@@ -493,60 +521,83 @@ pub fn align_scale(
     return Ok(d)
   }
   // 零在乘除任意次 10 后仍是零。先短路既保持旧结果，又避免极端 scale
-  // 形成数十亿次空转。非零 Int64 在乘法方向最多约 19 步即溢出，在除法
-  // 方向最多约 19 步即遇到非零低位，因此无需限制 Decimal 的合法值域。
-  if d.coefficient == 0L {
+  // 形成数十亿次空转（宽系数的 38 位上限同理不该被零值触达）。
+  if d.is_zero() {
     return Ok(Decimal::{
       coefficient: 0L,
       scale: expected,
       negative: d.negative,
       sign_nibble: d.sign_nibble,
       pad_nibble: d.pad_nibble,
+      wide_digits: None,
     })
   }
+  let digits = d.magnitude_digits()
   if d.scale < expected {
-    let mut coef = d.coefficient
-    let mut k = d.scale
-    while k < expected {
-      // Int64 上限约 9.2e18，留一位余量防乘法溢出
-      if coef > 922337203685477580L || coef < -922337203685477580L {
-        return Err(
-          InvalidNumeric(
-            offset, "decimal overflows Int64 after scale alignment",
-          ),
-        )
-      }
-      coef = coef * 10L
-      k = k + 1
+    // 上移：系数 × 10^k。位数上限是 `max_decimal_coefficient_digits`
+    // （38 位）—— 旧实现在 9.2e18 处就报 "overflows Int64"，把「值放不进
+    // Int64」误报成「值放不进字段」。真正的字段容量由 encode 的
+    // `pad_digits` 按声明位数判，对齐阶段只守表示上限。
+    //
+    // scale 是公开的 Int32，差值可以到 2^32，**必须用 Int64 算**：否则
+    // `0 - (-2147483648)` 在 Int32 里回绕成负数，判据失效、循环空转，
+    // 一个 2e9 次的对齐会静默返回原值（比报错更糟）。
+    let k64 = expected.to_int64() - d.scale.to_int64()
+    let needed = digits.length().to_int64() + k64
+    if needed > max_decimal_coefficient_digits.to_int64() {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "decimal coefficient would need \{needed} digits after scale alignment, at most \{max_decimal_coefficient_digits} are supported",
+        ),
+      )
     }
-    Ok(Decimal::{
-      coefficient: coef,
-      scale: expected,
-      negative: d.negative,
-      sign_nibble: d.sign_nibble,
-      pad_nibble: d.pad_nibble,
-    })
+    let k = k64.to_int()
+    let sb = StringBuilder()
+    sb.write_string(digits)
+    for i = 0; i < k; i = i + 1 {
+      sb.write_char('0')
+    }
+    Ok(
+      decimal_from_magnitude(
+        sb.to_string(),
+        expected,
+        d.negative,
+        d.sign_nibble,
+        d.pad_nibble,
+      ),
+    )
   } else {
-    let mut coef = d.coefficient
-    let mut k = d.scale
-    while k > expected {
-      if coef % 10L != 0L {
+    // 下移：系数 ÷ 10^k，多出来的低位必须全为零，否则报精度损失。
+    let drop64 = d.scale.to_int64() - expected.to_int64()
+    // 位数不够就必然是小数：先判长度，避免沿 scale 差空转上亿次。
+    if drop64 >= digits.length().to_int64() {
+      return Err(
+        InvalidNumeric(
+          offset, "value has more fractional digits than the field allows",
+        ),
+      )
+    }
+    let drop = drop64.to_int()
+    let keep = digits.length() - drop
+    for i = keep; i < digits.length(); i = i + 1 {
+      if digits[i] != '0' {
         return Err(
           InvalidNumeric(
             offset, "value has more fractional digits than the field allows",
           ),
         )
       }
-      coef = coef / 10L
-      k = k - 1
     }
-    Ok(Decimal::{
-      coefficient: coef,
-      scale: expected,
-      negative: d.negative,
-      sign_nibble: d.sign_nibble,
-      pad_nibble: d.pad_nibble,
-    })
+    Ok(
+      decimal_from_magnitude(
+        digits[:keep],
+        expected,
+        d.negative,
+        d.sign_nibble,
+        d.pad_nibble,
+      ),
+    )
   }
 }
 
@@ -601,6 +652,11 @@ fn as_decimal(
 /// 解析 `-123.45` / `42` / `0.005` 这类十进制文本。
 ///
 /// 返回的 `scale` 由**文本的小数位数**决定（调用方负责比对期望 scale）。
+///
+/// 位数上限是 `max_decimal_coefficient_digits`（38）：PACKED-DECIMAL 声明的
+/// 31 位字段要能用它自己的 `Decimal::to_string` 原文读回来，所以这里不能
+/// 停在 Int64 的 19 位。超出上限返回 `None`（调用方报 "cannot parse"），
+/// 不截断、不回绕。
 fn parse_decimal_text(s : StringView) -> Decimal? {
   let text = s.to_owned()
   let n = text.length()
@@ -615,16 +671,11 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
   } else if text[0] == '+' {
     i = 1
   }
-  // **先把数字位收成字符串**（2026-12-09 审查）：COMP-5 8 字节下界
-  // `-2^63` = `-9223372036854775808` 的系数幅值 `2^63` 装不进 Int64::MAX，
-  // 但它是合法值（decode_binary 用 `Int64::MIN` + negative 表示）。
-  // 旧实现逐位 `coef = coef*10 + digit` 时溢出守卫直接返回 None，于是
-  //     PIC S9(18) COMP-5 喂 `80 00 00 00 00 00 00 00`
-  //     → decode {"R.A":-9223372036854775808} → verify OK
-  //     → encode 报 "cannot parse '-9223372036854776000'"（先退化成 double 文本）
-  // 收集成串后可以精确识别这一个边界值，其余走同一套溢出守卫。
+  // **先把数字位收成字符串**（2026-12-09 审查）：8 字节 COMP-5 下界
+  // `-2^63` 的幅值 `2^63` 装不进 `Int64::MAX`，但它是合法值；
+  // 31 位 packed 的幅值更是 20..31 位。收成串后交给
+  // `decimal_from_magnitude` 决定窄/宽表示，不再逐位乘进 Int64。
   let cs = text.to_array()
-  let mut i = i
   let digits_arr : Array[Char] = []
   let mut scale = 0
   let mut seen_dot = false
@@ -651,21 +702,10 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
     return None
   }
   let digits = String::from_array(digits_arr)
-  // `-2^63`：幅值恰为 2^63，只有负号能到达；encode_binary 认 Int64::MIN
-  // 这个表示（与 decode_binary 同源）。
-  if negative && digits == "9223372036854775808" {
-    return Some(Decimal::from_parts(-9223372036854775808L, scale, true))
+  if strip_leading_zeros(digits).length() > max_decimal_coefficient_digits {
+    return None
   }
-  let mut coef : Int64 = 0
-  for c in digits {
-    let digit = (c.to_int() - '0'.to_int()).to_int64()
-    // Check before multiplication: a wrapped coefficient may fit a small PIC.
-    if coef > (9223372036854775807L - digit) / 10L {
-      return None
-    }
-    coef = coef * 10L + digit
-  }
-  Some(Decimal::from_parts(coef, scale, negative))
+  Some(decimal_from_magnitude(digits, scale, negative, None, None))
 }
 
 ///|
@@ -851,7 +891,7 @@ fn encode_field(
             Ok(d) => d
             Err(e) => return Err(e)
           }
-          if !pic.signed && d.negative && d.coefficient != 0L {
+          if !pic.signed && d.negative && !d.is_zero() {
             return Err(
               InvalidNumeric(offset, "negative value in unsigned field"),
             )
@@ -862,7 +902,7 @@ fn encode_field(
               w,
               offset,
               pic,
-              Decimal::from_parts(d.coefficient, d.scale, false),
+              Decimal::from_parts(0L, d.scale, false),
             )
           } else {
             encode_zoned(w, offset, pic, d)
@@ -873,7 +913,7 @@ fn encode_field(
             Ok(d) => d
             Err(e) => return Err(e)
           }
-          if !pic.signed && d.negative && d.coefficient != 0L {
+          if !pic.signed && d.negative && !d.is_zero() {
             return Err(
               InvalidNumeric(offset, "negative value in unsigned COMP-3 field"),
             )
@@ -955,7 +995,19 @@ fn encode_float_bytes(
       // Decimal 的值是 coefficient × 10^(-scale)：正 scale 要除，负 scale
       // （与 PIC 尾随 P 同义）要乘。公开 Decimal 的合法 scale 不受 PicClause
       // 的 [-18,18] 限制，scale=19 的 1e-19 等值必须照常编码。
-      let coefficient = dd.coefficient.to_double().abs()
+      //
+      // 系数幅值走**数字串**：宽系数（20..38 位）的 `.coefficient` 是占位 0，
+      // 直接读会把 10^30 静默写成 0.0 —— 浮点字段的精度损失是可接受的
+      // （目标类型就是 `Double`），把值丢掉不是。
+      let coefficient = match dd.as_int64() {
+        Some(v) => v.to_double().abs()
+        None =>
+          try @string.parse_double(dd.magnitude_digits()) catch {
+            _ => 0.0
+          } noraise {
+            x => x
+          }
+      }
       // pow10(308) 有限、pow10(309) 为 Infinity。零先短路，避免 0*Infinity
       // 变成 NaN；非零超出边界时直接与旧除/乘结果同为 zero / Infinity。
       // 中间区间最多循环 308 次，MIN 也无需取反，正常范围舍入路径不变。

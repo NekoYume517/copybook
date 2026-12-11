@@ -287,6 +287,25 @@ IBM HFP 的 `COMP-2` 尾数是 **56 位**，比 IEEE `Double` 的 53 位多 3 �
 
 重定义视图可以比主视图长（布局层把记录延长到 `max(主视图, 视图)`）。超出主视图的字节只有重定义视图覆盖；当该视图解不出（置 `Null`）时，这些字节由 `__tail_hex` 旁路携带：`render_jsonl` 以小写十六进制写出（全 `0x40` 的空洞**也写**，CB-27 —— 见 5.4 那段，不写会让 decode 的输出无法被 encode 吃回），并把区间写进 `__tail_gap`；`parse_jsonl_row` / `encode_record` 按区间做绝对位置回填（没有区间时退化为 2026-11-12 之前的长度匹配行为）。主视图字段之间的**中部**空洞（FILLER、手工布局裂缝）由 `__filler_hex` + `__filler_gap` 按同一规则携带（P1-2），见第 3 节 FILLER 说明。
 
+### 5.6 定点系数：19..38 位也不经过 `Double`（0.1.11）
+
+定点数值的保真是**数值级精确**，不需要旁路键：`Decimal` 的系数是任意精度
+十进制（窄 `Int64` / 宽数字串），`decode → encode` 与 `decode → JSONL → encode`
+两条路径都不经过 `Double`。
+
+- `PIC S9(31) COMP-3` 的 31 位值在 JSONL 里就是**精确的十进制原文**
+  （`render_jsonl` 用 `Json::number(repr=Decimal::to_string())`），
+  `parse_jsonl_row` 对带 `repr` 的数字优先用原文解析 —— 这条设计从 0.1.x 早期
+  就在（CB-44 配套），本轮把它的**容量上限**从 19 位抬到 38 位。
+- 系数超过 `Int64` 时不会退回 `Double`：`parse_decimal_text` 收到 20..38 位
+  数字串照样建出宽表示，`encode_packed` 直接按数字串写半字节。
+- 唯一的浮点桥是**写进 `COMP-1` / `COMP-2` 字段**时（目标类型本身就是浮点）：
+  宽系数按数字串转 `Double`，量级正确、精度按目标类型丢失，不会把 10^30
+  读成占位的 0。
+
+回归：`src/wide_decimal_test.mbt` 的「31 位值在 JSONL 路径上逐字节恒等」
+与「32 位进 31 位字段被拒」两条。
+
 
 ## 6. 怎么自己验证
 

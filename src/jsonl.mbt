@@ -720,7 +720,7 @@ fn parse_jsonl_row_indexed(
                     // 形态（CB-2）；只有它享受豁免。非零值仍由文本与
                     // 半字节共同决定（文本写 `-123`，半字节写 D）。
                     let sn_negative = sn == Some(0xD)
-                    let zero = d.coefficient == 0L
+                    let zero = d.is_zero()
                     // 编辑检测：半字节说负、文本说正，两者矛盾 → 文本是
                     // 用户的编辑，旁路过时。零值上：文本 "0"（非 "-0"）
                     // + 0xD 同样矛盾 —— decode 原文不会是裸 "0"。
@@ -737,6 +737,7 @@ fn parse_jsonl_row_indexed(
                         negative: false,
                         sign_nibble: Some(0xC),
                         pad_nibble: pn,
+                        wide_digits: d.wide_digits,
                       })
                     } else {
                       let negative = d.negative || sn_negative
@@ -746,6 +747,7 @@ fn parse_jsonl_row_indexed(
                         negative,
                         sign_nibble: sn,
                         pad_nibble: pn,
+                        wide_digits: d.wide_digits,
                       })
                     }
                   }
@@ -780,6 +782,7 @@ fn parse_jsonl_row_indexed(
                     negative: sn == Some(0xD),
                     sign_nibble: sn,
                     pad_nibble: pn,
+                    wide_digits: None,
                   })
                 }
               _ => ()

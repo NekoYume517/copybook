@@ -75,7 +75,7 @@ cursor = 0
 
 ## 5. COMP 没有负零
 
-二进制补码不存在 `-0`。`Decimal{ coef: 0, negative: true }` 编码成全 0 字节，解码回来是 `negative: false`。
+二进制补码不存在 `-0`。`Decimal{ coefficient: 0, negative: true }` 编码成全 0 字节，解码回来是 `negative: false`。
 
 这不是 bug，是 COMP 与 zoned/packed 的本质差异——后两者有独立的符号半字节，可以表示 `-0`；COMP 不能。
 
@@ -167,6 +167,13 @@ copybook verify  → 失败：value 32767 exceeds 4 decimal digits (field holds 
 - 接受并逐字节往返：`S9(4)` 的 `270F`（9999）/ `D8F1`（-9999）、`S9(9)` 的 `3B9AC9FF`（999999999）、`S9(18)` 的 `0DE0B6B3A763FFFF`（18 位边界）
 
 `PIC S9(18) COMP` 是这条规则最容易含糊的地方：8 字节补码能到 `2^63-1`（19 位），但声明容量只有 `10^18-1`，所以 `7FFFFFFFFFFFFFFF` 同样是**解码错误**而不是"一个很大的数"。
+
+**「声明容量」与「值表示能力」是两件事**（0.1.11）：上面的判定用**幅值位数**，
+而系数本身是任意精度十进制（窄 `Int64` / 宽十进制数字串，表示上限 38 位）。
+两者分开之后：`PIC S9(31) COMP-3` 的 20..31 位值可以精确解出并逐字节写回；
+`PIC S9(18) COMP` 仍然拒绝 19 位的 `7FFFFFFFFFFFFFFF` —— 那是**声明容量**的
+边界，不是表示能力的边界。`decode` 与 `encode` 用同一条判据，因此不会出现
+「decode 成功、verify 失败」。回归：`src/wide_decimal_test.mbt`。
 
 ## 10. numeric-edited 的存储宽度：数的是「字符位置」不是「模式串字符」
 

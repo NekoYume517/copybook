@@ -57,6 +57,31 @@
 /// 所以 decode 把**实际读到的**符号半字节与填充半字节一并带出来，
 /// encode 优先沿用它们；调用方自己构造 `Decimal` 时才回落到默认写法。
 /// `None` 表示"没有原始字节信息"（新建值 / 非十进制来源）。
+///
+/// ## 系数是任意精度十进制（2026-12-11 复审修订）
+///
+/// PACKED-DECIMAL 在 IBM `ARITH(EXTEND)` 下允许 1..31 位数字，
+/// `PIC S9(31) COMP-3` 的合法值可以到 10^31 - 1 —— 远超 `Int64`（约 9.2e18）。
+/// 旧实现把系数收在 `Int64` 里，于是 20..31 位的**合法数值**被拒收
+/// （"packed decimal exceeds supported Int64 magnitude"），而同一份 copybook
+/// 声明支持 31 位字段：声明与实现互相矛盾（复审意见 2）。
+///
+/// 现在系数有两条表示，由 `wide_digits` 二选一：
+///
+/// | 表示 | 何时使用 | 系数权威 |
+/// |---|---|---|
+/// | 窄：`coefficient : Int64` | 幅值能用 `Int64` 表示（含 `-2^63`，用 `Int64::MIN` + `negative`） | `wide_digits == None` |
+/// | 宽：`wide_digits : String` | 幅值超出 `Int64`（20..38 位） | `wide_digits == Some` |
+///
+/// **不变式**（构造期保证，测试锁定）：
+///   - `wide_digits` 为 `Some(s)` 时，`s` 只含 `'0'..'9'`、无前导零、
+///     且不为 `"0"`；此时 `coefficient` 恒为 `0`（不是"忽略"，是**没有值**）。
+///   - `wide_digits` 为 `None` 时，`coefficient` 是权威系数，允许为负
+///     （兼容 `from_parts` 的旧用法：`negative` 是符号权威、系数是幅值载体）。
+///
+/// 读系数的公开入口是 `magnitude_digits()`（绝对值十进制串）与
+/// `as_int64()`（窄表示才给 `Int64`）。直接读 `.coefficient` 的调用方必须先
+/// 判 `wide_digits == None`；宽值上直接读会读到占位的 0，把 10^30 当成 0。
 pub(all) struct Decimal {
   coefficient : Int64
   scale : Int32
@@ -66,10 +91,23 @@ pub(all) struct Decimal {
   sign_nibble : Int32?
   /// decode 读到的最左填充半字节（仅偶数位 packed，必须为 0）。
   pad_nibble : Int32?
+  /// 宽系数：绝对值的十进制数字串（无前导零、不为 `"0"`）。
+  /// `Some` 时 `coefficient` 恒为 0，本字段是唯一的系数权威。
+  wide_digits : String?
 }
 
 ///|
+/// 系数幅值的位数上限：38。
+///
+/// 数据描述侧的位数上限是 31（IBM `ARITH(EXTEND)` 的 PACKED-DECIMAL /
+/// numeric-edited 数字位上限）；38 是**值**（系数）的表示上限，与 GnuCOBOL 的
+/// 38 位十进制算术同口径。scale 对齐后系数最多 38 位，超出报错，不截断。
+let max_decimal_coefficient_digits : Int32 = 38
+
+///|
 /// 构造 Decimal（无原始字节信息；encode 会用默认符号写法 C / F）。
+///
+/// 窄构造：`coef` 是 `Int64`。超过 `Int64` 的系数走 `decimal_from_magnitude`。
 pub fn Decimal::from_parts(coef : Int64, scale : Int32, neg : Bool) -> Decimal {
   {
     coefficient: coef,
@@ -77,6 +115,7 @@ pub fn Decimal::from_parts(coef : Int64, scale : Int32, neg : Bool) -> Decimal {
     negative: neg,
     sign_nibble: None,
     pad_nibble: None,
+    wide_digits: None,
   }
 }
 
@@ -89,7 +128,151 @@ fn decimal_with_nibbles(
   sign_nibble : Int32?,
   pad_nibble : Int32?,
 ) -> Decimal {
-  { coefficient: coef, scale, negative: neg, sign_nibble, pad_nibble, }
+  {
+    coefficient: coef,
+    scale,
+    negative: neg,
+    sign_nibble,
+    pad_nibble,
+    wide_digits: None,
+  }
+}
+
+///|
+/// 去掉十进制串的前导零；全零（或空串）返回 `"0"`。
+fn strip_leading_zeros(s : StringView) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n && s[i] == '0' {
+    i = i + 1
+  }
+  if i == n {
+    "0"
+  } else {
+    s[i:].to_owned()
+  }
+}
+
+///|
+/// 十进制幅值串（可带前导零）→ 非负 `Int64`；超出 `Int64::MAX` 返回 `None`。
+fn magnitude_to_int64(s : StringView) -> Int64? {
+  let stripped = strip_leading_zeros(s)
+  if stripped.length() > 19 {
+    return None
+  }
+  let mut v : Int64 = 0L
+  for ch in stripped {
+    let digit = (ch.to_int() - '0'.to_int()).to_int64()
+    if v > (9223372036854775807L - digit) / 10L {
+      return None
+    }
+    v = v * 10L + digit
+  }
+  Some(v)
+}
+
+///|
+/// 十进制幅值串（可带前导零）→ `UInt64`；超出 `2^64 - 1` 返回 `None`。
+fn magnitude_to_uint64(s : StringView) -> UInt64? {
+  let stripped = strip_leading_zeros(s)
+  if stripped.length() > 20 {
+    return None
+  }
+  let mut v : UInt64 = 0UL
+  for ch in stripped {
+    let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+    if v > (18446744073709551615UL - digit) / 10UL {
+      return None
+    }
+    v = v * 10UL + digit
+  }
+  Some(v)
+}
+
+///|
+/// 由十进制幅值串造 `Decimal`：装得进 `Int64` 就用窄表示，否则用宽表示。
+///
+/// `magnitude` 只允许 `'0'..'9'`（可带前导零）；位数上限由调用方在解析
+/// 阶段把守（`max_decimal_coefficient_digits`）。
+fn decimal_from_magnitude(
+  magnitude : StringView,
+  scale : Int32,
+  negative : Bool,
+  sign_nibble : Int32?,
+  pad_nibble : Int32?,
+) -> Decimal {
+  let stripped = strip_leading_zeros(magnitude)
+  match magnitude_to_int64(stripped) {
+    Some(v) =>
+      {
+        coefficient: v,
+        scale,
+        negative,
+        sign_nibble,
+        pad_nibble,
+        wide_digits: None,
+      }
+    None =>
+      // `-2^63` 的幅值恰为 2^63，装不进 `Int64::MAX`，但 `Int64::MIN`
+      // 这一个位模式能精确表达它（补码没有 +2^63，只有它）。
+      if negative && stripped == "9223372036854775808" {
+        {
+          coefficient: -9223372036854775807L - 1L,
+          scale,
+          negative,
+          sign_nibble,
+          pad_nibble,
+          wide_digits: None,
+        }
+      } else {
+        {
+          coefficient: 0L,
+          scale,
+          negative,
+          sign_nibble,
+          pad_nibble,
+          wide_digits: Some(stripped),
+        }
+      }
+  }
+}
+
+///|
+/// 系数绝对值的十进制数字串（无前导零；零是 `"0"`）。
+pub fn Decimal::magnitude_digits(self : Decimal) -> String {
+  match self.wide_digits {
+    Some(s) => s
+    None => int64_abs_string(self.coefficient)
+  }
+}
+
+///|
+/// 系数是否走了宽表示（幅值超出 `Int64`）。
+pub fn Decimal::is_wide(self : Decimal) -> Bool {
+  match self.wide_digits {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+/// 数值是否为零（`-0` 也是零）。
+///
+/// 宽表示不承载 0，但这里对 `"0"` 也认：判据是**幅值串**，不是字段状态。
+pub fn Decimal::is_zero(self : Decimal) -> Bool {
+  self.magnitude_digits() == "0"
+}
+
+///|
+/// 窄表示的系数；宽表示返回 `None`。
+///
+/// 需要 `Int64` 的调用方（COMP 二进制、ODO 对象值、`CellValue::Int` 折叠）
+/// 必须用它，而不是直接读 `.coefficient` —— 宽值的 `.coefficient` 是占位 0。
+pub fn Decimal::as_int64(self : Decimal) -> Int64? {
+  match self.wide_digits {
+    Some(_) => None
+    None => Some(self.coefficient)
+  }
 }
 
 ///|
@@ -120,6 +303,9 @@ fn int64_abs_string(v : Int64) -> String {
 ///   - coefficient 为 0 时符号仍按 negative 输出（`-0.00`），与存储一致
 pub fn Decimal::to_string(self : Decimal) -> String {
   let sign = if self.negative { "-" } else { "" }
+  // 系数的绝对值串：窄表示走 Int64，宽表示直接是数字串（20..38 位）。
+  // 两条路径产出同一个形状，渲染逻辑不再关心系数存在哪里。
+  let digits = self.magnitude_digits()
   // 负 scale（尾随 P 缩放位）：值 = 系数 × 10^|scale|，十进制右移补零。
   // `9(3)PP` 存 123 → scale=-2 → "12300"。
   //
@@ -132,18 +318,17 @@ pub fn Decimal::to_string(self : Decimal) -> String {
   // （`Decimal::to_string 各种形态` 锁着 `-0.00`），小数位是存储宽度，
   // 尾随 P 只是隐式缩放，不占位。
   if self.scale < 0 {
-    if self.coefficient == 0L {
+    if digits == "0" {
       return "\{sign}0"
     }
     let sb = StringBuilder()
     sb.write_string(sign)
-    sb.write_string(int64_abs_string(self.coefficient))
+    sb.write_string(digits)
     for i = 0; i < -self.scale; i = i + 1 {
       sb.write_char('0')
     }
     return sb.to_string()
   }
-  let digits = int64_abs_string(self.coefficient)
   if self.scale == 0 {
     return "\{sign}\{digits}"
   }
@@ -477,7 +662,22 @@ fn decode_zoned(
       InvalidNumeric(base_offset, "empty zoned decimal digits (sign only)"),
     )
   }
-  let mut coef : Int64 = 0
+  // 手工 PicClause 可以声明任意宽度的 DISPLAY 数值（parser 的上限是 18 位）。
+  // 表示层承诺到 38 位（`max_decimal_coefficient_digits`），更宽的声明必须
+  // 在这里显式失败 —— 否则 decode 会产出一个 JSONL 读不回来的值
+  // （`parse_decimal_text` 只认 38 位），往返在文本路径上静默退化。
+  if dn > max_decimal_coefficient_digits {
+    return Err(
+      InvalidNumeric(
+        base_offset,
+        "zoned decimal field declares \{dn} digits, at most \{max_decimal_coefficient_digits} are supported",
+      ),
+    )
+  }
+  // 数字累计到**字符串**而不是 Int64：19 位以上（手工 PicClause 可以声明
+  // 更宽的 DISPLAY 数值）放不进 Int64，旧实现在这里报 "exceeds supported
+  // Int64 magnitude"，把合法声明变成一个实现限制（复审意见 2 同型）。
+  let digits_buf = StringBuilder()
   let mut embedded_negative = false
   // 记录实际读到的符号半字节，供 encode 原样写回（0xC 与 0xF 同为正号但字节不同）
   let mut sign_nib : Int32? = None
@@ -535,17 +735,7 @@ fn decode_zoned(
         ),
       )
     }
-    // parser 正常路径限制为 18 位；公开手工 PicClause 仍可能更宽。
-    // 在乘法前守卫，避免 19 位以上的正数十进制静默回绕成负 Int64。
-    if coef > (9223372036854775807L - lo.to_int64()) / 10L {
-      return Err(
-        InvalidNumeric(
-          digit_offset + i,
-          "zoned decimal exceeds supported Int64 magnitude",
-        ),
-      )
-    }
-    coef = coef * 10L + lo.to_int64()
+    digits_buf.write_char((0x30 + lo).unsafe_to_char())
   }
   // 无符号字段不接受负号 —— 存储说"我不带符号"，出现 0xD 就是数据错了。
   let negative = if sign_separate {
@@ -580,14 +770,16 @@ fn decode_zoned(
       ),
     )
   }
+  let magnitude = digits_buf.to_string()
+  let zero = strip_leading_zeros(magnitude) == "0"
   // SIGN SEPARATE 的零：独立符号字节不含符号半字节，`sign_nib` 恒 None。
   // 非空格写法（`F0 F0 F0 4E`）必须与全空格零区分，否则 encode 会把它
   // 改写成全空格。用 F 作标记（"数字区确实写出来了"）；只在正零上设，
   // 负零本来就因 `!negative` 不进入 BWZ 的空格分支。
-  if blank_when_zero && sign_separate && coef == 0L && !negative {
+  if blank_when_zero && sign_separate && zero && !negative {
     sign_nib = Some(0xF)
   }
-  Ok(decimal_with_nibbles(coef, scale, negative, sign_nib, None))
+  Ok(decimal_from_magnitude(magnitude, scale, negative, sign_nib, None))
 }
 
 ///|
@@ -610,12 +802,25 @@ fn decode_packed(
     return Err(InvalidNumeric(base_offset, "invalid packed decimal width"))
   }
   let has_pad = total_digits % 2 == 0
+  // 与 zoned 同一条表示上限：parser 声明上限是 31 位（ARITH(EXTEND)），
+  // 手工布局再宽也只能到表示层承诺的 38 位，超出显式失败。
+  if total_digits > max_decimal_coefficient_digits {
+    return Err(
+      InvalidNumeric(
+        base_offset,
+        "packed decimal field declares \{total_digits} digits, at most \{max_decimal_coefficient_digits} are supported",
+      ),
+    )
+  }
   if has_pad && bytes[0].to_int() >> 4 != 0 {
     return Err(
       InvalidNumeric(base_offset, "packed leading pad nibble must be zero"),
     )
   }
-  let mut coef : Int64 = 0L
+  // 系数按**十进制串**收集：31 位的 ARITH(EXTEND) 字段合法值可达 10^31-1，
+  // 19 位以上就超出 Int64。旧实现在 19 位处报 "exceeds supported Int64
+  // magnitude"，把 declared-supported 的 20..31 位字段整段否掉（复审意见 2）。
+  let digits_buf = StringBuilder()
   let first_digit = if has_pad { 1 } else { 0 }
   for k = first_digit; k < n * 2 - 1; k = k + 1 {
     let byte = bytes[k / 2].to_int()
@@ -625,17 +830,7 @@ fn decode_packed(
         InvalidNumeric(base_offset + k / 2, "packed digit nibble must be 0..9"),
       )
     }
-    // 与 zoned 同一边界：手工公开布局可以超过 parser 的 18 位上限，
-    // 不能让十进制系数在 Int64 里回绕后作为一个错误的负值返回。
-    if coef > (9223372036854775807L - digit.to_int64()) / 10L {
-      return Err(
-        InvalidNumeric(
-          base_offset + k / 2,
-          "packed decimal exceeds supported Int64 magnitude",
-        ),
-      )
-    }
-    coef = coef * 10L + digit.to_int64()
+    digits_buf.write_char((0x30 + digit).unsafe_to_char())
   }
   let sign = bytes[n - 1].to_int() & 0xF
   let negative = match sign {
@@ -661,8 +856,8 @@ fn decode_packed(
     )
   }
   Ok(
-    decimal_with_nibbles(
-      coef,
+    decimal_from_magnitude(
+      digits_buf.to_string(),
       scale,
       negative,
       Some(sign),
@@ -706,28 +901,32 @@ fn decode_binary(
       ),
     )
   }
-  let mut raw : Int64 = 0
+  // 先按**无符号位模式**读满 n 字节：8 字节容器能到 2^64-1
+  // （`PIC 9(18) COMP-5` 的上半段就是 2^63..2^64-1），Int64 装不下。
+  let mut raw : UInt64 = 0UL
   for i = 0; i < n; i = i + 1 {
-    raw = (raw << 8) | bytes[i].to_int().to_int64()
-  }
-  if !signed && raw < 0L {
-    return Err(
-      InvalidNumeric(
-        base_offset, "unsigned COMP value exceeds supported Int64 magnitude",
-      ),
-    )
+    raw = (raw << 8) | bytes[i].to_int().to_uint64()
   }
   let mut negative = false
+  let mut magnitude = raw
   if signed {
-    // 补码：最高位置 1 则为负
-    let sign_bit = 1L << (n * 8 - 1)
-    if (raw & sign_bit) != 0L {
+    // 补码：最高位置 1 则为负；幅值 = 取反加一（在 n 字节宽度内）
+    let sign_bit = 1UL << (n * 8 - 1)
+    if (raw & sign_bit) != 0UL {
       negative = true
-      // 取反加一得到绝对值（在 n 字节宽度内）
-      let mask = if n == 8 { -1L } else { (1L << (n * 8)) - 1L }
-      raw = ((raw ^ mask) & mask) + 1L
+      let mask : UInt64 = if n == 8 {
+        18446744073709551615UL
+      } else {
+        (1UL << (n * 8)) - 1UL
+      }
+      // `(raw ^ mask) + 1` 就是 n 字节内的取反加一：`raw ^ mask` 是补码
+      // 的按位取反，加 1 后得到幅值（`raw` 非零，所以不会溢出回 0）。
+      magnitude = ((raw ^ mask) & mask) + 1UL
     }
   }
+  // 幅值的十进制串是唯一权威：容量判定、错误消息、宽/窄表示的选取都看它，
+  // 不再经过 Int64 中转（`|2^63|` 与 2^64-1 都在这条路径上不再回绕）。
+  let digits = magnitude.to_string()
   // 十进制容量：声明的位数是权威，容器放得下不算数（与 encode_binary 同源）。
   // **COMP-5 例外**（2026-12-04 验收修复）：IBM「Computational items」明确
   // COMP-5 「can contain values up to the capacity of the native binary
@@ -741,20 +940,10 @@ fn decode_binary(
     }
     // **两侧必须对称**（CB-18）：`PIC S9(9)/S9(18) COMP` 的容器比声明的十进制
     // 位数宽（4 字节能存 -2147483648 的 10 位、8 字节能存 -2^63 的 19 位）。
-    // 取绝对值时 `|-2^63|` 在 Int64 里回绕成负数（补码没有 +2^63），旧的
-    // `raw >= dec_limit` 对负数恒假 → `80 00 00 00 00 00 00 00` 被当成合法的
-    // `-9223372036854775808` 输出，而 encode 一侧会拒绝同一份数据，verify 因此
-    // 报错 —— 两个方向给出互相矛盾的结论。
-    // `raw < 0` 只可能来自这次回绕（原值是 n 字节无符号模式，且 8 字节的
-    // 0x80.. 已被上面的补码分支处理），其真实数值是 `-(|raw| + 2^63)`，
-    // 必然超过任何 ≤ 10^18 - 1 的上限。用 int64_abs_string 把回绕后的位模式
-    // 渲染回可读的十进制（`raw == Int64::MIN` 时正是 -9223372036854775808）。
-    if raw < 0L || raw >= dec_limit {
-      let shown = if raw < 0L {
-        "-" + int64_abs_string(raw)
-      } else {
-        raw.to_string()
-      }
+    // 判据是**幅值的位数**，不是容器宽度：19 位的 2^63 与 20 位的
+    // 2^64-1 都在这里被拒，且报的是同一个「声明的十进制容量」口径。
+    if digits.length() > storage_digits {
+      let shown = if negative { "-" + digits } else { digits }
       return Err(
         InvalidNumeric(
           base_offset,
@@ -763,7 +952,7 @@ fn decode_binary(
       )
     }
   }
-  Ok(Decimal::from_parts(raw, scale, negative))
+  Ok(decimal_from_magnitude(digits, scale, negative, None, None))
 }
 
 ///|
@@ -1088,8 +1277,14 @@ fn decode_field(
                 // BWZ 的数值 0 必须保留 Decimal：全空格零（sign=None）与
                 // 非空格零（sign=F/C）要被 encode 区分，collapse 成 Int
                 // 会丢掉字节身份（2026-11-11 审计）。
-                !(pic.blank_when_zero && d.coefficient == 0L) {
-                Ok(Int(d.coefficient))
+                !(pic.blank_when_zero && d.is_zero()) {
+                // 只有窄系数能折成 Int：宽系数（20..38 位）没有 Int64
+                // 表示，折过去就是静默截断。手工布局可以声明更宽的
+                // DISPLAY 数值，这里必须原样保留 Decimal。
+                match d.as_int64() {
+                  Some(v) => Ok(Int(v))
+                  None => Ok(Decimal(d))
+                }
               } else {
                 Ok(Decimal(d))
               }
@@ -1284,22 +1479,36 @@ fn odo_count_value(offset : Int32, v : CellValue) -> Result[Int32, DecodeError] 
         Ok(n.to_int())
       }
     Decimal(d) =>
-      if d.scale != 0 || (d.negative && d.coefficient != 0L) {
+      if d.scale != 0 || (d.negative && !d.is_zero()) {
         Err(
           InvalidNumeric(
             offset,
             "OCCURS DEPENDING ON object must be an unsigned integer, got \{d.to_string()}",
           ),
         )
-      } else if d.coefficient > 2147483647L {
-        Err(
-          InvalidNumeric(
-            offset,
-            "OCCURS DEPENDING ON object value \{d.coefficient} is outside Int32 range",
-          ),
-        )
       } else {
-        Ok(d.coefficient.to_int())
+        // 宽系数（20..38 位）不可能落进 Int32；`as_int64` 给 None 就是
+        // 「越界」，与窄值越过 2^31 同一条报错口径，而不是读占位 0。
+        match d.as_int64() {
+          None =>
+            Err(
+              InvalidNumeric(
+                offset,
+                "OCCURS DEPENDING ON object value \{d.to_string()} is outside Int32 range",
+              ),
+            )
+          Some(v) =>
+            if v > 2147483647L {
+              Err(
+                InvalidNumeric(
+                  offset,
+                  "OCCURS DEPENDING ON object value \{v} is outside Int32 range",
+                ),
+              )
+            } else {
+              Ok(v.to_int())
+            }
+        }
       }
     // **JSONL 数字是 `Text`，不是 `Int`**（2026-12-04 ODO 闭环）：
     // `parse_jsonl_row` 对 JSON 数字统一落 `Text`，由 encode_field 按字段 PIC

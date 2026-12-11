@@ -207,10 +207,14 @@ pub fn RecordLayout::covered_bytes(self : RecordLayout) -> Int
 > 所以 `05 G USAGE COMP-3. 10 X PIC 9(25).` 与 `PIC 9(25) COMP-3` 都接受，
 > 而 `PIC 9(19)`（Display）仍被拒绝。
 >
-> **位数上限不是取值上限**：`Decimal.coefficient` 是 `Int64`，任何字段的
-> **绝对值**必须 ≤ `2^63-1`。`PIC 9(31) COMP-3` 的 16 字节宽度可解析、可
-> 布局，但值超过 Int64 时 decode 报 `packed decimal exceeds supported
-> Int64 magnitude`，绝不回绕。8 字节无符号 `COMP-5` 的上半段同理。
+> **位数上限就是取值上限的载体**（2026-12-11 复审修订）：系数的表示是
+> 任意精度十进制 —— 装得进 `Int64` 用窄表示（`coefficient`），装不进用宽表示
+> （`wide_digits`，19..38 位数字串）。所以 `PIC S9(31) COMP-3` 的合法值到
+> `10^31 − 1` 全部可用，decode 不再在 19 位处报
+> `packed decimal exceeds supported Int64 magnitude`。
+> 表示层上限 38 位（GnuCOBOL 的十进制算术口径）是护栏：手工构造的、
+> 超过 38 位的字段在 decode/encode 两侧显式报错。回归：
+> `src/wide_decimal_test.mbt`、`src/manual_numeric_overflow_test.mbt`。
 
 > **`COMP-5` / `COMPUTATIONAL-5` 是独立 Usage**（2026-12-04 验收修复）：
 > 存储宽度与 `COMP` 相同（1-4 位 → 2 字节，5-9 → 4，10-18 → 8），但取值上限
@@ -219,9 +223,9 @@ pub fn RecordLayout::covered_bytes(self : RecordLayout) -> Int
 > the native binary representation (2, 4, or 8 bytes)"。
 > `PIC S9(4) COMP-5` 接受 -32768..32767，`PIC 9(4) COMP-5` 接受 0..65535；
 > decode/encode 两侧跳过十进制容量校验，只保留容器溢出检查。
-> **Int64 系数边界**：8 字节无符号的 `> 2^63-1` 上半段显式拒绝（不静默
-> 回绕）；2/4 字节满量程与 8 字节 ≤ Int64 都支持。回归
-> `src/comp5_range_test.mbt` / `src/acceptance_20261204_test.mbt`。
+> **8 字节满量程**（2026-12-11）：有符号 −2^63..2^63−1、无符号 0..2^64−1
+> 全部支持（`FF×8` → `18446744073709551615`），不再有「Int64 上半段拒绝」
+> 的实现边界。回归 `src/comp5_range_test.mbt` / `src/acceptance_20261204_test.mbt`。
 
 **权威布局答案（已用 Python 交叉核对，测试必须匹配）：**
 
@@ -280,15 +284,28 @@ pub(all) enum FloatMode {
 }
 
 pub(all) struct Decimal {
-  coefficient : Int64      // 去掉小数点的整数部分；绝对值上限 2^63-1
+  coefficient : Int64      // 窄表示：系数幅值（含 -2^63 的 Int64::MIN 形态）；wide_digits 为 Some 时恒为 0
   scale : Int              // 小数位数
   negative : Bool
   sign_nibble : Int?       // decode 读到的符号半字节（A/C/E/F 正，B/D 负），用于字节保真
   pad_nibble : Int?        // decode 读到的 packed 前导填充半字节（仅允许 0）
+  wide_digits : String?    // 追加（0.1.11）：宽表示，系数绝对值的十进制串（无前导零、不为 "0"、19..38 位）
 }
 
 pub fn Decimal::to_string(self : Decimal) -> String
 pub fn Decimal::from_parts(coef : Int64, scale : Int, neg : Bool) -> Decimal
+pub fn Decimal::magnitude_digits(self : Decimal) -> String  // 追加（0.1.11）：|系数| 的十进制串
+pub fn Decimal::is_wide(self : Decimal) -> Bool              // 追加（0.1.11）
+pub fn Decimal::is_zero(self : Decimal) -> Bool             // 追加（0.1.11）：-0 也算零
+pub fn Decimal::as_int64(self : Decimal) -> Int64?          // 追加（0.1.11）：宽表示为 None
+
+> **`Decimal` 的两条表示与不变式**（0.1.11）：`wide_digits == None` 时
+> `coefficient` 是系数权威（可负，`negative` 是符号权威）；`wide_digits == Some(s)`
+> 时 `s` 是系数**绝对值**的权威，`coefficient` 恒为 0。需要 `Int64` 的调用方
+> （COMP 二进制、ODO 对象值）用 `as_int64()` 而不是直接读 `.coefficient` ——
+> 宽值上直接读会拿到占位的 0。不变式由 `src/wide_decimal_test.mbt` 锁定。
+> `align_scale` 的输出也收敛到这条契约：放大后的系数恒为幅值（旧实现
+> 会把负系数乘成负数、同时保留 `negative`，同一个负号表达两次）。
 
 pub(all) enum DecodeError {
   RecordTooShort(expected : Int, actual : Int)

@@ -145,9 +145,14 @@ test "align_scale：放大时保留负号" {
   let d = Decimal::from_parts(-7L, 0, true)
   match align_scale(d, 3, 0) {
     Ok(aligned) => {
-      inspect(aligned.coefficient, content="-7000")
+      // 2026-12-11：对齐后系数**恒为幅值**，符号只由 `negative` 表达。
+      // 旧实现把负系数乘成 -7000 再带着 negative=true，同一个负号表达两次；
+      // 宽系数（数字串）没有"负号"这种形态，两条路径必须收敛到同一表示。
+      inspect(aligned.coefficient, content="7000")
       inspect(aligned.scale, content="3")
       inspect(aligned.negative, content="true")
+      // 输出不变：仍然是 -7.000。
+      inspect(aligned.to_string(), content="-7.000")
     }
     Err(_) => inspect(false, content="true")
   }
