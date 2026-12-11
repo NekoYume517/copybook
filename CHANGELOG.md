@@ -22,7 +22,7 @@
 
 ```
 $ copybook decode --copybook v31.cpy --data v31.dat     # S9(31) COMP-3，31 个 9
-decode: invalid numeric at offset 0: packed decimal exceeds supported Int64 magnitude
+decode: invalid numeric at offset 9: packed decimal exceeds supported Int64 magnitude
 exit=1
 ```
 
