@@ -1,4 +1,66 @@
 ///|
+/// 定点十进制字面量的**有效数字位数**（`-?digits(.digits)?`，去前导零）。
+///
+/// 不是定点形态（指数写法的原文、非数字）返回 `None`。调用方只对 JSON 的
+/// **原文**做这项判定：指数形态由 `expand_exponent_decimal` 展开后直接使用，
+/// 展开结果不参与 38 位判定（float 字段的 `1e+300` 展开成 301 位是合法的）。
+fn decimal_literal_digit_count(s : StringView) -> Int32? {
+  let cs = s.to_array()
+  let n = cs.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  if cs[0] == '-' || cs[0] == '+' {
+    i = 1
+  }
+  let digits : Array[Char] = []
+  let mut seen_digit = false
+  let mut seen_dot = false
+  while i < n {
+    let c = cs[i]
+    if c == '.' {
+      if seen_dot {
+        return None
+      }
+      seen_dot = true
+    } else if c >= '0' && c <= '9' {
+      seen_digit = true
+      digits.push(c)
+    } else {
+      return None
+    }
+    i = i + 1
+  }
+  if !seen_digit {
+    return None
+  }
+  Some(strip_leading_zeros(String::from_array(digits)).length())
+}
+
+///|
+/// 一个**语法合法**的定点十进制字面量若超过 38 位有效数字，返回显式错误文案；
+/// 否则 `None`。
+///
+/// E3（第十二轮评审）：`parse_decimal_text` 对 >38 位返回 `None`，但调用方
+/// 把它和「不是十进制字面量」混成一个失败原因，于是回落到
+/// `format_json_number(Double)` —— 40 位金额被静默舍入成 17 位。这里在回落
+/// 之前先看原文：位数超域必须报错，不能让 Double 接手。
+fn decimal_literal_overflow_detail(s : String) -> String? {
+  match decimal_literal_digit_count(s) {
+    Some(n) =>
+      if n > max_decimal_coefficient_digits {
+        Some(
+          "decimal coefficient would need \{n} digits, at most \{max_decimal_coefficient_digits} are supported: the literal has more significant digits than a Decimal can carry, so it is refused instead of being rounded through Double",
+        )
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+///|
 /// 该键是否是 API.md §6 表格里文档化的保留键（C3，2026-11-17 审计）。
 ///
 /// 白名单就是那张表的 6 行 —— 新增保留键必须先写进文档，否则手写 JSONL 的
@@ -389,8 +451,27 @@ fn parse_jsonl_row_indexed(
               Some(r) =>
                 match parse_decimal_text(r) {
                   Some(_) => r
-                  None =>
+                  None => {
+                    // **只有定点字段拒绝 38 位以上的字面量**（E3）：
+                    // COMP-1 / COMP-2 的值本来就是 double，长十进制字面量的
+                    // 正确语义是 round-to-nearest（`1e+300` 这类指数形态也
+                    // 一样）。对它们保留旧回落，不把 float 输入变成错误。
+                    let is_float = match field.pic.usage {
+                      Comp1 => true
+                      Comp2 => true
+                      _ => false
+                    }
+                    if !is_float {
+                      match decimal_literal_overflow_detail(r) {
+                        Some(detail) => return Err(detail)
+                        None => ()
+                      }
+                    }
                     match expand_exponent_decimal(r) {
+                      // **展开后的串不再做 38 位判定**：指数形态 `1e+300`
+                      // 展开成 301 位是 float 字段的合法输入（`parse_double`
+                      // 读回同一个 double）；Decimal 字段若装不下，会在
+                      // encode 侧显式报 "cannot parse"，同样不经过 Double。
                       Some(x) => x
                       None =>
                         match expand_exponent_decimal(format_json_number(d)) {
@@ -398,6 +479,7 @@ fn parse_jsonl_row_indexed(
                           None => format_json_number(d)
                         }
                     }
+                  }
                 }
               None =>
                 match expand_exponent_decimal(format_json_number(d)) {
@@ -618,7 +700,21 @@ fn parse_jsonl_row_indexed(
             let consistent = valid_float_text &&
               ((f.is_nan() && byte_value.is_nan()) || f == byte_value)
             if value_text is None {
-              out[field.path] = FloatRaw(byte_value, bs)
+              // **重定义视图的「没有值」不物化**（第十二轮评审 E2，与
+              // `__nibbles` 的 null 守卫同一条规则）：视图的 null / 缺键 /
+              // 空串在契约里都是「这一段我不写，字节由主视图决定」（API.md §6
+              // 的视图跳过 / A2 的 null 语义）。旧实现无条件
+              // `out[field.path] = FloatRaw(byte_value, bs)`，于是
+              // `{"R.M":"ZZZZZZZZ","R.V.F":null,"__float_hex":{…}}` 用 decode
+              // 的旧字节把 M 的编辑整段覆盖，exit 0、零提示。
+              //
+              // 非视图浮点字段保持原行为：旁路键是字节真值，行里没给值就按
+              // 声明的字节写回（`jsonl_float_hex_absent_value_test` 锁着）。
+              // 视图跳过写入后若暴露了无载体空洞，`encode_record` 的
+              // `report.open_gaps` 会按 InvalidBypass 报出来，不会静默补 0x40。
+              if !field.is_redefining {
+                out[field.path] = FloatRaw(byte_value, bs)
+              }
             } else if consistent {
               out[field.path] = FloatRaw(f, bs)
             } else if !valid_float_text {

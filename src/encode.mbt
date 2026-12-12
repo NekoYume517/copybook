@@ -51,6 +51,12 @@ fn Writer::to_bytes(self : Writer) -> Bytes {
 }
 
 ///|
+/// 缓冲区的记录长度（字节数）。空洞回填的区间守卫用。
+fn Writer::length(self : Writer) -> Int32 {
+  self.buf.length()
+}
+
+///|
 /// 把 `Decimal` 拆成"数字串 + 符号"。
 ///
 /// 数字串是系数**绝对值**的十进制表示（不含符号），长度可能**短于**
@@ -1776,7 +1782,7 @@ fn restore_from_superset(
   sup_gaps : Array[(Int32, Int32)],
   cur_gaps : Array[(Int32, Int32)],
   bs : Bytes,
-) -> Unit {
+) -> DecodeError? {
   restore_overlaps(w, sup_gaps, cur_gaps, bs)
 }
 
@@ -1794,10 +1800,21 @@ fn restore_overlaps(
   spec : Array[(Int32, Int32)],
   cur : Array[(Int32, Int32)],
   bs : Bytes,
-) -> Unit {
+) -> DecodeError? {
   let cur_n = intervals_normalize(cur)
   let mut idx = 0
   for (s, e) in spec {
+    // **区间必须整段落在记录内**（第十二轮评审 E1）：几何来自调用方时，
+    // `gaps_within` 只证明它落在某个空洞超集里；若超集是用旧布局/静态上界
+    // 算的，这里就会往记录末尾之外写 —— `Writer::set` 的 Array::set 越界是
+    // wasm trap，不是 DecodeError。守卫放在唯一的回填实现上，所有入口共享。
+    if s < 0 || e < s || e > w.length() {
+      return Some(
+        InvalidBypass(
+          "gap interval [\{s},\{e}) is outside the record's [0,\{w.length()}) byte range: a hole snapshot may never write past the record end",
+        ),
+      )
+    }
     // 只走与该区间相交的 cur 段：`cur_n` 升序，`ci` 单调前进。
     let mut k = 0
     while k < cur_n.length() && cur_n[k].1 <= s {
@@ -1823,6 +1840,7 @@ fn restore_overlaps(
     }
     idx = idx + (e - s)
   }
+  None
 }
 
 ///|
@@ -1921,7 +1939,7 @@ fn restore_at_gaps(
   spec : Array[(Int32, Int32)],
   cur : Array[(Int32, Int32)],
   bs : Bytes,
-) -> Unit {
+) -> DecodeError? {
   restore_overlaps(w, spec, cur, bs)
 }
 
@@ -2148,6 +2166,74 @@ fn check_layout_encode_bounds(layout : RecordLayout) -> DecodeError? {
 }
 
 ///|
+/// ODO 行的**多余元素键对账**（第十二轮评审 E4）。
+///
+/// `encode_record_with` 用按对象值重编译的 `actual_layout` 逐字段写出；静态
+/// 布局按声明上界展开，因此 `R.ITEMS(3)` 这种「静态有、实际没有」的键不会
+/// 被任何字段读到 —— 旧实现让值**静默消失**（exit 0）。这里把输入 map 的
+/// 普通键与两套布局对账：只在静态布局里存在的键必须显式失败，并点名它落在
+/// 哪个 ODO 项的运行期 count 之外。
+///
+/// 与「缺键」方向严格分开：缺元素按未赋值存储补空格是已文档化行为
+/// （CB-20-3），不属于本函数管辖。
+fn check_odo_surplus_keys(
+  static_layout : RecordLayout,
+  actual_layout : RecordLayout,
+  values : Map[String, CellValue],
+) -> DecodeError? {
+  let actual_paths : Map[String, Bool] = Map([])
+  for f in actual_layout.fields {
+    actual_paths[f.path] = true
+  }
+  let static_paths : Map[String, Bool] = Map([])
+  for f in static_layout.fields {
+    static_paths[f.path] = true
+  }
+  // 计数错误已经由 `layout_with_odo_counts_from_values` 在上游报过；这里
+  // 只做键对账，拿不到次数时不抢错误通道。
+  let resolved = match odo_counts_from_values(static_layout, values) {
+    Ok(r) => r
+    Err(_) => return None
+  }
+  let pairs : Array[(String, String)] = []
+  collect_odo_pairs(static_layout.source_specs, "", pairs)
+  for key in values.keys() {
+    // 保留键（__tail_hex 等）由空洞逻辑自己处理。
+    if key.length() >= 2 && key[0] == '_' && key[1] == '_' {
+      continue
+    }
+    if !static_paths.contains(key) || actual_paths.contains(key) {
+      continue
+    }
+    let lower = key.to_lower()
+    let mut owner = ""
+    let mut count = -1
+    for (odo_path, _) in pairs {
+      let prefix = odo_path.to_lower()
+      if lower.has_prefix(prefix + ".") || lower.has_prefix(prefix + "(") {
+        owner = odo_path
+        count = match resolved.counts.get(prefix) {
+          Some(n) => n
+          None => -1
+        }
+        break
+      }
+    }
+    let where_desc = if count >= 0 {
+      "runtime OCCURS DEPENDING ON count \{count} of '\{owner}'"
+    } else {
+      "runtime OCCURS DEPENDING ON extent"
+    }
+    return Some(
+      InvalidJson(
+        "field '\{key}' lies outside the \{where_desc}: element values beyond the ODO object value are undefined, so this row would silently drop '\{key}'; give only the elements that exist for this row (missing elements are unassigned storage, surplus ones are REFUSED)",
+      ),
+    )
+  }
+  None
+}
+
+///|
 /// 编码一条记录。
 ///
 /// 缺失的字段按 `Null` 处理：
@@ -2194,6 +2280,15 @@ fn encode_record_with(
   match facts.bounds_error {
     Some(e) => return Err(e)
     None => ()
+  }
+  // **ODO 多余元素键对账**（第十二轮评审 E4）：静态布局按上界展开，实际
+  // 布局只到运行期 count；输入里落在「静态有、实际没有」区间的键必须报错，
+  // 不能让值静默消失。
+  if has_odo {
+    match check_odo_surplus_keys(layout, actual_layout, values) {
+      Some(e) => return Err(e)
+      None => ()
+    }
   }
   let w = Writer::new(actual_layout.byte_length)
   for field in actual_layout.fields {
@@ -2251,9 +2346,19 @@ fn encode_record_with(
     gaps : Array[(Int32, Int32)],
     bs : Bytes,
     absolute : Bool,
-  ) -> Unit {
+  ) -> DecodeError? {
     let mut idx = 0
     for (s, e) in gaps {
+      // **区间必须整段落在记录内**（第十二轮评审 E1）：这条闭包只处理
+      // `gap_carrier_report` / 布局算出的区间；若上游把静态布局的区间传进来，
+      // Writer::set 会越界。让它在唯一入口显式失败，绝不写出记录。
+      if s < 0 || e < s || e > w.length() {
+        return Some(
+          InvalidBypass(
+            "hole interval [\{s},\{e}) is outside the record's [0,\{w.length()}) byte range: a hole snapshot may never write past the record end",
+          ),
+        )
+      }
       let mut i = s
       while i < e {
         let src = if absolute { i } else { idx }
@@ -2267,6 +2372,7 @@ fn encode_record_with(
         i = i + 1
       }
     }
+    None
   }
   // **没有静态空洞 ⇒ 没有动态空洞**（2026-12-03 性能轮）：动态洞集是静态
   // 洞集的子集（`written_intervals(…, Some(row))` 只会比 `None` 多写，所以
@@ -2318,12 +2424,15 @@ fn encode_record_with(
       if report.missing > 0 {
         return Err(
           InvalidBypass(
-            "__record_bytes does not cover every remaining hole byte: \{report.missing} byte(s) have no source, so this row is REFUSED instead of being patched with 0x40 (got \{bs.length()} byte(s) for a \{layout.byte_length}-byte layout)",
+            "__record_bytes does not cover every remaining hole byte: \{report.missing} byte(s) have no source, so this row is REFUSED instead of being patched with 0x40 (got \{bs.length()} byte(s) for a \{actual_layout.byte_length}-byte layout)",
           ),
         )
       }
       // 内存路径：只回填「有载体覆盖」的区间，按绝对偏移取字节。
-      restore(report.carried, bs, true)
+      match restore(report.carried, bs, true) {
+        Some(e) => return Err(e)
+        None => ()
+      }
     }
     _ => {
       // JSONL 路径：各键独立回填（缺哪个就跳过哪个）。
@@ -2360,7 +2469,7 @@ fn encode_record_with(
         Some(Bytes(bs)) =>
           match tail_spec {
             Some(spec) => {
-              let sup = primary_tail_gaps(layout, None)
+              let sup = primary_tail_gaps(actual_layout, None)
               if gap_total(spec) != bs.length() {
                 return Err(
                   InvalidBypass(
@@ -2394,29 +2503,36 @@ fn encode_record_with(
                   ),
                 )
               }
-              let current_tail = primary_tail_gaps(layout, Some(values))
-              if !tail_spec_reaches_record_end(spec, layout.byte_length) &&
+              let current_tail = primary_tail_gaps(actual_layout, Some(values))
+              if !tail_spec_reaches_record_end(spec, actual_layout.byte_length) &&
                 !tail_spec_equals_current(spec, current_tail) {
                 return Err(
                   InvalidBypass(
-                    "__tail_gap must be either a single interval ending at the record end (offset \{layout.byte_length}) or exactly the current tail gap(s) \{gap_ranges_to_spec(current_tail)}: any other geometry omits a byte of a real hole (silently patched to 0x40) or spans a written byte, so it is never a decode output",
+                    "__tail_gap must be either a single interval ending at the record end (offset \{actual_layout.byte_length}) or exactly the current tail gap(s) \{gap_ranges_to_spec(current_tail)}: any other geometry omits a byte of a real hole (silently patched to 0x40) or spans a written byte, so it is never a decode output",
                   ),
                 )
               }
-              restore_at_gaps(
-                w,
-                spec,
-                primary_tail_gaps(layout, Some(values)),
-                bs,
-              )
+              match
+                restore_at_gaps(
+                  w,
+                  spec,
+                  primary_tail_gaps(actual_layout, Some(values)),
+                  bs,
+                ) {
+                Some(e) => return Err(e)
+                None => ()
+              }
             }
             None => {
               // 旧 JSONL（没有 `__tail_gap`）：与 B1 之前**逐字一致**的三条分支，
               // 这是旧文件迁移的前提（不猜位置、不做静默修补）。
-              let gaps = primary_tail_gaps(layout, Some(values))
+              let gaps = primary_tail_gaps(actual_layout, Some(values))
               let need = gap_total(gaps)
               if bs.length() == need {
-                restore(gaps, bs, false)
+                match restore(gaps, bs, false) {
+                  Some(e) => return Err(e)
+                  None => ()
+                }
               } else if need == 0 {
                 // **空洞已经被字段值全覆盖 = 快照整条被编辑取代**（2026-11-12
                 // 审计，HANDOVER 16.5 遗留第 2 条）：快照字节全部落在尾部区间
@@ -2427,9 +2543,12 @@ fn encode_record_with(
               } else {
                 // 编辑视图导致空洞收缩时，快照的长度对应「全视图不写」的超集。
                 // 只回填当前仍是空洞的位置（编辑优先）；其它长度按 CB-A2 报错。
-                let sup = primary_tail_gaps(layout, None)
+                let sup = primary_tail_gaps(actual_layout, None)
                 if bs.length() == gap_total(sup) {
-                  restore_from_superset(w, sup, gaps, bs)
+                  match restore_from_superset(w, sup, gaps, bs) {
+                    Some(e) => return Err(e)
+                    None => ()
+                  }
                 } else {
                   return Err(
                     InvalidBypass(
@@ -2482,7 +2601,7 @@ fn encode_record_with(
         Some(Bytes(bs)) =>
           match filler_spec {
             Some(spec) => {
-              let sup = filler_gaps(layout, None)
+              let sup = filler_gaps(actual_layout, None)
               if gap_total(spec) != bs.length() {
                 return Err(
                   InvalidBypass(
@@ -2507,7 +2626,7 @@ fn encode_record_with(
                   ),
                 )
               }
-              let current = filler_gaps(layout, Some(values))
+              let current = filler_gaps(actual_layout, Some(values))
               // **空几何是「显式未赋值」，不是「被截断的几何」**（CB-20-3，
               // 2026-11-28）：API.md §6 的判据表明确把
               // `"__filler_gap":[]` + `"__filler_hex":""` 列为「正常编码，
@@ -2518,29 +2637,38 @@ fn encode_record_with(
               // 结论。空 spec 是调用方**声明**「这里确实没有原始字节」，
               // 与「非空 spec 但漏了某个洞」语义不同：后者仍然报错。
               if spec.length() > 0 &&
-                !filler_snapshot_complete(layout, spec, current) {
+                !filler_snapshot_complete(actual_layout, spec, current) {
                 return Err(
                   InvalidBypass(
                     "__filler_gap omits a static FILLER/layout gap: those bytes have no source, so this row is REFUSED instead of being patched with 0x40",
                   ),
                 )
               }
-              restore_at_gaps(w, spec, current, bs)
+              match restore_at_gaps(w, spec, current, bs) {
+                Some(e) => return Err(e)
+                None => ()
+              }
             }
             None => {
               // 旧 JSONL（没有 `__filler_gap`）：与 B1 之前逐字一致。
-              let gaps = filler_gaps(layout, Some(values))
+              let gaps = filler_gaps(actual_layout, Some(values))
               let need = gap_total(gaps)
               if bs.length() == need {
-                restore(gaps, bs, false)
+                match restore(gaps, bs, false) {
+                  Some(e) => return Err(e)
+                  None => ()
+                }
               } else if need == 0 {
                 // 与 `__tail_hex` 同一规则：中部空洞被字段值全覆盖时，快照整体
                 // 是过时快照，丢弃不会丢信息。
                 ()
               } else {
-                let sup = filler_gaps(layout, None)
+                let sup = filler_gaps(actual_layout, None)
                 if bs.length() == gap_total(sup) {
-                  restore_from_superset(w, sup, gaps, bs)
+                  match restore_from_superset(w, sup, gaps, bs) {
+                    Some(e) => return Err(e)
+                    None => ()
+                  }
                 } else {
                   return Err(
                     InvalidBypass(
@@ -2593,8 +2721,8 @@ fn encode_record_with(
         }
         // 说明该给哪把键：尾部洞 vs 中部洞
         let mut hint = ""
-        let tail_now = primary_tail_gaps(layout, Some(values))
-        let filler_now = filler_gaps(layout, Some(values))
+        let tail_now = primary_tail_gaps(actual_layout, Some(values))
+        let filler_now = filler_gaps(actual_layout, Some(values))
         if gap_intersects(report.open_gaps, tail_now) {
           hint = hint + " __tail_hex"
         }
@@ -2646,12 +2774,13 @@ pub fn encode_records(
     let out : Array[Byte] = []
     let mut first_len = -1
     let mut index = 0
+    // **与单条入口走完全同一条路径**（第十二轮评审 E1/E4）：不要先在外面
+    // 重编译再把 actual layout 传进去 —— 那样 `encode_record_with` 会把
+    // 「actual」当成静态布局，既丢失 ODO 多余元素键的对账依据，也让两个
+    // 公开编码器在同一个行上走两套语义。内部按行重编译即可，长度从结果字节取。
+    let static_facts = layout_facts(layout)
     for row in rows {
-      let actual = match layout_with_odo_counts_from_values(layout, row) {
-        Ok(l) => l
-        Err(e) => return Err(e)
-      }
-      let bytes = match encode_record_with(actual, layout_facts(actual), row) {
+      let bytes = match encode_record_with(layout, static_facts, row) {
         Ok(b) => b
         Err(e) => return Err(e)
       }

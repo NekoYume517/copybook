@@ -6,7 +6,213 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
-## [0.1.15] — 2026-12-13（**本版未发布**，只提交）
+## [0.1.16] — 2026-12-13（第十二轮评审）
+
+这一轮**四个面并行打**（parser/lexer、layout+output、encode/decode/jsonl、CLI+文档），
+每条 finding 都必须先跑出可复现样例再判。结果：**17 条代码缺陷 + 4 条文档契约漂移**，
+全部修掉；另有 3 条**记录不改**（见末尾）。测试 1038 → 1095。
+`0.1.15` 当时只提交未发布，本版把它一并发出。
+
+四条最贵的都是**静默**的：一条静默丢值、一条静默覆盖主视图编辑、一条把金额末位
+舍掉、一条把上游唯一的 JSONL 产物原地覆盖成二进制 —— 全部 `exit 0`、零提示。
+
+### Fixed — 静默错值 / 静默丢数据（`exit 0`，四条）
+
+**ODO 行里超出运行期 `count` 的元素值被静默丢弃**（`scratch` 实测「EF」消失）：
+
+```cobol
+01  ODO-REC.
+    05  CNT   PIC 9(1).
+    05  ITEMS OCCURS 1 TO 5 TIMES DEPENDING ON CNT PIC X(2).
+    05  TAIL  PIC X(2).
+```
+
+`{"CNT":2,"ITEMS(1)":"AB","ITEMS(2)":"CD","ITEMS(3)":"EF","TAIL":"XY"}` 一行
+`encode` 得 `encoded 1 record(s), 7 bytes`，`EF` 不在产物里，`stderr` 零字节，
+`verify` 还报 `byte-identical`。同一个键写成 `ITEMS(6)`（超声明上界）反而 `exit 1`。
+根因：`encode_record_with` 重编译出 `actual_layout` 后只遍历它的字段，输入 map 里
+「静态有、按本行 count 没有」的普通键从来没人对账（保留键有对账）。
+现在显式报 `field 'R.ITEMS(3)' lies outside the runtime OCCURS DEPENDING ON count 2`。
+回归：`src/review13_odo_surplus_element_wbtest.mbt`。
+
+**`__float_hex` 把 `null` 的重定义视图物化成 `FloatRaw`，静默覆盖主视图的编辑**：
+
+```cobol
+01  R.
+    05  M PIC X(8).
+    05  V REDEFINES M.
+        10  F PIC S9(9) COMP-2.
+```
+
+把 decode 出来的行改成 `{"R.M":"ZZZZZZZZ","R.V.F":null,"__float_hex":{…原来那串…}}`
+再 `encode`：`exit 0`，落盘还是**旧字节** —— `M` 的编辑与视图的 `null` 一起被丢。
+删掉 `__float_hex` 则 `M` 生效，说明旁路键把它俩都劫持了。根因：`jsonl.mbt` 的
+`__float_hex` 分支把「缺键 / `null` / 空串」一律物化成 `FloatRaw`，而同文件
+`__nibbles` 分支有 `!field.is_redefining` 守卫 —— 两条旁路两套规则。
+回归：`src/review13_float_view_null_wbtest.mbt`。
+
+**有效数字超过 38 位的定点字面量经 `Double` 舍入后落盘**：
+
+```
+{"R.A":1.234567890123456789012345678901234567890}   → 落盘 …1234567890123456700C
+{"R.A":1234567890123456789012345678901234567890}   → 拒收（正确）
+```
+
+`parse_decimal_text` 因 >38 位返回 `None`，调用方分不清「不是十进制字面量」与
+「是十进制但超域」，于是回落 `Double`：19 位有效数字被改成 17 位、`exit 0`、零提示。
+现在显式报 `decimal coefficient would need 40 digits, at most 38 are supported` 并
+拒绝该行；指数记法的无损展开不受影响（展开结果不参与 38 位判定）。
+回归：`src/review13_decimal_literal_digits_wbtest.mbt`。
+
+**`encode --out` 与 `--json` 是同一文件的另一种拼写时，仍原地覆盖输入**：
+
+```bash
+copybook encode --copybook r.cpy --json rows.jsonl --out .\rows.jsonl   # exit 0，267 → 54 字节
+copybook encode --copybook r.cpy --json ..\s\rows.jsonl --out D:\…\s\rows.jsonl  # 同型
+```
+
+完全同拼写与「只差大小写」都正确 `exit 2`，只有**中段 `.`** 与**相对/绝对同一文件**
+漏判。断言判据从裸词法比较换成 `path_identity`：按分量折叠 `.`、相对路径补 CWD、
+`..` 纯词法出栈（仍不 `realpath`、不解符号链接 —— 已声明边界）。
+回归：`cmd/copybook/review13_out_path_identity_wbtest.mbt`。
+
+### Fixed — 合法输入被拒（三条）
+
+**`VALUE` 的 10..18 位整数字面量被词法层按「级别号安全上限」拒收**：
+
+```
+05  A PIC 9(10) VALUE 1000000000.   → 2:27: 数字 '1000000000' 超出 Int32 范围（最多 9 位）
+```
+
+同一个数值写成 `VALUE +1000000000` / `VALUE 1000000000.00` / `VALUE '1000000000'` 全部
+通过，`88 C VALUE 1234567890.` 同样中招。9 位上限本来只该约束「级别号 / OCCURS 计数 /
+PIC 重复次数」，却落在承载 `VALUE` 字面量的同一条分支上。
+回归：`src/review13_value_long_integer_wbtest.mbt`。
+
+**定长格式判定漏判两类合法 copybook（序号区 5 位/右对齐；列 7 `/`）**：
+
+```
+00100  01 R.          → 1:1: 期望级别号，得到数字 '100'
+      / PAGE          → 1:7: 无法识别的字符 '/'
+```
+
+同一内容写 6 位序号就正常；把 `/` 换成 `*` 也正常。序号区（列 1-6）按 COBOL 一律忽略，
+列 7 的 `/` 是合法指示符。修法走第十一轮已建好的**失败路径兜底**（新增
+`numbered_fixed_plausible` / `slash_comment_fixed_plausible`），不放宽静态判定 ——
+73 列起是字母的文件仍不翻转、>72 列的自由格式长行仍不截断。
+回归：`src/review13_fixed_format_fallback_wbtest.mbt`。
+
+**`PIC S9(10)V9(21) COMP-3`（31 位、scale 21）被 `|scale| <= 18` 拒收**：
+
+```
+invalid numeric: PIC scale 21 is outside the supported range [-18, 18] (COBOL allows at
+most 18 digits, P included); a hand-built PicClause with a larger scale has no meaningful
+byte layout …
+```
+
+这是 parser 可达的合法声明（ARITH(EXTEND) 下 31 位打包十进制），而错误文案把
+parser 自己读出来的东西诬称为「hand-built」。守卫改为按类别与 USAGE 推导上界：
+普通 `Numeric` 18、`Numeric + COMP-3` 31、非 `Numeric`（编辑型走纯文本路径）完全跳过；
+手建 `scale = 2e9` 仍被拒，文案不再诬称手建。
+回归：`src/review13_pic_scale_domain_wbtest.mbt`。
+
+### Fixed — 非法输入被接受（三条）
+
+**`OCCURS ... DEPENDING ON` 缺目标名时整条 ODO 声明被静默丢弃**：
+`05 A PIC X(3) OCCURS 5 TIMES DEPENDING ON.` 今天 `exit 0`、零提示、按定长展开 5 个
+元素，连 ODO 的 `NOTE:` 都不印（有目标名时才印）。COBOL 里 `DEPENDING ON` 是必填
+identifier，没有「省略 = 定长」的读法；现在解析期报 `3:47: OCCURS ... DEPENDING ON
+缺少目标字段名，得到 '.'`。回归：`src/review13_odo_missing_target_wbtest.mbt`。
+
+**字符项上的 `BLANK WHEN ZERO` 被接受且永不生效**：`05 A PIC X(3) BLANK WHEN ZERO.`
+`exit 0`、零提示，标志进了 `PicClause` 但只有 zoned 路径消费它。组项上写同一子句
+反倒被拒 —— 两种「永远不生效」待遇不同。现在字符类基本项（`X`/`A`/`N`）上解析期报错
+（编辑型与 `COMP` 族上的 no-op 是 SCOPE 已声明的限制，不动）。
+回归：`src/review13_blank_when_zero_char_wbtest.mbt`。
+
+**编辑型 `CR`/`DB` 没有「只能一次、只能在最右端」校验**：`PIC 9(5)CRCR` 被接受、占
+**9 字节**（正确 7），后续字段整体后移两字节，`exit 0`；`PIC 9(3)BD` 也被接受。
+现在 `C` 必须紧跟 `R`、`D` 必须紧跟 `B`，`CR`/`DB` 各只能一次且必须在模式串最右端。
+合法写法（`9(5)CR` / `9(5)DB` = 7 字节）宽度与偏移逐字节不变。
+回归：`src/review13_edited_cr_db_wbtest.mbt`。
+
+### Fixed — `encode_record` 与 `encode_records` 对同一行给出相反结论（含越界 trap）
+
+`encode_record` 用**静态上界**布局做 ODO 的空洞几何校验，于是**拒收 `decode` 自己
+产出的 JSONL**（`__tail_gap must lie inside this record's tail gap(s)` /
+`__filler_gap must lie inside this record's FILLER gap(s)`），而 `encode_records`
+对同一行成功并逐字节还原；更糟的是构造几何时 `restore_overlaps` 会 `Array::set`
+越界，`wasm` 上是 trap 而不是 `DecodeError`。现在两个入口共用运行期 `actual_layout`，
+回填路径加「区间 ⊆ 记录长度」守卫（越界报 `InvalidBypass`）。
+回归：`src/review13_encode_odo_geometry_wbtest.mbt`（3 条）。
+
+### Fixed — 报告面（三条）
+
+- **`table` 的列宽仍是「判据用显示宽度、赋值用码点数」**：`PIC N(3)` 里的 `中文中` 显示
+  6 列、码点 3 个，列宽被写成 3，于是表头 `NAME1`（5 列）、分隔线（3 列）、CJK 行
+  （6 列）、ASCII 行（3 列）四种相位。第十一轮只把**填充**改对了。现在取 max 也用
+  `display_width`。回归：`src/review13_table_width_display_wbtest.mbt`。
+- **SYNC 汇总把「带 SYNC 的 `REDEFINES` 视图」算成受影响**，于是同一份报告里逐行印
+  `[SYNC: REDEFINES view, no slack inserted]`、末尾又印 `slack bytes are inserted
+  immediately before each such item`，而该布局一个字节都没动、也没有 `HOLES`。
+  顺带把 `(slack bytes precede this item)` 按真实偏移分支：本来就落在边界上的项
+  改印 `(already aligned at offset N: no slack bytes needed)`。
+  回归：`src/review13_sync_redefines_affected_wbtest.mbt`（5 条）。
+- **组级 SYNC 空声明的警告否认组里有基本项**：`05 G SYNC. / 10 TX PIC X(2).` 的字段行
+  刚把 `R.G.TX` 当基本项列出来，警告却写 `contain no basic item: R.G`。改成
+  「组内没有任何基本项受它影响（DISPLAY / COMP-3 不对齐，视图由源程序对齐）」。
+  回归：`src/review13_sync_group_wording_wbtest.mbt`。
+- **裸 `COMP-1` / `COMP-2` 的 TYPE 列印成 `9(0) COMP-1`**：源 copybook 里没有 PIC，
+  `9(0)` 不是合法图画、拿报告回查源文件的人找不到它。现在印 `COMP-1` / `COMP-2`，
+  带 PIC 的浮点输出逐字不变。回归：`src/review13_comp_float_type_wbtest.mbt`。
+
+### Fixed — 报告面与数据面域不同源（0.1.16 随上条一并收口）
+
+数据面把 scale 域抬到 31 位之后，报告面仍写死 `|scale| <= 18`：`PIC S9(10)V9(21)
+COMP-3` 在 `layout` 里被印成 `<PIC out of range: …>`，并警告「decode/encode reject
+such a layout」—— 同一份布局两个结论。现在两边用同一条推导。
+回归：`src/review13_report_domain_wbtest.mbt`。
+
+### Fixed — `--help` / usage 与实际接受的选项不一致
+
+usage 的 `verify` 行漏了 `--record-length`（实际接受）、四个子命令都漏 `--float-mode`；
+`copybook layout --help` 报 `unknown option '--help'` 且 `exit 2`，而 `copybook --help`
+`exit 0`。现在 `option_signatures` 是唯一真源：`allowed_options` 从它派生、usage 逐行
+从它渲染，子命令位置的 `--help` / `-h` / `help` 打印自己那一行并 `exit 0`
+（值位上的 `--help` 仍按「缺值」报错，未知子命令仍按子命令错处理）。
+回归：`cmd/copybook/review13_subcommand_usage_wbtest.mbt`（含「usage 写出来的选项集合
+== `allowed_options` 逐项对拍」，防同一次漂移再犯）。
+
+### 文档契约订正（4 条）
+
+- `API.md`：`FieldSpec.occurs_min` 写的是「无 TO 时等于 `occurs`」，实现与
+  `parser_test` 都是 **1**（IBM: "If integer-1 is omitted, a value of 1 is assumed"）。
+  改文档，不改代码 —— 改回 `occurs` 会让 `OCCURS 5 TIMES DEPENDING ON x` 的
+  `count=2` 记录被区间检查拒绝（正是 0.1.10 的 ODO-1 修掉的缺陷）。
+- `API.md`：布局报告的行数契约漏了 ODO 的 `+2`，且「`NOTE:` 只出现一次」在
+  SYNC / 77 / ODO 三类并存时为假（实测一份布局出 3 条 `NOTE:`、16 行）。
+  现在写明三类各至多一条、最多三条。
+- `API.md`：`--out` 的已知边界更新（中段 `.`、相对 vs 绝对已纳入判定；
+  仍不解析符号链接），并补上 usage 的同源说明。
+- `README.md`：工具链下限写 `0.1.20261124`，而 `.github/workflows/ci.yml` 的
+  `MOONBIT_MIN_VERSION` 是 `0.1.20261126` —— 按 README 自查会得出相反结论。
+  `SCOPE.md` 的版本锚点从 `0.1.12` 更新到本版。
+
+### 记录、不改（三条）
+
+- **`layout_sync_warning` 的 NOTE 正文对「本来就对齐、一格 slack 都没插」的项仍不成立**
+  （`R.B@2` 已对齐，NOTE 仍说 `slack bytes are inserted immediately before each such
+  item`）。这是「`affected_leaves` 到底数不数『潜在受影响但无需插字节』」的口径问题，
+  被 `layout` / `decode` / `encode` / `verify` 四个子命令共用并被多条 CLI 文案测试逐字
+  依赖，应由下一轮单独裁定语义，本轮只修了「视图不该计数」与逐行文案。
+- **重复 JSON 键是 last-wins**：`{"A":…,"__nibbles":{"A":{"sign":99}},"__nibbles":{}}` 的
+  损坏声明会被后一份合法声明覆盖，`exit 0`。`core/json` 不报告重复键，要做「拒绝」
+  得自写键扫描；本轮记入 `API.md` 的边界，不实现。
+- **`OCCURS` 组内「视图长于目标」时元素尺寸被抬高**（实测 `LENGTH 13`、`A(2)@6`；
+  按「重定义项不分配存储」读法 IBM 口径应是元素 2 字节、记录 5 字节）。找不到可执行
+  权威例题裁决，先记下，不动代码。
+
+## [0.1.15] — 2026-12-13（**未单独发布，随 0.1.16 一并发出**，只提交）
 
 第十一轮评审：把 `0.1.14` REVIEW §2.7「记录、不改」的三条逐条做出可复现
 失败样例与修改方案，然后三条全修掉。测试 1024 → 1038。

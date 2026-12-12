@@ -176,9 +176,22 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   // **只数真正被对齐的**（2026-12-10 修正）：`sync_alignment_boundary(pic) == 0`
   // 的叶子（DISPLAY / COMP-3）上写 SYNC 不产生任何 slack，旧实现照样计入，
   // 汇总 NOTE 于是对它们谎称「slack bytes are inserted」。
+  //
+  // **REDEFINES 视图同样不计入**（2026-12-13 第十二轮评审，O2）：视图自身
+  // 的起点由被重定义项决定，布局层的判据是 `spec.redefines is None`
+  // （见 `compile_field` 的 `sync_m`），一个字节 slack 都不会插。这里只判
+  // `!is_group` 与边界，于是
+  //   `05 A PIC X(4). 05 B REDEFINES A PIC S9(4) COMP SYNC. 05 C PIC X(1).`
+  // 报 `affected_leaves = 1`：逐行标注说「REDEFINES view, no slack inserted」，
+  // 汇总 NOTE 说「slack bytes are inserted」—— 同一份 5 字节、零 HOLES 的
+  // 报告自相矛盾。判据必须与布局层同一个：`declares_redefines`（本项自身写了
+  // REDEFINES，不向下继承；视图**里的**普通基本项照常计入）。
   let mut affected = 0
   for f in self.all_fields {
-    if f.is_synced && !f.is_group && sync_alignment_boundary(f.pic) > 0 {
+    if f.is_synced &&
+      !f.is_group &&
+      !f.declares_redefines &&
+      sync_alignment_boundary(f.pic) > 0 {
       affected = affected + 1
     }
   }
@@ -201,6 +214,13 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
       // 组内子项全是 DISPLAY/COMP-3（boundary 0）时，这个组级 SYNC 实际
       // 什么也没做，应报「空声明」而不是谎称已对齐。
       if sync_alignment_boundary(l.pic) == 0 {
+        continue
+      }
+      // **视图不算点亮**（2026-12-13 第十二轮评审，O2）：与上面 `affected`
+      // 同一判据。`05 G SYNC. / 10 A PIC X(4). / 10 B REDEFINES A PIC S9(4)
+      // COMP.` 里组内唯一的「潜在受对齐」的项是视图 B，而视图不插 slack —
+      // 这个组级 SYNC 一个字节也没改动，必须报空声明而不是沉默。
+      if l.declares_redefines {
         continue
       }
       let ls = l.offset
@@ -399,12 +419,36 @@ fn group_pic(byte_length : Int32) -> PicClause {
 ///   巨量 P，同样炸。
 ///
 /// 越域时不再逐位展开，直接回一行说明（同时 `render_layout` 会追加 WARNING）；
-/// 域与数据面同源：`|scale| <= MAX_DECIMAL_SCALE`（C11）+ 位数非负。
+/// 域与数据面同源：**按类别与 USAGE 推导**（见 `pic_is_reportable`：
+/// `Numeric` 18 位、`Numeric + COMP-3` 31 位、非 `Numeric` 不展开 scale），
+/// 外加「位数非负」。
+///
+/// **域必须与数据面同一个推导，不能写死 18**（第十二轮评审 E5 的连带收口）。
+/// `check_pic_scale`（`decode.mbt`）按类别与 USAGE 推导上界：非 `Numeric`
+/// 根本不产出 `Decimal`（编辑型走纯文本路径），`Numeric + COMP-3` 是
+/// ARITH(EXTEND) 的 31 位，其余 `Numeric` 才是 18 位。报告面此前写死
+/// `|scale| <= 18`，于是 `PIC S9(10)V9(21) COMP-3`（合法、能解码、能编码）
+/// 被印成 `<PIC out of range: …>`，末尾还警告「decode/encode reject such a
+/// layout with InvalidNumeric」—— 数据面放行、报告面断言拒绝，同一份布局两
+/// 个结论。现在两边用同一条推导，越域判据只剩「真的会让渲染循环炸掉」的那些。
+///
+/// 非 `Numeric` 类别不展开 scale（`Edited` 打的是 `EDITED(digits)`），所以
+/// 手建的荒谬 scale 在那里不会造成任何循环 —— 与数据面「不产出 `Decimal`
+/// 就跳过守卫」保持同一口径。
 fn pic_is_reportable(pic : PicClause) -> Bool {
-  pic.scale >= -MAX_DECIMAL_SCALE &&
-  pic.scale <= MAX_DECIMAL_SCALE &&
-  pic.digits >= 0 &&
-  pic.storage_digits >= 0
+  if pic.digits < 0 || pic.storage_digits < 0 {
+    return false
+  }
+  match pic.category {
+    Numeric => {
+      let limit = match pic.usage {
+        Comp3 => 31
+        _ => MAX_DECIMAL_SCALE
+      }
+      pic.scale >= -limit && pic.scale <= limit
+    }
+    _ => true
+  }
 }
 
 ///|
@@ -412,6 +456,23 @@ pub fn pic_type_name(pic : PicClause) -> String {
   let sb = StringBuilder()
   if !pic_is_reportable(pic) {
     return "<PIC out of range: digits=\{pic.digits} scale=\{pic.scale} storage=\{pic.storage_digits}>"
+  }
+  // **源里没有 PIC 的 COMP-1 / COMP-2**（2026-12-13 第十二轮评审，O4）：
+  // 解析层给这种「裸浮点」合成一个占位 Numeric PIC（digits / scale /
+  // storage_digits 全 0、pic_text 就是 `COMP-1` / `COMP-2`，见 `parser.mbt`
+  // 的 `None => match explicit_usage { Some(Comp1) | Some(Comp2) => … }`）。
+  // 照常规展开 `9(digits)` 会印出 `9(0) COMP-1` —— 那句图画在源文件里不存在，
+  // 也不是合法的 COBOL 图画。
+  //
+  // 判据只认「位数全 0 且 usage 是 COMP-1/COMP-2」这一支：带 PIC 的
+  // `PIC 9(4) COMP-1` 有自己的位数，输出逐字不变。位数全 0 的 DISPLAY 空组
+  // （渲染成 `9(0) DISPLAY`，`pic_domain_edges_test.mbt` 锁着）也照旧。
+  if pic.digits == 0 && pic.scale == 0 && pic.storage_digits == 0 {
+    match pic.usage {
+      Comp1 => return "COMP-1"
+      Comp2 => return "COMP-2"
+      _ => ()
+    }
   }
   match pic.category {
     Alphanumeric => {

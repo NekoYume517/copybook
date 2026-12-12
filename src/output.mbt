@@ -428,8 +428,24 @@ pub fn render_table(
       // 宽度也按转义后的文本算，所以列对齐不会因为转义而错。
       let t = escape_cell_controls(v.to_display())
       texts.push(t)
-      if display_width(t) > widths[i] {
-        widths[i] = t.length()
+      // **判据与赋值必须是同一把尺子**（2026-12-13 第十二轮评审，O1）。
+      //
+      // 第十一轮把表格排版改成按显示宽度（`pad_left` / `pad_right` /
+      // 表头 / 分隔线全部走 `display_width`），只有这一行漏了：判据用
+      // `display_width`、赋值用 `String::length()`（码点数）。`PIC N(3)` 解出
+      // 来的 `中文中` 显示 6 列、码点 3 个，于是该列宽被写成 3 —— 比表头
+      // `NAME1`(5) 还窄，表头/分隔线/数据行各按各的尺子补空格：
+      //
+      //     NAME1  C2      ← 宽 9
+      //     ---  --        ← 宽 7（分隔线比表头短！）
+      //     中文中  BB      ← 宽 10
+      //     abc  DD        ← 宽 7
+      //
+      // 三行三种相位。宽 3 的列配上宽 6 的内容，`pad_right` 直接原样输出，
+      // 所以错位是**逐行漂移**的，不是固定偏移。
+      let w = display_width(t)
+      if w > widths[i] {
+        widths[i] = w
       }
     }
     cell_texts.push(texts)
@@ -714,10 +730,47 @@ pub fn layout_hole_warning(gaps : Array[(Int32, Int32)]) -> String {
 }
 
 ///|
-/// `render_layout` 的报告共用它。
+/// 组上声明了 `SYNC` / `SYNCHRONIZED`、但**组内没有任何基本项受它影响**的警告。
+///
+/// 文案订正（2026-12-13 第十二轮评审，O3）：旧句子写的是
+/// `declare SYNC/SYNCHRONIZED but contain no basic item: …` —— 断言「组里没有
+/// 基本项」。可这不成立：`05 G SYNC. / 10 TX PIC X(2).` 里 `R.G.TX` 就是一个
+/// 基本项（有 PIC、占 2 字节、就在本报告字段表的上一行），只是 DISPLAY 不参与
+/// 对齐。真正的事实是「组内没有任何基本项**受这条 SYNC 影响**」。
+///
+/// 判据与计数（`sync_summary.inert_groups`）不变，只有措辞改对，并把两种成因
+/// 写进括号：DISPLAY / COMP-3 不对齐；REDEFINES 视图的起点由源程序保证。
 pub fn layout_sync_inert_warning(paths : Array[String]) -> String {
   let joined = paths.join(", ")
-  "WARNING: \{paths.length()} group item(s) declare SYNC/SYNCHRONIZED but contain no basic item: \{joined}. No offset changes; the declaration has no effect on this layout."
+  "WARNING: \{paths.length()} group item(s) declare SYNC/SYNCHRONIZED but no basic item inside them is affected by it (DISPLAY / COMP-3 take no alignment; a REDEFINES view is aligned by the source): \{joined}. No offset changes; the declaration has no effect on this layout."
+}
+
+///|
+/// 某个 SYNC 基本项之前**真的**插了 slack 字节吗？
+///
+/// `render_layout` 的逐行标注按这个判据分支（2026-12-13 第十二轮评审，O2）：
+/// 布局层只在 `cursor % m != 0` 时补 slack，本来就落在边界上的项一个字节都
+/// 没挪过，而旧文案对它们一律说 `(slack bytes precede this item)` ——
+/// `05 A PIC X(2). / 05 B PIC S9(4) COMP SYNC.` 的 B 自然落在 offset 2，
+/// 报告里零个 HOLES，括号里却说「slack 在本项之前」。
+///
+/// 判据用**真实偏移**：本项起点 vs 记录里已占用的字节末端（`all_fields` 含
+/// FILLER 与重定义视图；组项的 `total_length` 覆盖自身跨度）。中间有空隙 ⇔
+/// 布局层为了对齐挪过游标。
+///
+/// 为什么不能只看 `offset % m == 0`：插过 slack 的项**同样**落在 m 的倍数上
+/// （`A X(1)` + `B S9(4) COMP SYNC` 的 B@2 就带着 1 字节 slack），那样会把最
+/// 常见的真 slack 情形误判成「本来就在边界上」。
+fn sync_slack_precedes(layout : RecordLayout, field : FieldLayout) -> Bool {
+  let start = field.offset.to_int64()
+  let mut prev_end = 0L
+  for f in layout.all_fields {
+    let e = f.offset.to_int64() + f.total_length.to_int64()
+    if e <= start && e > prev_end {
+      prev_end = e
+    }
+  }
+  prev_end < start
 }
 
 ///|
@@ -801,8 +854,9 @@ pub fn render_layout(layout : RecordLayout) -> String {
     sb.write_string("  ")
     sb.write_string(field.path)
     // **PIC 数值域警告**（2026-11-21 审计）：手建 PicClause 的 scale 越出
-    // [-18, 18] 或位数为负时，`pic_type_name` 不再逐位展开（否则是挂死/
-    // 溢出崩溃，或把尾随 P 静默吞掉），而是回一行 `<PIC out of range>`。
+    // 数据面同源的域（`pic_is_reportable`：Numeric 18 位、COMP-3 31 位、
+    // 非 Numeric 不展开 scale）或位数为负时，`pic_type_name` 不再逐位展开
+    // （否则是挂死/溢出崩溃，或把尾随 P 静默吞掉），而是回一行 `<PIC out of range>`。
     // 这里逐行标注 + 末尾汇总，让"这份布局本工具其实不接受"当场可见：
     // decode/encode 对同一份布局会报 InvalidNumeric。
     if !pic_is_reportable(field.pic) {
@@ -838,9 +892,16 @@ pub fn render_layout(layout : RecordLayout) -> String {
         sb.write_string(
           "   [SYNC: REDEFINES view, no slack inserted (source must align it)]",
         )
-      } else {
+      } else if sync_slack_precedes(layout, field) {
         sb.write_string(
           "   [SYNC: aligned to \{m}-byte boundary (slack bytes precede this item)]",
+        )
+      } else {
+        // **本来就落在 m 的倍数上**（2026-12-13 第十二轮评审，O2）：布局层只在
+        // `cursor % m != 0` 时补 slack，这一项一个字节都没挪（报告里也没有
+        // HOLES）。旧文案对它也说「slack 在本项之前」，是假话。
+        sb.write_string(
+          "   [SYNC: aligned to \{m}-byte boundary (already aligned at offset \{field.offset}: no slack bytes needed)]",
         )
       }
     }
@@ -862,7 +923,7 @@ pub fn render_layout(layout : RecordLayout) -> String {
   if unreportable_count > 0 {
     sb.write_char('\n')
     sb.write_string(
-      "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (scale beyond [-18, 18] or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
+      "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (Numeric scale beyond [-18, 18], or [-31, 31] for COMP-3 under ARITH(EXTEND), or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
     )
   }
   // **standalone level-77 的说明行**（2026-12-10 评审）：有 01 时 77 不属于

@@ -539,12 +539,16 @@ fn hex_digit(v : Int32) -> String {
 }
 
 ///|
-/// 十进制 `scale` 的合理上限（C11，2026-11-17 审计）。
+/// 十进制 `scale` 的合理上限（C11，2026-11-17 审计；2026-12-13 第十二轮修订）。
 ///
-/// **依据**：PIC 的存储位数上限是 18（`parser.mbt` 的总位数检查，前导/尾随 `P`
-/// 缩放位也计入这个上限），所以任何 **parser 可达**的 pic 都满足
-/// `|scale| <= 18`。`PicClause` / `FieldLayout` / `RecordLayout` 都是 `pub(all)`，
-/// 手写 `scale` 没有任何约束，而 `Decimal::to_string` 按 scale 逐位补零
+/// **依据**：普通数值 PIC（DISPLAY / COMP / COMP-5 / COMP-1/2）的存储位数上限
+/// 是 18，所以任何 parser 可达的此类 pic 都满足 `|scale| <= 18`。PACKED-DECIMAL
+/// / COMP-3 在 IBM `ARITH(EXTEND)` 下允许 1..31 位存储，scale（含前导 `P` 的
+/// 隐含零位）也可以到 31 —— `PIC S9(10)V9(21) COMP-3` 是合法声明，旧的
+/// `|scale| <= 18` 一刀切把 parser 自己读出来的 PIC 拒了。
+///
+/// `PicClause` / `FieldLayout` / `RecordLayout` 都是 `pub(all)`，手写 `scale`
+/// 没有任何约束，而 `Decimal::to_string` 按 scale 逐位补零
 /// （`for i < scale - digits.length() + 1`）：
 ///   - `scale = 2_000_000_000` → 十亿次字符串追加（挂死形态，无错误可循）；
 ///   - `scale = Int32::MIN`   → `-self.scale` 自身回绕成负数，循环一次不跑，
@@ -558,12 +562,29 @@ const MAX_DECIMAL_SCALE : Int32 = 18
 
 ///|
 /// PIC 的 scale 是否落在可支持区间（C11）。越界返回带位置的 `InvalidNumeric`。
+///
+/// **按类别与存储位数推导上界**（第十二轮评审 E5）：
+///   - `Edited` / 字符类根本不产出 `Decimal`（编辑型走纯文本路径），scale 只是
+///     显示元数据，不参与任何数值循环 → 完全跳过；
+///   - `Numeric + Comp3`：ARITH(EXTEND) 的 31 位存储上限 → 上界 31；
+///   - 其余 `Numeric`：COBOL 普通数值上限 18 位 → 上界 18。
+/// 这样 parser 可达的每一种 PIC 都放行，而手建的 `scale = 2_000_000_000`
+/// 仍在守卫内被拒。错误文案只说 PIC 声明，不再把 parser 的输出诬称为
+/// 「hand-built PicClause」。
 fn check_pic_scale(offset : Int32, pic : PicClause) -> DecodeError? {
-  if pic.scale > MAX_DECIMAL_SCALE || pic.scale < -MAX_DECIMAL_SCALE {
+  match pic.category {
+    Numeric => ()
+    _ => return None
+  }
+  let limit = match pic.usage {
+    Comp3 => 31
+    _ => MAX_DECIMAL_SCALE
+  }
+  if pic.scale > limit || pic.scale < -limit {
     return Some(
       InvalidNumeric(
         offset,
-        "PIC scale \{pic.scale} is outside the supported range [-18, 18] (COBOL allows at most 18 digits, P included); a hand-built PicClause with a larger scale has no meaningful byte layout and would make decimal rendering spin",
+        "PIC scale \{pic.scale} is outside the supported range [-\{limit}, \{limit}] for a \{pic.usage.name()} numeric item with \{pic.storage_digits} storage digit(s): decimal rendering would expand the scale unboundedly (COMP-3 allows 31 digits under ARITH(EXTEND), other numeric PICTUREs 18)",
       ),
     )
   }
@@ -1609,16 +1630,25 @@ fn layout_with_odo_counts_from_bytes(
 }
 
 ///|
-/// 按**行值里**的 ODO 对象值重新编译布局（encode / render_jsonl 用）。
-fn layout_with_odo_counts_from_values(
+/// 行值里的 ODO 实际次数（键为小写 ODO 完整路径）＋ compile 报错要用的
+/// 计数项偏移。
+///
+/// 从 `layout_with_odo_counts_from_values` 拆出来（第十二轮评审 E4）：encode
+/// 需要同一份次数来对账「静态布局里有、实际布局里没有」的普通键；两处必须
+/// 同源，否则又变成「同一语义两处实现」。
+priv struct OdoValueCounts {
+  counts : Map[String, Int32]
+  count_offset : Int32
+}
+
+///|
+/// 按**行值里**的 ODO 对象值求实际次数。
+fn odo_counts_from_values(
   layout : RecordLayout,
   values : Map[String, CellValue],
-) -> Result[RecordLayout, DecodeError] {
+) -> Result[OdoValueCounts, DecodeError] {
   let pairs : Array[(String, String)] = []
   collect_odo_pairs(layout.source_specs, "", pairs)
-  if pairs.length() == 0 {
-    return Ok(layout)
-  }
   let counts : Map[String, Int32] = Map([])
   // 与 `layout_with_odo_counts_from_bytes` 同一条：raised 的计数越界
   // 错误要带**计数项自己的偏移**，而不是恒定的 0。
@@ -1652,8 +1682,26 @@ fn layout_with_odo_counts_from_values(
     }
     counts[odo_path.to_lower()] = n
   }
-  try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
-    e => Err(InvalidNumeric(count_offset, e.to_display()))
+  Ok({ counts, count_offset, })
+}
+
+///|
+/// 按**行值里**的 ODO 对象值重新编译布局（encode / render_jsonl 用）。
+fn layout_with_odo_counts_from_values(
+  layout : RecordLayout,
+  values : Map[String, CellValue],
+) -> Result[RecordLayout, DecodeError] {
+  if !layout_has_odo(layout) {
+    return Ok(layout)
+  }
+  let resolved = match odo_counts_from_values(layout, values) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  try
+    Ok(compile_layout_with_counts(layout.source_specs, resolved.counts))
+  catch {
+    e => Err(InvalidNumeric(resolved.count_offset, e.to_display()))
   } noraise {
     v => v
   }

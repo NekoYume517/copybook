@@ -820,6 +820,213 @@ fn unnumbered_fixed_plausible(source : StringView) -> Bool {
 }
 
 ///|
+/// 当前数字是否处在 VALUE / VALUES 字面量位置（允许中间夹 `IS` / `ALL`
+/// 以及 88 条件名列表里的其它字面量 / `THRU`）。
+///
+/// 第十二轮评审 P1：`VALUE 1000000000` / `88 C VALUE 1234567890` 的整数
+/// 字面量有 10 位，而 `parse_digits` 的 9 位上限本来是给 OCCURS 计数 /
+/// 级别号 / PIC 重复次数用的。带符号分支与小数分支都把原文装进
+/// `StringLiteral` 绕开了那个上限，漏的只有无符号整数这一支。
+///
+/// 这里只对 VALUE 上下文放行：`OCCURS 99999999999` 仍然走 `parse_digits`
+/// 报「超出 Int32 范围」（review_test 的 R7/R8 锁着），不会因为 VALUE
+/// 的修复而被放宽。向后跳过 Number / Level / StringLiteral 是为了让
+/// `88 X VALUE 1 2000000000` 这种多值列表里的每个整数都按字面量处理。
+fn value_literal_context(toks : Array[Token]) -> Bool {
+  let mut k = toks.length() - 1
+  while k >= 0 {
+    match toks[k].kind {
+      Keyword("IS")
+      | Keyword("ALL")
+      | Keyword("THRU")
+      | Keyword("THROUGH")
+      | Keyword("SPACE")
+      | Keyword("SPACES")
+      | Keyword("ZERO")
+      | Keyword("ZEROS")
+      | Keyword("ZEROES")
+      | Keyword("HIGH-VALUE")
+      | Keyword("HIGH-VALUES")
+      | Keyword("LOW-VALUE")
+      | Keyword("LOW-VALUES")
+      | Keyword("QUOTE")
+      | Keyword("QUOTES")
+      | Keyword("NULL")
+      | Keyword("NULLS") => k = k - 1
+      Number(_) | Level(_) | StringLiteral(_) => k = k - 1
+      Keyword("VALUE") | Keyword("VALUES") => return true
+      _ => return false
+    }
+  }
+  false
+}
+
+///|
+/// 列 7 的合法固定格式指示符（空白 / `-` / `*` / `/` / `D`）。
+fn is_fixed_indicator_char(c : Char) -> Bool {
+  is_blank(c) || c == '-' || c == '*' || c == '/' || c == 'D' || c == 'd'
+}
+
+///|
+/// 5 位 / 右对齐序号区的定长候选（第十二轮评审 P3）。
+///
+/// 静态判定 `detect_fixed_format_ex` 只认「前 6 列全数字」的序号区，
+/// 于是 `00100 `（5 位 + 列 6 空白）与 `  0100`（右对齐 4 位）都不满足，
+/// 整份文件先按自由格式解析，报「期望级别号，得到数字 '100'」。
+///
+/// 本函数只在**自由格式解析已失败**后作为兜底判据使用，条件与
+/// `unnumbered_fixed_plausible` 同源的防误翻边界：
+///   - 每非空行 1-6 列只含空格或数字（序号区样式），且至少一行真有数字；
+///   - 第 7 列是合法定长指示符；
+///   - 8-72 列确实有代码；
+///   - 超过 72 列的行，73 列起只能是数字或空白（标识区）；81 列起必须空白。
+///
+/// 任一不满足就拒绝翻转 —— 自由格式的缩进代码（1-6 列会有字母）与
+/// 73 列后带字母的长行都不会被误判。
+fn numbered_fixed_plausible(source : StringView) -> Bool {
+  let lines = source_lines(source)
+  let mut saw_seq = false
+  let mut saw_code = false
+  for line in lines {
+    let cs = line.to_array()
+    let n = cs.length()
+    if trim_end_blank(cs, 0, n) == 0 {
+      continue
+    }
+    let mut i = 0
+    while i < 6 && i < n {
+      let c = cs[i]
+      if !(is_blank(c) || is_digit_char(c)) {
+        return false
+      }
+      if is_digit_char(c) {
+        saw_seq = true
+      }
+      i = i + 1
+    }
+    if n < 7 {
+      // 只有序号区、没有代码的物理行（定长格式里合法的空行）：
+      // 前 6 列已确认只含空格/数字，直接跳过。
+      continue
+    }
+    if !is_fixed_indicator_char(cs[6]) {
+      return false
+    }
+    if first_non_blank(cs, 7) < n {
+      saw_code = true
+    }
+    if n > 72 {
+      let mut k = 72
+      while k < n {
+        if !(is_digit_char(cs[k]) || is_blank(cs[k])) {
+          return false
+        }
+        k = k + 1
+      }
+    }
+    if n > 80 {
+      let mut k = 80
+      while k < n {
+        if !is_blank(cs[k]) {
+          return false
+        }
+        k = k + 1
+      }
+    }
+  }
+  saw_seq && saw_code
+}
+
+///|
+/// 无序号 + 列 7 `/` 注释的定长候选（第十二轮评审 P3）。
+///
+/// `unnumbered_fixed_plausible` 的第 4 条要求「至少一行 >72 列且有
+/// 数字标识区」，但教学样例里的 `/ PAGE` 翻页注释文件往往没有标识区：
+///
+///          / PAGE
+///          01 R.
+///             05 A PIC X(3).
+///
+/// 自由格式下第一行的 `/` 报「无法识别的字符 '/'」（列 7）；按定长读则
+/// 是合法注释。本判据要求至少一行第 7 列是 `/`、8-72 列有代码，且同样
+/// 检查 73+ 列防误翻（字母不许当标识区）。
+fn slash_comment_fixed_plausible(source : StringView) -> Bool {
+  let lines = source_lines(source)
+  let mut saw_slash = false
+  let mut saw_code = false
+  for line in lines {
+    let cs = line.to_array()
+    let n = cs.length()
+    if trim_end_blank(cs, 0, n) == 0 {
+      continue
+    }
+    let mut i = 0
+    while i < 6 && i < n {
+      if !(is_blank(cs[i]) || is_digit_char(cs[i])) {
+        return false
+      }
+      i = i + 1
+    }
+    if n >= 7 && cs[6] == '/' {
+      saw_slash = true
+    }
+    if first_non_blank(cs, 7) < n {
+      saw_code = true
+    }
+    if n > 72 {
+      let mut k = 72
+      while k < n {
+        if !(is_digit_char(cs[k]) || is_blank(cs[k])) {
+          return false
+        }
+        k = k + 1
+      }
+    }
+    if n > 80 {
+      let mut k = 80
+      while k < n {
+        if !is_blank(cs[k]) {
+          return false
+        }
+        k = k + 1
+      }
+    }
+  }
+  saw_slash && saw_code
+}
+
+///|
+/// 自由格式解析失败后，判定是否值得按定长再读一次（第十二轮评审 P3）。
+///
+/// 第十一轮的兜底只覆盖「无序号 + 73-80 标识区」。本轮补两类：
+///   - 错误是「期望级别号，得到数字 N」，且文件形如 5 位 / 右对齐序号区；
+///   - 错误是列 7 的 `/`（定长格式的合法注释指示符），且文件形如
+///     无序号 + `/` 注释行。
+///
+/// 其它错误一律不翻转：报错质量优先，不能因为「猜格式」把自由格式的
+/// 真实语法错误替换成一个被截断的假布局。
+fn fixed_fallback_candidate(source : StringView, err : ParseError) -> Bool {
+  if unnumbered_fixed_plausible(source) {
+    return true
+  }
+  match err {
+    SyntaxError(_, _, message) =>
+      if message.has_prefix("期望级别号，得到数字") {
+        numbered_fixed_plausible(source)
+      } else {
+        false
+      }
+    LexError(_, column, message) =>
+      if column == 7 && message.contains("无法识别的字符 '/'") {
+        slash_comment_fixed_plausible(source)
+      } else {
+        false
+      }
+    InvalidLayout(_) => false
+  }
+}
+
+///|
 /// 真正的逐行扫描（格式判定由 `tokenize` 决定后传入）。
 fn tokenize_lines(
   lines : Array[String],
@@ -990,6 +1197,18 @@ fn tokenize_lines(
           continue
         }
         let text = chars_sub(cs, i, j)
+        // VALUE / 88 条件值的纯整数字面量按 COBOL 数值字面量承载：
+        // 超过 9 位也不受 parse_digits 的计数上限约束，原文进
+        // StringLiteral（与带符号分支、小数分支同形）。`OCCURS` 等
+        // 非 VALUE 位置的长数字仍由 parse_digits 报错。
+        if j - i > 9 && value_literal_context(toks) {
+          toks.push({ kind: StringLiteral(text), line: line_no, column: col, })
+          stmt_start = false
+          i = j
+          last_line = line_no
+          last_col = col
+          continue
+        }
         let n = parse_digits(text, line_no, col)
         let is_level = stmt_start && is_level_number(n) && j - i <= 2
         if is_level {

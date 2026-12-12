@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.14`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.16`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -71,7 +71,9 @@ moon run --target js cmd/copybook -- layout --copybook examples/customer.cpy
 
 **工具链：MoonBit 1.0（`moon 0.1.20261126` / `moonc v1.0.0-rc1`）**，`moon.mod` 里
 `preferred_target = "wasm"`。CI 取 CDN 的 `latest`，然后硬校验 `moon` 不低于
-`0.1.20261124`、`moonc` 不低于 `v1.0.0-rc1`：CDN 只发布 `latest`（带日期的版本 403），
+`0.1.20261126`（与 `.github/workflows/ci.yml` 的 `MOONBIT_MIN_VERSION` 同一个数，
+第十三轮把 README 里漂成 `20261124` 的那一处对齐回来了）、`moonc` 不低于
+`v1.0.0-rc1`：CDN 只发布 `latest`（带日期的版本 403），
 能钉住的是**语法级别**而不是某个字节版本，所以约束写成「不得更旧」。
 2026-11-30 完成工具链 1.0 迁移实测；本仓在
 `moonc v1.0.0-rc1` 上的四门（check / fmt --check / test --release / build）与
@@ -212,7 +214,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `PIC X(n)` / `A(n)` 字符 | ✅ |
 | `PIC N(n)` 国家字符 | ✅ UTF-16BE；**n 是 UTF-16 码元数**（不是字符数），空位补 U+0020 |
 | `PIC S9(n)V9(m)` 隐含小数 | ✅ |
-| 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节）；数字位上限 31（ARITH(EXTEND)），超限（如 `PIC 9(40).99`）解析期报错 |
+| 编辑型 PIC（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | ✅ DISPLAY 文本往返；宽度 = 字符位置数（**V / P / S 不占存储**；插入字符 `$ , . + - / B 0 *` 各占 1 位，`CR` / `DB` **各占 2 位** —— IBM PICTURE 符号表，故 `9(5)CR` = 7 字节）；数字位上限 31（ARITH(EXTEND)），超限（如 `PIC 9(40).99`）解析期报错；**`CR`/`DB` 各只能一次且必须在模式串最右端**（`9(5)CRCR`、`9(3)BD` 解析期拒绝，0.1.16） |
 | `COMP` / `COMP-4` 二进制 | ✅ |
 | `COMP-5` / `COMPUTATIONAL-5` | ✅ 容器满量程：2/4 字节完整，**8 字节有符号 −2^63..2^63−1、无符号 0..2^64−1**（`PIC 9(18) COMP-5` 喂 `FF FF FF FF FF FF FF FF` 解出 `18446744073709551615`） |
 | `COMP-3` 打包十进制 | ✅ **1..31 位全量**：`PIC S9(31) COMP-3`（16 字节）的 20..31 位值精确解出，不再受 `Int64` 容量限制（见下方「数值精度模型」） |
@@ -221,6 +223,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
 | `SIGN ... SEPARATE` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项） |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错 |
+| 列 1-6 序号区 / 列 7 `/` | ✅ 序号区内容一律忽略（5 位、右对齐序号都合法，0.1.16）；列 7 `/` 按注释处理；这两类与「无序号 + 有标识区」一样走失败兜底，成功路径不受影响 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
 | `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度 |
@@ -249,6 +252,16 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 19 位边界、31 位带小数、32 位拒收）、`src/packed_standard_test.mbt`、
 `src/comp5_range_test.mbt`、`src/manual_numeric_overflow_test.mbt`。
 
+**PIC 声明的 scale 域按类别推导，不是一刀切 18**（0.1.16）。数据面守卫
+（`src/decode.mbt` 的 `check_pic_scale`）与报告面守卫（`src/layout.mbt` 的
+`pic_is_reportable`）现在用同一条推导：普通 `Numeric` 18、`Numeric + COMP-3` 31、
+非 `Numeric`（编辑型走纯文本路径、不产出 `Decimal`）不设 scale 上界。
+0.1.15 及之前写死 `|scale| <= 18`，于是 `PIC S9(10)V9(21) COMP-3`（合法的
+31 位声明）`decode` 报「scale 21 is outside [-18, 18] … a hand-built
+PicClause …」—— 把 parser 自己读出来的东西诬称为手建，而 `layout` 的报告
+又反过来警告「decode/encode reject such a layout」。
+回归：`src/review13_pic_scale_domain_wbtest.mbt`、`src/review13_report_domain_wbtest.mbt`。
+
 **JSONL 里的指数记法同样不经过 `Double`**（0.1.14）。JSON number 允许
 `1.5E+2` / `1e-7` / `1.234567890123456789e20`，而定点路径只认定点文本。
 0.1.13 及之前这类写法会**回落到 `Double`**，于是 19 位有效数字的金额被改成
@@ -257,6 +270,14 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 把指数展开成定点文本（不做任何浮点运算，展开结果与原字面量逐位相同），
 同一个数写指数记法与写完整十进制落盘的字节完全一致。
 回归：`src/review10_exponent_decimal_wbtest.mbt`。
+
+**有效数字超过 38 位的定点字面量现在被拒收，不再经 `Double` 舍入**（0.1.16）。
+`{"A":1.234567890123456789012345678901234567890}`（40 位有效数字）此前
+`parse_decimal_text` 因超 38 位失败、调用方分不清「不是十进制字面量」与
+「是十进制但超域」，于是**回落到 `Double`**：落盘值尾部 `…678901` 变成
+`…670000`、exit 0、零提示。现在改报
+`decimal coefficient would need N digits, at most 38 are supported` 并拒绝该行。
+回归：`src/review13_decimal_literal_digits_wbtest.mbt`。
 
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
@@ -270,6 +291,9 @@ IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
 写在**组项**上会在解析期报错（IBM 只允许 JUSTIFIED 用于基本字符项、
 BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、声明不生效。
 组级 `USAGE` / `SIGN` 是合法继承，行为不变。
+**字符项（`X`/`A`/`N`）上写 `BLANK WHEN ZERO` 同样解析期报错**（0.1.16）：
+字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受之后
+一个字节都不改 —— 正是上面那句「接受了一个永远不会生效的声明」。
 
 **`BLANK WHEN ZERO` 在本实现中的生效范围是 DISPLAY 数值项（zoned）**
 （2026-11-15 审计）。IBM 允许把它写在 numeric-edited 上，但那层语义

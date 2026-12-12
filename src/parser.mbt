@@ -398,7 +398,7 @@ fn parse_with_format_fallback(
   match parse_attempt(source, primary_fixed) {
     Ok(r) => r
     Err(e) =>
-      if !primary_fixed && unnumbered_fixed_plausible(source) {
+      if !primary_fixed && fixed_fallback_candidate(source, e) {
         match parse_attempt(source, true) {
           Ok(r2) => r2
           // 定长读法也失败：报**第一次**（自由格式）的错误 —— 那才是用户
@@ -1184,13 +1184,14 @@ fn parse_entry_clauses(
       if p.at_keyword("DEPENDING") {
         let _ = p.advance()
         let _ = p.eat_keyword("ON")
-        match p.ident_here() {
-          Some(s) => {
-            occurs_depending_on = Some(s)
-            let _ = p.advance()
-          }
-          None => ()
-        }
+        // **缺目标名不能静默放过**（第十二轮评审 P2）：旧实现的
+        // `match p.ident_here() { Some(s) => ... None => () }` 会把整条
+        // ODO 声明丢掉，退化成定长 OCCURS —— exit 0、stderr 空、按上界
+        // 展开，用户写的变长表被静默当成定长表。与 REDEFINES 缺目标名
+        // 同一口径，用 expect_ident 在解析期报带行列的 SyntaxError。
+        occurs_depending_on = Some(
+          expect_ident(p, "OCCURS ... DEPENDING ON 缺少目标字段名"),
+        )
       }
       // **`OCCURS 0 TO n` 合法**（2026-12-10 修正）：IBM「OCCURS clause」允许
       // 下界 integer-1 为 0（此时必须同时给出上界 integer-2，即可变长表）。
@@ -1368,7 +1369,7 @@ fn parse_entry_clauses(
         // 声明在 `N(3)` / `COMP` 上又不加，说明那个分支本身没有依据。
         // 加字节是凭空发明存储、不加是声明被吞 —— 按「绝不静默修正」在
         // 解析期点名拒绝（同 CB-B12 与组级 JUSTIFIED / BLANK WHEN ZERO）。
-        Alphabetic | Alphanumeric | National =>
+        Alphabetic | Alphanumeric | National => {
           if sign_declared {
             raise SyntaxError(
               pic_line,
@@ -1376,6 +1377,21 @@ fn parse_entry_clauses(
               "字符项 PIC '\{pc.pic_text}' 不允许 SIGN 子句：SIGN 只能用于数值项（zoned 的符号覆盖末位区号，SIGN ... SEPARATE 独占一个符号字节）；字符项没有任何符号位置（IBM 规则）",
             )
           }
+          // **字符项上不能写 BLANK WHEN ZERO**（第十二轮评审 P4）：
+          // 该子句只对 DISPLAY 数值（zoned）有「零 → 全空格」的语义，
+          // 字符项的零字节形态就是文本本身，标志在编码/解码路径恒
+          // no-op。旧实现照收，用户以为声明生效，实际一个字节都不看它。
+          // 与同一分支的 SIGN、组项的 JUSTIFIED / BLANK WHEN ZERO 同口径：
+          // 解析期点名拒绝。编辑型与 COMP 族上的 no-op 是 SCOPE.md §3.2
+          // 已声明的限制，保持不动。
+          if is_blank_when_zero {
+            raise SyntaxError(
+              blank_line,
+              blank_col,
+              "字符项 '\{name}' 的 PIC '\{pc.pic_text}' 不允许 BLANK WHEN ZERO：该子句只能用于基本数值项（numeric / numeric-edited），字符项的存储就是文本本身，没有「零 → 全空格」的数值语义（IBM 规则）",
+            )
+          }
+        }
       }
       let u = match explicit_usage {
         Some(u) => u
@@ -2071,6 +2087,69 @@ fn parse_edited(
   line : Int32,
   column : Int32,
 ) -> PicClause raise ParseError {
+  // **CR / DB 只能是模式串最右端的单个两位后缀**（第十二轮评审 P5）。
+  //
+  // 旧实现把编辑符号里的 `C` / `D` / `R` / `B` 一律当「不占数字位的
+  // 插入字符」跳过，于是：
+  //   - `PIC 9(5)CRCR` 被接受，宽度按 5+4=9 字节算（正确 CR 后缀是
+  //     5+2=7），其后所有字段整体后移；
+  //   - `PIC 9(3)BD` 的 D 不成对也照收；
+  //   - `PIC 9(3)DB9` 的 DB 不在最右端也照收。
+  // IBM 的 PICTURE 符号表规定 CR / DB 各占两个字符位置、只能作为
+  // 整个 PICTURE 的结尾，且各自至多一次。这里在统计数字位之前
+  // 完整校验，违反即解析期报错（不静默改宽度）。
+  let mut crdb_i = 0
+  let mut saw_cr = false
+  let mut saw_db = false
+  while crdb_i < chars.length() {
+    let c = chars[crdb_i]
+    if c == 'C' {
+      if saw_cr || crdb_i + 1 >= chars.length() || chars[crdb_i + 1] != 'R' {
+        raise SyntaxError(
+          line,
+          column,
+          "numeric-edited PIC '\{text}' 的 CR 必须成对写成 C+R 且只能出现一次（IBM：CR / DB 是两位符号，只能作为整个 PICTURE 的结尾）",
+        )
+      }
+      if crdb_i + 2 != chars.length() {
+        raise SyntaxError(
+          line,
+          column,
+          "numeric-edited PIC '\{text}' 的 CR 只能出现在模式串最右端（IBM：CR / DB 后缀必须紧贴 PICTURE 结尾）",
+        )
+      }
+      saw_cr = true
+      crdb_i = crdb_i + 2
+      continue
+    }
+    if c == 'D' {
+      if saw_db || crdb_i + 1 >= chars.length() || chars[crdb_i + 1] != 'B' {
+        raise SyntaxError(
+          line,
+          column,
+          "numeric-edited PIC '\{text}' 的 DB 必须成对写成 D+B 且只能出现一次（IBM：CR / DB 是两位符号，只能作为整个 PICTURE 的结尾）",
+        )
+      }
+      if crdb_i + 2 != chars.length() {
+        raise SyntaxError(
+          line,
+          column,
+          "numeric-edited PIC '\{text}' 的 DB 只能出现在模式串最右端（IBM：CR / DB 后缀必须紧贴 PICTURE 结尾）",
+        )
+      }
+      saw_db = true
+      crdb_i = crdb_i + 2
+      continue
+    }
+    if c == 'R' {
+      raise SyntaxError(
+        line,
+        column,
+        "numeric-edited PIC '\{text}' 的 R 不能单独出现：CR 必须成对（C+R）且位于模式串最右端（C/D/R 不成对即非法）",
+      )
+    }
+    crdb_i = crdb_i + 1
+  }
   let mut int_digits = 0
   let mut frac_digits = 0
   let mut after_point = false

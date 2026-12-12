@@ -1,10 +1,11 @@
 // CLI —— copybook 命令行工具
 //
-// 四个子命令：
-//   copybook layout --copybook <file.cpy>
-//   copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N]
-//   copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat>
-//   copybook verify --copybook <file.cpy> --data <file.dat>
+// 四个子命令：layout / decode / encode / verify
+//
+// **每个子命令接受哪些选项不在这里手写**（第十二轮评审 D2）：`option_signatures`
+// 是唯一真源，`usage_text()`、`copybook <sub> --help` 与 `allowed_options`
+// 全部从它渲染。上一轮之前这三处各写一遍，`verify` 的用法行漏了
+// `--record-length`（白名单里有、实际也接受），按 usage 敲就少一个能用的选项。
 //
 // 退出码：0 成功 / 1 数据错误 / 2 用法错误
 //
@@ -22,20 +23,24 @@ const EXIT_DATA : Int32 = 1
 const EXIT_USAGE : Int32 = 2
 
 ///|
-/// 用法说明（打印到 stderr）
+/// 用法说明（打印到 stderr）。
+///
+/// **用法行是渲染出来的，不是手写的**（第十二轮评审 D2）：`verify` 的用法行
+/// 曾经写死成 `--copybook <file.cpy> --data <file.dat>`，而它的白名单里还有
+/// `--record-length` 与全局的 `--float-mode`，两条路各说一套、谁都不报错。
+/// 现在每一行都来自 `option_signatures`，与 `allowed_options` 同源。
 fn usage_text() -> String {
   let sb = StringBuilder()
   sb.write_string("copybook — COBOL copybook 编解码工具\n\n")
   sb.write_string("用法:\n")
-  sb.write_string("  copybook layout --copybook <file.cpy>\n")
+  for sub in subcommand_names() {
+    sb.write_string(subcommand_usage_line(sub) + "\n")
+  }
+  // `--float-mode` 在四个用法行里都已经列出来（白名单里也有）；这一段只解释
+  // 它的语义，不再充当第二个白名单。
   sb.write_string(
-    "  copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N]\n",
+    "\n全局选项（四个子命令都接受，上面每一行都已列出）:\n",
   )
-  sb.write_string(
-    "  copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat>\n",
-  )
-  sb.write_string("  copybook verify --copybook <file.cpy> --data <file.dat>\n")
-  sb.write_string("\n全局选项:\n")
   sb.write_string(
     "  --float-mode hfp|ieee  COMP-1/COMP-2 的字节解释方式（默认 hfp）\n",
   )
@@ -48,6 +53,20 @@ fn usage_text() -> String {
   sb.write_string(
     "                         两者字节布局互不兼容，必须先确定数据源属于哪一种\n",
   )
+  sb.write_string("\n退出码: 0 成功 / 1 数据错误 / 2 用法错误\n")
+  sb.to_string()
+}
+
+///|
+/// `copybook <sub> --help` 打印的用法：只有这一个子命令的那一行。
+///
+/// 与 `usage_text()` 走**同一个渲染器**（`subcommand_usage_line`），所以
+/// 「总帮助」与「子命令帮助」不可能对同一件事说两种话。
+fn subcommand_usage_text(sub : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("copybook — COBOL copybook 编解码工具\n\n")
+  sb.write_string("用法:\n")
+  sb.write_string(subcommand_usage_line(sub) + "\n")
   sb.write_string("\n退出码: 0 成功 / 1 数据错误 / 2 用法错误\n")
   sb.to_string()
 }
@@ -1141,16 +1160,74 @@ fn write_binary_file(path : String, bytes : Bytes) -> Result[Unit, String] {
 }
 
 ///|
-/// 路径的**词法**归一（不碰文件系统）：反斜杠 → 正斜杠、折叠重复的 `/`、
-/// 去掉重复的 `./` 前缀、去掉末尾多余的 `/`。
+/// 把路径拆成 `/` 分量：反斜杠先视作分隔符，**丢掉空段与 `.`**，`..` 原样
+/// 保留（它不是词法可判定的东西，见 `normalize_path`）。
+fn path_segments(p : String) -> Array[String] {
+  let segs : Array[String] = []
+  let mut cur = StringBuilder()
+  let mut cur_len = 0
+  for ch in p {
+    let c = if ch == '\\' { '/' } else { ch }
+    if c == '/' {
+      if cur_len > 0 {
+        let seg = cur.to_string()
+        if seg != "." {
+          segs.push(seg)
+        }
+      }
+      cur = StringBuilder()
+      cur_len = 0
+    } else {
+      cur.write_char(c)
+      cur_len = cur_len + 1
+    }
+  }
+  if cur_len > 0 {
+    let seg = cur.to_string()
+    if seg != "." {
+      segs.push(seg)
+    }
+  }
+  segs
+}
+
+///|
+/// 路径是否**绝对**（`/…`、`\…`、UNC `\\server\…`、或盘符 `C:…`）。
+///
+/// 纯词法判断：不看文件系统，也不管这个路径存不存在。
+fn is_absolute_path(p : String) -> Bool {
+  match p.get_char(0) {
+    Some('/') => true
+    Some('\\') => true
+    Some(c) => {
+      let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+      letter && p.get_char(1) == Some(':')
+    }
+    None => false
+  }
+}
+
+///|
+/// 路径的**词法**归一（不碰文件系统）：反斜杠 → 正斜杠，按 `/` 分量折叠
+/// （丢掉 `.` 与空段），根路径保留前导 `/`，整体小写。
 ///
 /// 折叠重复分隔符是必需的，不是洁癖：Windows 把 `.\\s1.jsonl`（两个字面
 /// 反斜杠）也解析成 `s1.jsonl`，不折叠的话这条写法能绕过下面的撞车检查，
 /// 而它落盘的仍是同一个文件。
 ///
-/// 只服务于 `/--out` 撞车检查，不假装是 `realpath`：它不会解 `..`、不会解
-/// 符号链接。判据是「宁可多拦一次，不可少拦一次」—— 多拦只是让用户改个
-/// 输出路径，少拦是丢掉输入文件。
+/// **中段 `.` 也要折**（第十二轮评审 D1）：上一版只剥**前缀** `./`，于是
+///
+///     --json d\rows.jsonl --out d\.\rows.jsonl
+///
+/// 被判成两个文件 —— exit 0，那份 JSONL 原地被写成记录流。这与
+/// `--json rows.jsonl --out ./rows.jsonl` 是同一件事，只是 `.` 在中间。
+///
+/// 只归一**拼写**，不假装是 `realpath`：它**不**折 `..`（那是
+/// `out_path_conflict_wbtest.mbt` 里 review9 那条判据锁住的契约：
+/// `normalize_path("./a/../b.jsonl") != normalize_path("b.jsonl")`）——折 `..`
+/// 是撞车判据的事，放在 `path_identity` 里做（见 D1 的第二种变体）。它同样
+/// **不**解符号链接（`API.md` 已声明的边界）。判据是「宁可多拦一次，不可
+/// 少拦一次」—— 多拦只是让用户改个输出路径，少拦是丢掉输入文件。
 ///
 /// **大小写要折叠**（2026-12-12 第十轮评审）：上一轮只折叠了分隔符，于是
 /// `--json rows.jsonl --out ROWS.jsonl` 在 NTFS 上被放过去 —— 那是同一个
@@ -1158,40 +1235,125 @@ fn write_binary_file(path : String, bytes : Bytes) -> Result[Unit, String] {
 /// 同结果。折叠在大小写敏感的文件系统上会多拦一对互不相同的路径，但那正是
 /// 「宁可多拦」这一侧。
 fn normalize_path(p : String) -> String {
-  let buf = StringBuilder()
-  let mut prev_slash = false
-  for ch in p {
-    let c = if ch == '\\' { '/' } else { ch }
-    if c == '/' && prev_slash {
-      continue
+  let joined = path_segments(p).join("/").to_lower()
+  // 根路径的 `/` 在分量里是空段（已被丢掉），这里补回来：否则 `/x/y` 与
+  // 相对路径 `x/y` 会在 CWD 未知时撞成同一个身份。
+  match p.get_char(0) {
+    Some('/') | Some('\\') => "/" + joined
+    _ => joined
+  }
+}
+
+///|
+/// 把分量序列里的 `..` 折掉：它丢掉**前一个普通分量**。
+///
+/// 纯词法动作：不碰文件系统，也不判断前一个分量是不是符号链接（那需要
+/// `realpath`，是 `API.md` 声明的边界）。
+///
+/// `..` 前面**没有**普通分量时原样保留：前导 `..`、前一个也是 `..`、或前面
+/// 只剩盘符（`d:/..`）都不折。这一条不是洁癖 —— 折了会把
+/// `../rows.jsonl` 与 `rows.jsonl` 判成同一个文件（两个不同的文件），
+/// 而这里是「宁可多拦，不可少拦」，不是「宁可乱拦」。
+fn fold_parent_segments(segs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for seg in segs {
+    let can_fold = if out.length() == 0 {
+      false
+    } else {
+      let prev = out[out.length() - 1]
+      // 盘符（`d:`）不是可弹出的目录段：`d:/../x` 在 Windows 上仍是 `d:/x`
+      prev != ".." && !(out.length() == 1 && prev.has_suffix(":"))
     }
-    prev_slash = c == '/'
-    buf.write_char(c)
+    if seg == ".." && can_fold {
+      let _ = out.pop()
+    } else {
+      out.push(seg)
+    }
   }
-  let mut s = buf.to_string()
-  while s.has_prefix("./") {
-    s = s[2:].to_owned()
+  out
+}
+
+///|
+/// 一个路径的**词法身份**：两条拼法是不是同一个文件，就看这个串是否相等。
+///
+/// 全部只碰字符串，三步：
+///   1. **归一拼写**（`normalize_path`）：反斜杠当分隔符，丢掉 `.` 与空段，
+///      小写（NTFS 上 `ROWS.jsonl` 与 `rows.jsonl` 是同一个文件）；
+///   2. **相对路径补 CWD 前缀** —— `d/x` 与 `C:\…\d\x` 因此相等（D1 的
+///      「绝对 vs 相对」变体）；
+///   3. **折 `..`**（`fold_parent_segments`）—— `..\_scratch\x` 里的 `..` 要
+///      吃掉 CWD 的最后一段，否则「相对 `..` + 绝对」这一种拼法仍然漏判
+///      （D1 列出的第二种变体）。
+///
+/// **仍然不做**的两件事：不 realpath、不解符号链接（`API.md` 声明的边界）。
+/// 折 `..` 是纯词法出栈，不查文件系统 —— 前一段是符号链接时它会「折错」，
+/// 那一侧只会多拦（用户改个 `--out`），不会少拦（丢输入文件）。
+fn path_identity(p : String, cwd : String) -> String {
+  // 1+2：归一 + 补 CWD 前缀
+  let composed = if is_absolute_path(p) {
+    normalize_path(p)
+  } else {
+    let base = normalize_path(cwd)
+    if base.length() == 0 {
+      // 读不到工作目录（`@env.current_dir()` 返回 `None`）：退化成纯词法
+      // 比较；这一档只会少拦，且只在无法得知 CWD 时出现。
+      normalize_path(p)
+    } else if base == "/" {
+      // CWD 是根：绝对路径的身份也是「/ + 分量」，两边必须同形
+      "/" + normalize_path(p)
+    } else {
+      base + "/" + normalize_path(p)
+    }
   }
-  while s.length() > 1 && s.has_suffix("/") {
-    s = s[0:s.length() - 1].to_owned()
+  // 3：折 `..`（跨 CWD 边界）
+  let rooted = match composed.get_char(0) {
+    Some('/') | Some('\\') => true
+    _ => false
   }
-  s.to_lower()
+  let folded = fold_parent_segments(path_segments(composed)).join("/")
+  if rooted {
+    "/" + folded
+  } else {
+    folded
+  }
 }
 
 ///|
 /// `--out` 是否指向某个输入文件。返回 `(选项名, 该输入的路径)`。
 ///
 /// 单独成函数是为了能被白盒测试锁定（与 `allowed_options` 同一个理由）。
+///
+/// 第十二轮评审 D1：比较的是 `path_identity`（分量折叠 + 相对路径补 CWD），
+/// 不再是裸的词法比较 —— 后者漏掉了「中段 `.`」与「绝对 vs 相对」两种拼法，
+/// 两者都让 `--out` 原地覆盖了输入且 exit 0。
 fn output_path_conflict(
   out_path : String,
   json_path : String,
   copybook_path : String,
 ) -> (String, String)? {
-  let out = normalize_path(out_path)
-  if out == normalize_path(json_path) {
+  let cwd = match @env.current_dir() {
+    Some(d) => d
+    None => ""
+  }
+  output_path_conflict_in(out_path, json_path, copybook_path, cwd)
+}
+
+///|
+/// `output_path_conflict` 的本体：CWD 由调用方给。
+///
+/// 拆出来是为了让「补 CWD 前缀」这件事可被单独检验（进程里的 CWD 只有一个，
+/// 判据不该依赖它当前是什么）。
+fn output_path_conflict_in(
+  out_path : String,
+  json_path : String,
+  copybook_path : String,
+  cwd : String,
+) -> (String, String)? {
+  let out = path_identity(out_path, cwd)
+  if out == path_identity(json_path, cwd) {
     return Some(("--json", json_path))
   }
-  if out == normalize_path(copybook_path) {
+  if out == path_identity(copybook_path, cwd) {
     return Some(("--copybook", copybook_path))
   }
   None
@@ -1210,23 +1372,83 @@ fn try_write(path : String, bytes : Bytes) -> Result[Unit, @fs.IOError] {
 }
 
 ///|
+/// 四个子命令（顺序即 usage 里出现的顺序）。
+fn subcommand_names() -> Array[String] {
+  ["layout", "decode", "encode", "verify"]
+}
+
+///|
+/// 每个子命令的选项**签名**：`<opt> <metavar>`，可选选项用 `[...]` 包起来。
+///
+/// 这是第十二轮评审 D2 之后的**唯一真源**：`allowed_options`（白名单）、
+/// `usage_text()`（总帮助）、`subcommand_usage_text()`（`copybook <sub> --help`）
+/// 三处全部从它渲染。
+///
+/// 此前三处各自手写，于是 `verify` 的用法行只写了 `--copybook` / `--data`，
+/// 而白名单与实现里还有 `--record-length`（把记录长度裁短/加长都要它）——
+/// 按 usage 敲少了选项、按白名单敲又对不上帮助，两条路都不报错。
+///
+/// `--float-mode` 是全局选项（浮点字节解释是数据源属性），四个子命令都接受，
+/// 所以四个签名里都写它：白名单里也有它，两边必须逐项相等。
+/// 未知子命令返回空表，调用方据此跳过校验（由 unknown-subcommand 分支报错）。
+fn option_signatures(sub : String) -> Array[String] {
+  match sub {
+    "layout" => ["--copybook <file.cpy>", "[--float-mode hfp|ieee]"]
+    "decode" =>
+      [
+        "--copybook <file.cpy>", "--data <file.dat>", "[--format jsonl|table]", "[--record-length N]",
+        "[--float-mode hfp|ieee]",
+      ]
+    "encode" =>
+      [
+        "--copybook <file.cpy>", "--json <file.jsonl>", "--out <file.dat>", "[--float-mode hfp|ieee]",
+      ]
+    "verify" =>
+      [
+        "--copybook <file.cpy>", "--data <file.dat>", "[--record-length N]", "[--float-mode hfp|ieee]",
+      ]
+    _ => []
+  }
+}
+
+///|
+/// 从一条签名里取出选项键：`[--format jsonl|table]` → `--format`。
+///
+/// 白名单与用法行都只认这一个动作，所以「usage 里出现的选项集合」与
+/// 「白名单集合」不可能各自漂移（`review13_subcommand_usage_wbtest.mbt`
+/// 另外从**文本**反推一遍来对拍，防的是有人把这个函数改坏）。
+fn signature_key(sig : String) -> String {
+  let mut start = 0
+  if sig.length() > 0 && sig[0] == '[' {
+    start = 1
+  }
+  let mut end = start
+  while end < sig.length() && sig[end] != ' ' && sig[end] != ']' {
+    end = end + 1
+  }
+  sig[start:end].to_owned()
+}
+
+///|
+/// 一个子命令的用法行：`  copybook <sub> <签名...>`。
+fn subcommand_usage_line(sub : String) -> String {
+  "  copybook \{sub} " + option_signatures(sub).join(" ")
+}
+
+///|
 /// 子命令接受的选项白名单（NEW-8）。
 ///
 /// 单独成函数是为了能被白盒测试锁定：`main` 里调用 `@sys.exit`，退出码本身
 /// 测不了，但「哪个子命令接受哪些键」这张表可以。
 ///
-/// `--float-mode` 是全局选项（浮点字节解释是数据源属性），四个子命令都接受。
-/// 未知子命令返回空表，调用方据此跳过校验（由后面的 unknown-subcommand
-/// 分支报错）。
+/// 表本身**不在这里写**：它由 `option_signatures` 派生，所以 usage 与白名单
+/// 是同一张表的两种渲染（第十二轮评审 D2）。
 fn allowed_options(sub : String) -> Array[String] {
-  match sub {
-    "layout" => ["--copybook", "--float-mode"]
-    "decode" =>
-      ["--copybook", "--data", "--format", "--record-length", "--float-mode"]
-    "encode" => ["--copybook", "--json", "--out", "--float-mode"]
-    "verify" => ["--copybook", "--data", "--record-length", "--float-mode"]
-    _ => []
+  let keys : Array[String] = []
+  for sig in option_signatures(sub) {
+    keys.push(signature_key(sig))
   }
+  keys
 }
 
 ///|
@@ -1279,6 +1501,25 @@ fn run_cli(
     return EXIT_OK
   }
   let rest = args[2:]
+  let help_requested = rest.length() > 0 &&
+    (rest[0] == "--help" || rest[0] == "-h" || rest[0] == "help")
+  // **子命令位置的 `--help`**（第十二轮评审 D2）：
+  //     copybook layout --help      → 旧实现 `error: unknown option '--help'` exit 2
+  //     copybook --help             → exit 0
+  // 同一个工具里「怎么看帮助」有两个答案。现在子命令位置认 `--help` / `-h` /
+  // `help`，打印**这个子命令**的用法并 exit 0（与总帮助同一个渲染器，
+  // 见 `subcommand_usage_text`）。
+  //
+  // 只认 `rest[0]`，两个理由：
+  //   - 值位上的 `--help`（`--copybook --help`）是 `parse_options` 的一条明确
+  //     判据（值位不许吞掉另一个选项）。在这里「任何位置抢先」会把「缺值」
+  //     这条用户错误静默成一次帮助打印。
+  //   - 未知子命令不走这里：它的错是子命令名错，`allowed_options` 为空，
+  //     由下面的 unknown-subcommand 分支报。
+  if help_requested && allowed_options(sub).length() > 0 {
+    out(subcommand_usage_text(sub))
+    return EXIT_OK
+  }
   let opts = match parse_options(rest) {
     Ok(o) => o
     Err(msg) => {

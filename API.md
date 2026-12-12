@@ -105,7 +105,7 @@ pub(all) struct FieldSpec {
   pic : PicClause?
   redefines : String?
   occurs : Int           // 默认 1；OCCURS 1 TO 5 取上界 5
-  occurs_min : Int       // OCCURS 1 TO 5 取下界 1；无 TO 时等于 occurs
+  occurs_min : Int       // OCCURS 1 TO 5 取下界 1；**无 TO 时也是 1**（IBM: "If integer-1 is omitted, a value of 1 is assumed"）
   occurs_depending_on : String?
   value_literal : String?
   children : Array[FieldSpec]
@@ -416,8 +416,12 @@ pub fn render_jsonl(layout : RecordLayout, rows : Array[Map[String, CellValue]])
 
 /// 定宽文本表格（给人看）
 ///
-/// 列宽按**显示宽度**算（2026-12-13 第十一轮评审）：East Asian Wide/Fullwidth
-/// 记 2 列、组合符/零宽记 0、其余 1。控制字符先转义成 `\xHH` 再参与宽度计算。
+/// 列宽按**显示宽度**算（2026-12-13 第十一轮引入，第十二轮补齐）：East Asian
+/// Wide/Fullwidth 记 2 列、组合符/零宽记 0、其余 1。控制字符先转义成 `\xHH`
+/// 再参与宽度计算。
+/// 第十一轮只把**填充**改成了 display_width，列宽本身仍按码点数取 max，
+/// 于是 CJK 单元格比列宽还宽、表头与分隔线仍错位；0.1.16 把取 max 也换成
+/// display_width（回归：`src/review13_table_width_display_wbtest.mbt`）。
 pub fn render_table(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> String
 
 /// 布局报告：字段名 / 偏移 / 长度 / 类型
@@ -430,13 +434,20 @@ JSON 字面量**，按 IEEE 754 文本约定输出带引号字符串 `"Infinity"
 `"-Infinity"` / `"NaN"`；`parse_jsonl_row` 能把这三个串解回
 `CellValue::Float`。
 
-`render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计）：
-`|scale| <= 18`（`MAX_DECIMAL_SCALE`）且 `digits` / `storage_digits` 非负
-—— 与 decode/encode 的入口守卫同源。手建 `PicClause` 越域时
+`render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计；0.1.16 与数据面
+同源）：`digits` / `storage_digits` 非负，且 `Numeric` 的 `|scale|` 不超过
+**该类别推导出来的上界** —— 普通数值 18（`MAX_DECIMAL_SCALE`）、
+`Numeric + COMP-3` 31（ARITH(EXTEND) 的存储上限）、非 `Numeric` 类别（编辑型走
+纯文本路径，`pic_type_name` 不展开 scale）不设 scale 上界。手建 `PicClause` 越域时
 `pic_type_name` 返回 `<PIC out of range: digits=… scale=… storage=…>`、
 `render_layout` 在该行追加 `[PIC: out of supported decimal domain]` 并在
 末尾汇总 WARNING（不再按 scale 逐位展开；`scale=2e9` 曾把报告命令跑到
 进程崩溃，`Int32::MIN` 曾把尾随 P 静默吞掉）。解析器产出的 PIC 恒在域内。
+
+> **0.1.16 之前这里写死 `|scale| <= 18`**，于是第十二轮把数据面抬到 31 位
+> COMP-3 之后，`PIC S9(10)V9(21) COMP-3`（parser 可达、能解码、能编码）在报告
+> 里仍被印成 `<PIC out of range>` 并附「decode/encode reject such a layout」——
+> 同一份布局两个结论。回归：`src/review13_report_domain_wbtest.mbt`。
 
 **保留键（`__` 前缀）**：JSONL 行里的这些键不是字段，而是字节保真的旁路
 信息；`parse_jsonl_row` 还原它们，`encode_record` 消费它们。
@@ -559,7 +570,7 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
     52       2       1  9(2) DISPLAY      CUSTOMER-RECORD.FLAGS.TIER
 ```
 
-**行数契约（CB-21-3，2026-11-29 修订；2026-12-10 补 SYNC）**：
+**行数契约（CB-21-3，2026-11-29 修订；2026-12-10 补 SYNC；2026-12-13 补 ODO）**：
 
 | 布局有空洞？ | 行数 |
 |---|---|
@@ -569,12 +580,19 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 **SYNC 另计**（2026-12-04 实现 IBM 对齐后新增的输出，此前契约没跟上）：布局里
 有 `SYNC`/`SYNCHRONIZED` 项时，再追加「空行 + 一行 `NOTE:`（说明 slack 字节的
 来源与归属）」，并在受影响的字段行加 `[SYNC: aligned to <m>]` 标注。所以带 SYNC
-且带洞的布局实测是 `2 + 1 + fields + 2 + 2` 行。`NOTE:` 只出现一次，与`HOLES:` 是否出现无关。
+且带洞的布局实测是 `2 + 1 + fields + 2 + 2` 行。
 
 **standalone level-77 另计**（0.1.10）：有 level-01 时，77 不属于这条记录，
 因此不出现在字段表里；为了让「用户写的声明」不凭空消失，报告再追加
 「空行 + 一行 `NOTE:`」列出这些 77 的路径（`RecordLayout::find` 仍可查到它们）。
 所以带 77 的布局是 `2 + 1 + fields + 2` 行，叠加 SYNC / HOLES 时再各加 2 行。
+
+**ODO 另计**（0.1.16，第十二轮评审）：布局里有 `OCCURS DEPENDING ON` 项时，
+再追加「空行 + 一行 `NOTE:`」说明这些表是按**声明上界**展开的。三类 `NOTE:`
+（SYNC / 77 / ODO）各自**至多一条**，同一份布局全中时最多三条 —— 早先版本写的
+「`NOTE:` 只出现一次」在三类并存时为假，已按此订正。所以
+`fields=7、无洞、无 SYNC、无 77、有 ODO` 的布局实测 **12 行**
+（`2+1+7 + 2`），而不是 10 行。
 
 **`HOLES:` 是新增的对外输出**（不是「补上一直缺的」）——它回答一个此前
 四个子命令都没有回答的问题：「这份布局有几段没有字段承载、只能靠旁路键
@@ -638,23 +656,31 @@ decode  : {"R.M":"ABCD","R.V2":"ABCDEF","R.V3":null,
 ## 7. CLI `cmd/copybook/main.mbt`
 
 ```
-copybook layout --copybook <file.cpy>
-copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N]
-copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat>
-copybook verify --copybook <file.cpy> --data <file.dat>     # 往返自检
+copybook layout --copybook <file.cpy> [--float-mode hfp|ieee]
+copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N] [--float-mode hfp|ieee]
+copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat> [--float-mode hfp|ieee]
+copybook verify --copybook <file.cpy> --data <file.dat> [--record-length N] [--float-mode hfp|ieee]   # 往返自检
 ```
 
 退出码：0 成功，1 数据错误，2 用法错误。
 
-**`--out` 不许指向输入文件**（0.1.13，0.1.14 补大小写）：`--out` 与 `--json` /
-`--copybook` 指向同一文件是用法错误（exit 2），一个字节都不写。旧实现 exit 0 并把
-那份 JSONL 原地覆盖成定长记录流 —— 它通常是上游唯一的产物，覆盖后 `decode` 也读
-不回来。判定是**词法**的：反斜杠、重复分隔符、`./` 前缀、末尾分隔符，以及
-**文件名大小写**都归一到同一路径再比（0.1.14：`--json rows.jsonl --out ROWS.jsonl`
-在 NTFS 上是同一个文件，不折叠就整样绕过，结果与上一轮一模一样）。
-`..`、符号链接**不**归一（已知边界：`--out a/../rows.jsonl` 拦不住，这与
-「多拦一次只是改个路径、漏拦是丢文件」的取舍一致）。
-回归：`cmd/copybook/out_path_conflict_wbtest.mbt`。
+`copybook --help` 打印上面四行；`copybook <子命令> --help`（或 `-h` / `help`）
+只打印该子命令那一行并 exit 0。usage 的选项集合由 `allowed_options` 派生，
+有回归逐行对拍「usage 写出来的 == 真正接受的」，不允许再手写漂移
+（0.1.16：此前 `verify` 的 `--record-length` 被接受却不在 usage 里）。
+
+**`--out` 不许指向输入文件**（0.1.13，0.1.14 补大小写，0.1.16 补路径同一性）：
+`--out` 与 `--json` / `--copybook` 指向同一文件是用法错误（exit 2），一个字节都
+不写。旧实现 exit 0 并把那份 JSONL 原地覆盖成定长记录流 —— 它通常是上游唯一的
+产物，覆盖后 `decode` 也读不回来。判定是**词法**的：反斜杠、重复分隔符、`./`
+前缀、末尾分隔符、**文件名大小写**、**出现在中段的 `.`**，以及**相对路径 vs
+绝对路径**都归一到同一路径再比（0.1.16：`--json rows.jsonl --out .\rows.jsonl`
+与 `--json rows.jsonl --out D:\…\rows.jsonl` 此前都 exit 0 原地覆盖）。
+相对路径会补上当前工作目录，`..` 按分量做纯词法出栈。
+符号链接**仍不**解析（已知边界：`--out <指向 --json 的符号链接>` 拦不住，
+这与「多拦一次只是改个路径、漏拦是丢文件」的取舍一致；要精确就得 realpath，
+那会让判定依赖文件系统状态，同一个命令行在不同机器上结论不同）。
+回归：`cmd/copybook/out_path_conflict_wbtest.mbt`、`cmd/copybook/review13_out_path_identity_wbtest.mbt`。
 
 `--record-length N` 语义：按 N 字节切分数据文件，每条记录按布局解码
 前 `布局长度` 字节；`N > 布局长度` 时每条记录**超出布局的尾部字节被跳过**
