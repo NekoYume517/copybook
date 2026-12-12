@@ -1875,6 +1875,24 @@ pub fn decode_records(
 }
 
 ///|
+/// **`CellValue` 必须能直接打印**（2026-12-12 第十轮评审）。
+///
+/// `decode_record` 的返回类型是 `Map[String, CellValue]`，而 `Map` 的 `Show`
+/// 要求元素也实现 `Show`。旧实现只有 `to_display` 这个**方法**，没有 trait
+/// 实现，于是消费者最自然的第一步 ——
+///
+///     let row = @copybook.decode_record(layout, bytes)
+///     println(row)                             // error [4018]: CellValue does not implement Show
+///
+/// —— 编译不过，且错误信息只提 `Map` 的约束，看不出该调什么。README 的库
+/// 用法示例因此在真实消费者工程里逐字复制是跑不通的（第十轮实测）。
+///
+/// 语义直接复用 `to_display`：表格与 JSONL 用的就是它，不再引入第三套格式。
+pub impl Show for CellValue with fn to_string(self) {
+  self.to_display()
+}
+
+///|
 /// 单元格的字符串形式（表格 / JSONL 共用）。
 ///
 /// `Null` 渲染成空串（表格里显示为空白；JSONL 里由 output 层转 `null`）。

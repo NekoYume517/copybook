@@ -419,7 +419,14 @@ pub fn render_table(
         Some(x) => x
         None => Null
       }
-      let t = v.to_display()
+      // **单元格必须净化控制字符**（2026-12-12 第十轮评审）。
+      //
+      // `PIC N` 的一个 `U+000A` 会把一行表格撕成两行（后续所有列错位），
+      // 一个 `U+001B` 原样进终端（ANSI 序列注入）—— 同一份数据的 JSONL 侧
+      // 输出的是 `\n` / `\u001b`。本仓为**错误消息**做过一整轮终端注入治理，
+      // 唯独「给人看的表格正文」漏了。转义形态与错误消息同一约定（`\xHH`），
+      // 宽度也按转义后的文本算，所以列对齐不会因为转义而错。
+      let t = escape_cell_controls(v.to_display())
       texts.push(t)
       if t.length() > widths[i] {
         widths[i] = t.length()
@@ -464,6 +471,45 @@ pub fn render_table(
       }
     }
     sb.write_char('\n')
+  }
+  sb.to_string()
+}
+
+///|
+/// 把表格单元格里的控制字符转义成 `\xHH`（小写十六进制，与
+/// `escape_control_for_message` 同一约定）。
+///
+/// 表格是**给人看的**，一条记录的字段值里出现 `U+000A` 就该显示成 `\x0a`
+/// 而不是真的换行：否则一个坏字节就能把整张表撕成两半，而 `U+001B` 之类
+/// 会直接变成终端控制序列。JSONL 侧本来就转义（`\n` / `\u001b`），两边
+/// 对同一份数据给出不同的可见性是不可解释的。
+///
+/// 只动控制字符：可打印字符（含 CJK）原样保留，宽度按字符数算的口径不变。
+fn escape_cell_controls(s : String) -> String {
+  let mut has_control = false
+  for ch in s {
+    let code = ch.to_int()
+    if code < 0x20 || code == 0x7F {
+      has_control = true
+      break
+    }
+  }
+  if !has_control {
+    return s
+  }
+  let digits = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+  ]
+  let sb = StringBuilder()
+  for ch in s {
+    let code = ch.to_int()
+    if code < 0x20 || code == 0x7F {
+      sb.write_string("\\x")
+      sb.write_string(digits[(code >> 4) & 0xF])
+      sb.write_string(digits[code & 0xF])
+    } else {
+      sb.write_char(ch)
+    }
   }
   sb.to_string()
 }

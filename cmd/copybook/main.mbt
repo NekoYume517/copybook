@@ -653,6 +653,43 @@ fn cmd_layout(opts : Options, out : (String) -> Unit) -> Int32 {
 }
 
 ///|
+/// 去掉末尾**恰好一个** `\n`（渲染器约定每行自带换行，`println` 会再补一个）。
+/// 空串原样返回。
+fn strip_one_trailing_newline(text : String) -> String {
+  if text.length() > 0 && text[text.length() - 1] == '\n' {
+    return text[:text.length() - 1].to_owned()
+  }
+  text
+}
+
+///|
+/// 逐条重扫，取**第一条**解码失败的记录及其错误。
+///
+/// 只在下游已经返回 `Err` 之后调用（失败是罕见路径，重扫不多付成本）。
+/// 返回 `None` 说明没有任何单条记录失败 —— 那个错误不是「某条记录解不出」，
+/// 而是文件级形态（例如尾部残片，长度不整除记录长），调用方按原错误报。
+fn first_failing_record(
+  layout : @lib.RecordLayout,
+  data : Bytes,
+  rec_len : Int32,
+) -> (Int32, @lib.DecodeError)? {
+  if rec_len <= 0 {
+    return None
+  }
+  let mut idx = 0
+  let mut pos = 0
+  while pos + rec_len <= data.length() {
+    match @lib.decode_record(layout, data[pos:pos + rec_len]) {
+      Ok(_) => ()
+      Err(inner) => return Some((idx, inner))
+    }
+    idx = idx + 1
+    pos = pos + rec_len
+  }
+  None
+}
+
+///|
 /// 子命令：decode
 fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   let cpy = match opts.copybook {
@@ -742,26 +779,35 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
     return EXIT_DATA
   }
   match @lib.decode_records(layout, data, rec_len) {
-    Err(e) => {
-      diag("decode: " + e.to_display())
-      EXIT_DATA
-    }
+    Err(e) =>
+      // **失败要报记录号**（2026-12-12 第十轮评审）：同一份数据走 `verify`
+      // 报的是 `verify: record 17: decode failed: …`，走 `decode` 只报
+      // `decode: invalid numeric at offset 4: …` —— 一万条记录的文件里，
+      // offset 4 是每条记录都有的位置，用户无从知道是哪一条坏。
+      // `decode_records` 的返回类型里没有记录号（那是公开错误面，不动），
+      // 所以在失败后重扫一遍取第一条失败的记录号：正常路径不多付成本。
+      match first_failing_record(layout, data, rec_len) {
+        Some((idx, inner)) => {
+          diag("decode: record \{idx}: " + inner.to_display())
+          EXIT_DATA
+        }
+        None => {
+          diag("decode: " + e.to_display())
+          EXIT_DATA
+        }
+      }
     Ok(rows) =>
       if as_table {
-        out(@lib.render_table(layout, rows))
+        // 与 JSONL 分支同一个理由：`render_table` 的每一行都已自带 `\n`，
+        // `println` 再补一个 → 表格末尾多一行空行。`layout` 报告没有这个问题
+        // （它的最后一行不带换行），只有表格是两个渲染器之间不一致的那一处。
+        out(strip_one_trailing_newline(@lib.render_table(layout, rows)))
         EXIT_OK
       } else {
         // render_jsonl 的每行已自带 \n，println 会再补一个换行 →
         // 5 条记录导出成 6 行（尾部多一个空行）。去掉尾部的单个换行
         // 再 println，保证恰好 N 条记录 N 行。
-        let text = @lib.render_jsonl(layout, rows)
-        out(
-          if text.length() > 0 {
-            text[:text.length() - 1].to_owned()
-          } else {
-            text
-          },
-        )
+        out(strip_one_trailing_newline(@lib.render_jsonl(layout, rows)))
         EXIT_OK
       }
   }
@@ -1103,8 +1149,14 @@ fn write_binary_file(path : String, bytes : Bytes) -> Result[Unit, String] {
 /// 而它落盘的仍是同一个文件。
 ///
 /// 只服务于 `/--out` 撞车检查，不假装是 `realpath`：它不会解 `..`、不会解
-/// 符号链接、不会做 Windows 的盘符/大小写归一。判据是「宁可多拦一次，
-/// 不可少拦一次」—— 多拦只是让用户改个输出路径，少拦是丢掉输入文件。
+/// 符号链接。判据是「宁可多拦一次，不可少拦一次」—— 多拦只是让用户改个
+/// 输出路径，少拦是丢掉输入文件。
+///
+/// **大小写要折叠**（2026-12-12 第十轮评审）：上一轮只折叠了分隔符，于是
+/// `--json rows.jsonl --out ROWS.jsonl` 在 NTFS 上被放过去 —— 那是同一个
+/// 文件，JSONL 被原地覆盖成记录流、exit 0、零提示，与上一轮修掉的形态逐字节
+/// 同结果。折叠在大小写敏感的文件系统上会多拦一对互不相同的路径，但那正是
+/// 「宁可多拦」这一侧。
 fn normalize_path(p : String) -> String {
   let buf = StringBuilder()
   let mut prev_slash = false
@@ -1123,7 +1175,7 @@ fn normalize_path(p : String) -> String {
   while s.length() > 1 && s.has_suffix("/") {
     s = s[0:s.length() - 1].to_owned()
   }
-  s
+  s.to_lower()
 }
 
 ///|

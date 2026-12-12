@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 995 个测试，全绿
+moon test      # 1024 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 995, passed: 995, failed: 0.
+Total tests: 1024, passed: 1024, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -133,13 +133,17 @@ python3 scripts/gen_copybook_data.py
 
 ## 七、错误处理演示
 
-```bash
-# 空数据文件
-moon run cmd/copybook -- decode --copybook examples/customer.cpy --data empty.dat
-# → decode: data file 'empty.dat' is empty (expected 54-byte records)   exit 1
+`examples/empty.dat`（0 字节）与 `examples/short.dat`（20 字节）是**故意**入库的
+两个畸形夹具：这里每一条都要能逐字跑出来，指向一个不存在的文件只会得到
+`cannot read data file`，与下面写的输出不符（2026-12-12 第十轮评审）。
 
-# 记录长度不匹配
-moon run cmd/copybook -- decode --copybook examples/customer.cpy --data short.dat
+```bash
+# 空数据文件（examples/empty.dat 是 0 字节）
+moon run cmd/copybook -- decode --copybook examples/customer.cpy --data examples/empty.dat
+# → decode: data file 'examples/empty.dat' is empty (expected 54-byte records)   exit 1
+
+# 记录长度不匹配（examples/short.dat 是 20 字节，一条记录要 54）
+moon run cmd/copybook -- decode --copybook examples/customer.cpy --data examples/short.dat
 # → decode: record too short: expected 54 bytes, got 20   exit 1
 
 # 文件不存在
@@ -154,6 +158,9 @@ moon run cmd/copybook -- decode --data examples/customer.dat
 moon run cmd/copybook -- decode --copybook examples/customer.cpy --data examples/customer.dat --format json
 # → decode: unknown --format 'json' (expected jsonl or table)   exit 2
 ```
+
+（`--out` 撞上输入文件的那条在 README 与 API.md 里有完整演示，这里不重复：
+本节每个块都由 `demo_replay_wbtest` 逐字节回放，多一个块就要多一份回放期望。）
 
 退出码约定：`0` 成功 / `1` 数据错误（含文件不存在、内容不合法）/ `2` 用法错误（参数缺失或拼错）。
 
@@ -245,5 +252,6 @@ moon test
 ## 十、看到这里还没被说服？
 
 `docs/implementation.md` 记录了 11 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）。这些不是假设性问题，是实际发生并被测试锁住的。
+
 
 

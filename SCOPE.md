@@ -61,14 +61,14 @@
 
 | 子句 | 状态 | 边界与判定点 |
 |---|---|---|
-| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3 |
+| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠 |
 | `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先 |
 | `SIGN`（`LEADING` / `TRAILING` / `SEPARATE`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝 |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
 | `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译 |
 | `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ❌ 解析期报错 | 索引与排序键属于过程部/表处理语义，不参与字节布局；报 `数据项 'A' 的子句里出现意料之外的 关键字 'INDEXED'` |
 | `REDEFINES` | ✅ | 必须**同层同父**（跨组/跨 `01` 报 `InvalidLayout`）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写 |
-| `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局 |
+| `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局 |
 | `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项上解析期报错 |
 | `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1） |
 | `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |

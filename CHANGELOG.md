@@ -6,6 +6,138 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.14] — 2026-12-12
+
+第十轮评审。这一轮**换了四个面并行打**（parser/lexer 的语法鲁棒性、layout 的
+偏移计算、encode/decode 未被打过的取值子面、CLI 与消费者使用面），四份侦察
+共 13 条候选缺陷，修掉 10 条、记 3 条不改。测试 995 → 1024。
+
+两条最贵的缺陷都是**静默**的：一个常见写法把整份布局算错，一个把金额的高位
+尾数改掉。第三条与 0.1.13 修的是同一件事的另一半（`--out` 撞大小写）。
+
+### Fixed — 无符号小数 `VALUE` 让布局静默错位（`VALUE 1.01` 把后续字段塞进另一个 `01`）
+
+```cobol
+01  R.
+    05  A PIC 9(3) VALUE 1.01.
+    05  B PIC X(4).
+```
+
+0.1.13 的输出（exit 0、零提示）：
+
+```
+RECORD: R                                        LENGTH: 4 bytes      ← 正确是 7
+     0       3       1  9(3) DISPLAY      R.A
+     0       4       1  X(4) DISPLAY      FILLER.B     ← B 覆盖在 A 上
+```
+
+`VALUE 0.00`（金额默认值最常见的写法）更直接：整份 copybook 报
+`期望级别号，得到数字 '0'`，`decode` / `encode` / `verify` 全跑不起来。
+
+根因在词法层：无符号数字分支只吃连续数字，`1.01` 的 `.` 被当语句终止符、
+`01` 被当下一行的级别号（带符号分支 `-1.5` 早就吃了小数点，2026-12-10 的修法
+只覆盖了带符号形态）。COBOL 的语句终止符 `.` 后面必须是空白或行尾，所以
+「`.` 紧跟数字」只有一个合法读法 —— 现在按小数处理，原文以字面量承载，
+精度在词法层不可能丢。回归：`src/review10_value_decimal_wbtest.mbt`。
+
+### Fixed — `PIC IS` / `PICTURE IS` 被拒（`IS` 是可选的）
+
+```
+copybook parse error: 2:12: PIC 模式串中出现非法字符 'I'      ← 0.1.13
+```
+
+IBM 与 GnuCOBOL 的语法都是 `PIC[TURE] [IS] picture-string`。现在只吞独立成词的
+`IS`（`ISOMETHING` 仍按模式串报错，错报在正确位置）。
+
+邻着这条还发现同一个函数里更基础的一个洞：**PIC 模式串大小写不敏感**是 COBOL
+的常识，而 `is_pic_char` 只认大写、折叠又发生在校验**之后** —— 于是
+`PIC X(3)` 通过、`PIC x(3)` 报「非法字符 'x'」。现在校验前先折叠。
+回归：`src/review10_pic_is_wbtest.mbt`。
+
+### Fixed — JSONL 的指数记法经 `Double` 中转，金额被静默改值
+
+```
+{"A":1.234567890123456789e20}   → 落盘 123456789012345680000（原文 …678900）
+{"A":123456789012345678900}     → 落盘 123456789012345678900（精确）
+```
+
+同一个数、同一个字段：写指数记法变成 17 位有效数字，写完整十进制精确，
+exit 0、零提示 —— 直接证伪「定点数两条路径都不经过 `Double`」的声明。
+同一入口两端还各自任意：`1e21` / `1e-7` 报 `cannot parse`，`1e20` / `1e-6`
+正常。现在先把指数按**字符串搬移**展开成定点文本（不做浮点运算，展开结果与
+原字面量逐位相同），展开不了才回落；病态指数（`1e999999`）拒绝展开，不让一份
+手写 JSONL 变成内存放大器。回归：`src/review10_exponent_decimal_wbtest.mbt`。
+
+### Fixed — `--float-mode ieee` 下 `COMP-1` 越界被静默写成 ∞ / 0
+
+```
+{"F":1e40}   --float-mode ieee  → exit 0，字节 7F 80 00 00（记录里是 +∞）
+{"F":1e-50}  --float-mode ieee  → exit 0，字节 00 00 00 00（非零被冲成 0）
+```
+
+同一份 JSONL 用默认 HFP 模式两条都报错。`SCOPE.md` 把 `COMP-1` 的越界行为定成
+`overflows COMP-1`，README 又专门提醒 GnuCOBOL 来源的数据要加 `--float-mode ieee`
+—— 两条最容易被同时读到的说明在这条路径上互相矛盾。现在只拦**塌陷**（有限 →
+非有限、非零 → 零），普通舍入（`0.1` → `0.100000001`）与 `Infinity` / `NaN`
+入口照旧。回归：`src/review10_ieee_overflow_test.mbt`。
+
+### Fixed — `encode --out` 与输入同名但大小写不同（NTFS 上是同一个文件）
+
+```
+$ copybook encode --copybook r.cpy --json rows.jsonl --out ROWS.jsonl
+encoded 1 record(s), 4 bytes -> ROWS.jsonl        # exit 0
+$ Format-Hex rows.jsonl → C1 C2 F1 F2             # 原 JSONL 没了，也读不回来
+```
+
+0.1.13 的 `--out` 撞车检查是纯词法比较、不折叠大小写，于是在大小写不敏感的文件
+系统上整样绕过 —— **与 0.1.13 修掉的那条逐字节同结果**。现在折叠文件名大小写
+（`..` 与符号链接仍不归一并记在 `API.md`）。判据是「多拦一次只是让用户改个输出
+路径，漏拦是丢文件」。
+
+**这一条能躺住，是因为测试把它锁成了契约**：`out_path_conflict_wbtest.mbt` 里
+有一条断言 `normalize_path("A.jsonl") != normalize_path("a.jsonl")`，把「不折叠」
+写成了正确行为。本轮连同该断言一起改（与 0.1.13 §2.2 同型的机制）。
+
+### Fixed — 剩下的四条使用面 / 诊断面
+
+- **`decode` 的逐记录错误不带记录号**（`verify` 一直带）：一万条记录的文件里，
+  `offset 4` 每条都有，用户无从知道是哪一条坏。现在报 `decode: record 17: …`。
+- **`table` 把字段里的控制字符原样吐给终端**：`PIC N` 的一个 `U+000A` 把一行
+  表格撕成两行、一个 `U+001B` 直接进终端（同一份数据的 JSONL 侧是 `\n` /
+  `\u001b`）。现在按 `\xHH` 转义（与错误消息同一约定），列宽按转义后算。
+- **`table` 比另两个渲染器多一个尾部空行**：`render_table` 每行自带 `\n`，
+  `println` 再补一个；JSONL 分支早就剥过。现在两条分支共用一个剥离函数。
+- **`CellValue` 没实现 `Show`**：`decode_record` 返回 `Map[String, CellValue]`，
+  而 `Map` 的 `Show` 要求元素也实现 —— 消费者最自然的第一步
+  `println(@copybook.decode_record(...))` 编译不过（错误只说 `Map` 的约束，
+  看不出该调什么）。README 的库用法示例因此在真实消费者工程里跑不通。
+  现在 `impl Show for CellValue` 复用 `to_display`，不引入第三套格式。
+  接口快照只多这一行。
+
+### Docs — 两处「文档写的话跑不出来」
+
+- README 的库用法把 `moon.pkg` 的 `import` 那一行和 `.mbt` 代码放在同一个代码块，
+  逐字复制编译不过。现在拆成两块并注明 `import` 属于 `moon.pkg`。
+- `docs/DEMO.md` 第 7 节的两条错误演示指向仓里不存在的 `empty.dat` / `short.dat`，
+  跑出来是 `cannot read data file`。现在这两个畸形夹具真的入库
+  （`examples/empty.dat` 0 字节、`examples/short.dat` 20 字节），并逐条核对过
+  输出与退出码。
+
+### Recorded — 记录、不改
+
+- **`layout` 的 SYNC 逐行标注对「`REDEFINES` 视图的下属基本项」说了假话**：
+  `05 B PIC S9(4) COMP SYNC` 在视图里实测确实插了 1 字节 slack，报告却印
+  `[SYNC: REDEFINES view, no slack inserted]`，与同一行的 OFFSET 列自相矛盾。
+  要修得给 `FieldLayout` 加「本项自身是否写了 REDEFINES」字段（公开类型变更），
+  这一轮不动，记为已知缺陷。
+- **无序号定长 copybook + 列 73-80 标识区、且无续行**时被判定为自由格式，
+  标识号泄进正文而报错。触发条件是「序号区空 + 有标识号 + 无续行」，真实
+  大型机 copybook 多数有序号行；收窄格式判定信号会回退既有的无序号续行能力，
+  权衡后不动。
+- **`table` 列宽按码点数算而不是显示宽度**：`PIC N` 里的中文/组合字符/零宽字符
+  会让列错位。控制字符已经转义（见上），显示宽度要引入 East Asian Width 表，
+  这一轮不做。
+
 ## [0.1.13] — 2026-12-12
 
 第九轮评审。这一轮从**使用面**入手（前八轮做的是数值保真度与独立 oracle 交叉

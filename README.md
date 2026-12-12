@@ -29,25 +29,34 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.13`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.14`）：
 
 ```bash
 moon add NekoYume517/copybook
 ```
 
-```moonbit
-// copybook 的库包目录是 src，消费者要自己起别名（别名不随包走）
-import { "NekoYume517/copybook/src" @copybook }
+`import` 那一行是 **`moon.pkg` 的内容**（别名不随包走，消费者要自己起）：
+把它写进 `.mbt` 里编译不过 —— 第十轮评审实测过，旧版本文档把两段混在同一个
+代码块里，逐字复制是跑不通的。
 
+```moonbit
+// moon.pkg
+import { "NekoYume517/copybook/src" @copybook }
+```
+
+```moonbit
 // 解析 copybook → 编译布局 → 解码 EBCDIC 记录
-let specs = @copybook.parse_copybook(cpy_text)
-let layout = @copybook.compile_layout(specs)
-let row = @copybook.decode_record(layout, record_bytes)
+fn main {
+  let specs = @copybook.parse_copybook(cpy_text)
+  let layout = @copybook.compile_layout(specs)
+  let row = @copybook.decode_record(layout, record_bytes)
+  println(row)
+}
 ```
 
 > `parse_copybook` / `compile_layout` / `decode_record` 的错误面是 `Result` 与
-> `raise ParseError`（见 [API.md](API.md)），`compile_layout` 在 `fn main` 里
-> 可以直接传播。不写 import 别名时默别是 `@src`（包目录名），不是 `@copybook`。
+> `raise ParseError`（见 [API.md](API.md)）；`compile_layout` 在 `fn main` 里
+> 可以直接传播（上面那段就是这么用的，实测可编译）。
 
 **作为命令行工具**（源码运行，需要 MoonBit 工具链：https://www.moonbitlang.com/download ）：
 
@@ -240,6 +249,15 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 19 位边界、31 位带小数、32 位拒收）、`src/packed_standard_test.mbt`、
 `src/comp5_range_test.mbt`、`src/manual_numeric_overflow_test.mbt`。
 
+**JSONL 里的指数记法同样不经过 `Double`**（0.1.14）。JSON number 允许
+`1.5E+2` / `1e-7` / `1.234567890123456789e20`，而定点路径只认定点文本。
+0.1.13 及之前这类写法会**回落到 `Double`**，于是 19 位有效数字的金额被改成
+17 位（`…678900` → `…680000`）、exit 0、零提示；两端还各自任意（`1e21` /
+`1e-7` 报 `cannot parse`，`1e20` / `1e-6` 正常）。现在先按**字符串搬移**
+把指数展开成定点文本（不做任何浮点运算，展开结果与原字面量逐位相同），
+同一个数写指数记法与写完整十进制落盘的字节完全一致。
+回归：`src/review10_exponent_decimal_wbtest.mbt`。
+
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
 字符位置，插入字符各占一位。因此 `PIC ZZ9V99` 是 5 字节、`PIC ZZ9PP`
@@ -415,6 +433,7 @@ MoonBit 语法要点见 [MOONBIT-GUIDE.md](MOONBIT-GUIDE.md)。
 ## License
 
 Apache-2.0，见 [LICENSE](LICENSE)。
+
 
 
 

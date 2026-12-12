@@ -848,11 +848,40 @@ fn tokenize_lines(
         continue
       }
 
-      // 数字：语句起点处 1-2 位且属合法级别 → Level，否则 Number
+      // 数字：语句起点处 1-2 位且属合法级别 → Level，否则 Number。
+      //
+      // **紧跟数字的 `.` 且其后还是数字 = 小数点**（2026-12-12 第十轮评审）。
+      // COBOL 的语句终止符 `.` 后面必须是空白或行尾，所以 `1.01` 在词法上只有
+      // 一个合法读法。旧实现不认这条路，于是：
+      //   - `VALUE 0.00`（金额默认值最常见的写法）在 `.` 处收尾，`00` 被当
+      //     语句起点的级别号 → 整份 copybook 报「期望级别号，得到数字 '0'」；
+      //   - `VALUE 1.01` 更糟：`1` 收尾、`.01` 被当 `01` 级 → 后续字段落进
+      //     另一个 01 的隐式重定义里，`layout` 静默报出错误的 LENGTH（4 而非 7）
+      //     与偏移（`B` 变成覆盖 `A` 的 `FILLER.B@0`），exit 0、零提示。
+      // 带符号分支（下面的 `-1.5`）早就吃了小数点，漏的只有无符号这一支。
       if is_digit_char(c) {
         let mut j = i
         while j < hi && is_digit_char(cs[j]) {
           j = j + 1
+        }
+        if j + 1 < hi && cs[j] == '.' && is_digit_char(cs[j + 1]) {
+          let mut k = j + 1
+          while k < hi && is_digit_char(cs[k]) {
+            k = k + 1
+          }
+          // 用 StringLiteral 承载原文，与带符号分支同一形态：
+          // `parse_value_literal` / 88 条件值都接受它，值不做数值化，
+          // 因此小数位的精度在词法层不可能被丢掉。
+          toks.push({
+            kind: StringLiteral(chars_sub(cs, i, k)),
+            line: line_no,
+            column: col,
+          })
+          stmt_start = false
+          i = k
+          last_line = line_no
+          last_col = col
+          continue
         }
         let text = chars_sub(cs, i, j)
         let n = parse_digits(text, line_no, col)
@@ -894,7 +923,7 @@ fn tokenize_lines(
           toks.push({ kind: Keyword("PIC"), line: line_no, column: col, })
           stmt_start = false
           // 扫描 PIC 模式串
-          let (pat, next, pat_col) = scan_pic(cs, j, hi, line_no, col)
+          let (pat, next, pat_col) = scan_pic(cs, j, hi, line_no, col, base_col)
           if pat.length() == 0 {
             raise LexError(line_no, pat_col, "PIC 子句缺少模式串")
           }
@@ -994,15 +1023,33 @@ fn scan_pic(
   hi : Int32,
   line_no : Int32,
   pic_col : Int32,
+  base_col : Int32,
 ) -> (String, Int32, Int32) raise ParseError {
   let mut i = start
   while i < hi && is_blank(cs[i]) {
     i = i + 1
   }
+  // `PIC[TURE] [IS] picture` —— `IS` 是可选保留字（IBM z/OS 与 GnuCOBOL 同一
+  // 语法：`PIC[TURE] [IS] picture-string`）。旧实现把它当模式串的第一段，
+  // 于是 `PIC IS 9(8)` 报「PIC 模式串中出现非法字符 'I'」—— 一份合法 copybook
+  // 读不了（2026-12-12 第十轮评审）。只有独立成词的 `IS` 才吞，`ISOMETHING`
+  // 这种仍按模式串处理（虽然它本身也是非法 PIC，但错要报在正确的位置）。
+  if i + 1 < hi &&
+    (cs[i] == 'I' || cs[i] == 'i') &&
+    (cs[i + 1] == 'S' || cs[i + 1] == 's') &&
+    (i + 2 >= hi || is_blank(cs[i + 2])) {
+    i = i + 2
+    while i < hi && is_blank(cs[i]) {
+      i = i + 1
+    }
+  }
   if i >= hi {
     raise LexError(line_no, pic_col, "PIC 关键字后面没有模式串")
   }
-  let pat_col = i + 1
+  // 列号必须加 `base_col`：定长格式下 `cs` 是**逻辑行**（已剥掉 1-7 列），
+  // 直接 `i + 1` 会让所有 PIC 报错列号系统性偏小 7，把用户指到空格上。
+  // 自由格式 `base_col == 0`，逐字符与旧行为相同。
+  let pat_col = base_col + i + 1
   let pat : Array[Char] = []
 
   // 第一段
@@ -1063,6 +1110,8 @@ fn scan_pic(
     for idx = 0; idx < seg_len; idx = idx + 1 {
       core.push(seg[idx])
     }
+    // 续接段判定前先做大小写折叠：`PIC 9(3) v99` 的 `v99` 与 `V99` 同义
+    let core = String::from_array(core).to_upper().to_array()
     if is_pic_continuation(core) {
       for ch in core {
         pat.push(ch)
@@ -1082,8 +1131,15 @@ fn scan_pic(
     }
   }
 
+  // **PIC 模式串大小写不敏感**（2026-12-12 第十轮评审）：COBOL 的关键字与
+  // PIC 字符都不区分大小写，`pic 9(3)` / `pic x(3)` 是最常见的写法。旧实现
+  // 在**校验字符集之前**没做折叠（`is_pic_char` 只认大写），而最后的
+  // `to_upper()` 已经在校验之后了 —— 于是 `PIC X(3)` 通过、`PIC x(3)` 报
+  // 「PIC 模式串中出现非法字符 'x'」，一个字母的大小写就能让整份 copybook
+  // 读不了。折到前面来，校验与返回用同一份文本。
+  let pat_text = String::from_array(pat).to_upper()
   // 校验字符集，避免把 `PIC 9-5` 之类的笔误当成模式串静默接受
-  for ch in pat {
+  for ch in pat_text {
     if !is_pic_char(ch) {
       raise LexError(
         line_no,
@@ -1093,5 +1149,5 @@ fn scan_pic(
     }
   }
 
-  (String::from_array(pat).to_upper(), i, pat_col)
+  (pat_text, i, pat_col)
 }

@@ -132,6 +132,7 @@ pub(all) enum CellValue {
   FloatRaw(Double, Bytes)
 }
 pub fn CellValue::to_display(Self) -> String
+pub impl Show for CellValue
 
 pub(all) struct ConditionName {
   name : String

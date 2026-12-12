@@ -1078,6 +1078,39 @@ fn encode_float_bytes(
       }
     }
     Ieee754 => {
+      // **越界在这里也必须报错，不能写 ∞ / 0**（2026-12-12 第十轮评审）。
+      //
+      // HFP 分支进的是 `hfp_encode_short/long`，两道范围检查都在里面；IEEE
+      // 分支直接 `reinterpret`，没有任何检查。于是同一份 JSONL 只差一个
+      // `--float-mode ieee` 就从「拒收」变成「静默写 `7f80 0000`」：
+      //   `{"F":1e40}` 进 `COMP-1` → exit 0，记录里是 +Infinity；
+      //   `{"F":1e-50}` → exit 0，4 个字节全 0。
+      // SCOPE 把 COMP-1 的越界行为定成 `overflows COMP-1`，而 README 又专门
+      // 提醒 GnuCOBOL 数据要加 `--float-mode ieee` —— 两条最容易被同时读到的
+      // 说明在这条路径上互相矛盾。
+      //
+      // 只拦**塌陷**（有限值 → 非有限、非零 → 零）：普通舍入（0.1 →
+      // 0.100000001）是 IEEE 的常态，不能当错误；`FloatRaw` 旁路承载的是
+      // 原始位模式，也不受影响（它在更上游直接写字节）。
+      if !double_precision {
+        let f = Float::from_double(d)
+        let back = f.to_double()
+        let d_finite = !d.is_nan() && d != 1.0 / 0.0 && d != -1.0 / 0.0
+        if d_finite && (back == 1.0 / 0.0 || back == -1.0 / 0.0) {
+          return Err(
+            InvalidNumeric(
+              offset, "value overflows COMP-1 (|v| > 3.4028235e38 is not representable in IEEE binary32)",
+            ),
+          )
+        }
+        if d != 0.0 && back == 0.0 {
+          return Err(
+            InvalidNumeric(
+              offset, "value is smaller than the smallest IEEE binary32 magnitude (2^-149)",
+            ),
+          )
+        }
+      }
       let raw : UInt64 = if double_precision {
         d.reinterpret_as_uint64()
       } else {

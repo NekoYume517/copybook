@@ -472,8 +472,17 @@ fn demo_rewrite_args(d : DemoReplayDir, args : Array[String]) -> Array[String] {
       let v = args[i]
       // 回放自造的输入文件（DEMO 里由 `> empty.dat` 之类产出）改指私有目录；
       // 其余 `--data`（`examples/customer.dat`）是**只读输入**，按沙盒加前缀。
+      //
+      // **带目录成分的值一律按只读输入走**（2026-12-12 第十轮评审）：DEMO 第 7 节
+      // 的两个畸形夹具现在是真的入库文件（`examples/empty.dat` 0 字节、
+      // `examples/short.dat` 20 字节），文档里写的就是这个路径。若还按 basename
+      // 改写，诊断里会出现私有目录名，与文档逐字比对就永远不等 —— 而这里要锁的
+      // 恰恰是「消息引用的是用户传的那个值」。`demo_strip_dir` 会把沙盒前缀剥掉，
+      // 剩下的 `examples/empty.dat` 与 DEMO 原文逐字对上。
       let base = demo_basename(v)
-      if base == "empty.dat" || base == "short.dat" || base == "out.jsonl" {
+      let has_dir = v.contains("/") || v.contains("\\")
+      if !has_dir &&
+        (base == "empty.dat" || base == "short.dat" || base == "out.jsonl") {
         out.push(demo_dir_file(d, base))
       } else {
         out.push(demo_read_path(d, v))

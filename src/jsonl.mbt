@@ -389,9 +389,21 @@ fn parse_jsonl_row_indexed(
               Some(r) =>
                 match parse_decimal_text(r) {
                   Some(_) => r
+                  None =>
+                    match expand_exponent_decimal(r) {
+                      Some(x) => x
+                      None =>
+                        match expand_exponent_decimal(format_json_number(d)) {
+                          Some(x) => x
+                          None => format_json_number(d)
+                        }
+                    }
+                }
+              None =>
+                match expand_exponent_decimal(format_json_number(d)) {
+                  Some(x) => x
                   None => format_json_number(d)
                 }
-              None => format_json_number(d)
             }
             out[field.path] = Text(text)
           }
@@ -1058,4 +1070,130 @@ fn format_json_number(d : Double) -> String {
     return d.to_int().to_string()
   }
   d.to_string()
+}
+
+///|
+/// 把**指数记法**的十进制字面量展开成定点十进制串（无损、纯字符串搬移）。
+///
+/// RFC 8259 允许 `1.5E+2` / `1e-7` / `1.234567890123456789e20` 这些写法，而
+/// 本仓的定点路径（`parse_decimal_text`）只认 `-?\d+(\.\d+)?`。旧代码在
+/// 「原文不是定点形态」时回落到 `Double`，于是 19 位有效数字的金额经一次
+/// 浮点中转被改成 17 位（`…678900` → `…680000`），exit 0、零提示 ——
+/// 「定点数永远不经过 Double」的声明就这样被一条回落证伪。
+///
+/// 这里只做拆位与移位：符号 + 尾数数字 + 指数 → 按指数挪小数点。
+/// 不做任何浮点运算，因此展开结果与原字面量**逐位相同**。
+///
+/// 返回 `None` 的三种情况（都由调用方回落到旧行为，不改变既有能力）：
+/// 1. 文本不是指数形态（没有 `e` / `E`）——不是本条要管的事；
+/// 2. 形态不合法（尾数缺整数位、指数缺数字、尾部有多余字符）；
+/// 3. 展开后长度超过 `max_expand_digits`：一份手写 JSONL 里的 `1e999999`
+///    会把内存吃光，这种输入拒绝展开（宁可回落，也不让解析变成 DoS 面）。
+let max_expand_digits : Int32 = 4096
+
+///|
+fn expand_exponent_decimal(s : String) -> String? {
+  let cs = s.to_array()
+  let n = cs.length()
+  let mut i = 0
+  let mut neg = false
+  if i < n && (cs[i] == '-' || cs[i] == '+') {
+    neg = cs[i] == '-'
+    i = i + 1
+  }
+  let mant : Array[Char] = []
+  let mut int_digits = 0
+  let mut frac_digits = 0
+  let mut seen_dot = false
+  while i < n {
+    let c = cs[i]
+    if c >= '0' && c <= '9' {
+      mant.push(c)
+      if seen_dot {
+        frac_digits = frac_digits + 1
+      } else {
+        int_digits = int_digits + 1
+      }
+      i = i + 1
+    } else if c == '.' && !seen_dot {
+      seen_dot = true
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  // 尾数必须有整数位（JSON 的 `number` 语法要求小数点前至少一位）
+  if int_digits == 0 {
+    return None
+  }
+  // 没有指数部分：不归本函数管
+  if i >= n || (cs[i] != 'e' && cs[i] != 'E') {
+    return None
+  }
+  i = i + 1
+  let mut exp_neg = false
+  if i < n && (cs[i] == '-' || cs[i] == '+') {
+    exp_neg = cs[i] == '-'
+    i = i + 1
+  }
+  let mut exp = 0
+  let mut exp_digits = 0
+  while i < n && cs[i] >= '0' && cs[i] <= '9' {
+    exp = exp * 10 + (cs[i].to_int() - 48)
+    exp_digits = exp_digits + 1
+    // 早退：`max_expand_digits` 之上再大的指数反正也展开不了，
+    // 不要先把它算成一个荒谬的大数
+    if exp > max_expand_digits * 2 {
+      return None
+    }
+    i = i + 1
+  }
+  if exp_digits == 0 || i != n {
+    return None
+  }
+  let total = mant.length()
+  // 小数点应落在「从左端数第 point 位」（可 <= 0 或 >= total）
+  let point : Int32 = if exp_neg {
+    total - frac_digits - exp
+  } else {
+    total - frac_digits + exp
+  }
+  let out = StringBuilder()
+  if neg {
+    out.write_char('-')
+  }
+  if point <= 0 {
+    // 0.000…digits
+    if -point + 1 + total > max_expand_digits {
+      return None
+    }
+    out.write_string("0.")
+    for z = 0; z < -point; z = z + 1 {
+      out.write_char('0')
+    }
+    for c in mant {
+      out.write_char(c)
+    }
+  } else if point >= total {
+    // digits000…
+    if point > max_expand_digits {
+      return None
+    }
+    for c in mant {
+      out.write_char(c)
+    }
+    for z = total; z < point; z = z + 1 {
+      out.write_char('0')
+    }
+  } else {
+    let mut k = 0
+    for c in mant {
+      if k == point {
+        out.write_char('.')
+      }
+      out.write_char(c)
+      k = k + 1
+    }
+  }
+  Some(out.to_string())
 }

@@ -1,7 +1,7 @@
 # 报名复审补充说明
 
 > 本文件是**第二轮复审**（2026-10-30）提交的材料，逐条回应初审驳回意见。
-> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（995 测试 / `0.1.13`）见 `README.md`、`PLAN.md`、`SCOPE.md` 与 mooncakes 页面。
+> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（1024 测试 / `0.1.14`）见 `README.md`、`PLAN.md`、`SCOPE.md` 与 mooncakes 页面。
 > 仓库：<https://github.com/NekoYume517/copybook> · 发布包：<https://mooncakes.io/docs/NekoYume517/copybook>
 > 当时 HEAD：`869de1e` · 测试 **367 / 367** · CI 四门全绿
 > **最新一轮（2026-12-11 第七轮复审）的两条意见见文末第六节**：范围声明补进 `SCOPE.md`，
@@ -251,4 +251,4 @@ exit=1
 
 **回归**：`src/wide_decimal_test.mbt`（8 条）+ 三处旧契约改写
 （`packed_standard_test.mbt` / `comp5_range_test.mbt` /
-`manual_numeric_overflow_test.mbt`），当前 995 / 995 全绿。
+`manual_numeric_overflow_test.mbt`），当前 1024 / 1024 全绿。
