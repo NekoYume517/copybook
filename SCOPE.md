@@ -74,7 +74,7 @@
 | `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
 | `EXTERNAL` / `GLOBAL` | ⚠️ 接受并忽略 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标） |
 | `FILLER` | ✅ | 按 PIC 占宽、不进数据面；其字节由 `__filler_hex` / `__tail_hex` 旁路携带，缺失时 `encode` 报 `InvalidBypass` 而非静默补 `0x40` |
-| 固定格式列 7 指示符（`*` 注释、`-` 续行）、列 73-80 标识区 | ✅ | 固定格式判定见 `src/lexer.mbt`；自由格式无续行符 |
+| 固定格式列 7 指示符（`*` 注释、`-` 续行）、列 73-80 标识区 | ✅ | 固定格式静态判定见 `src/lexer.mbt`（某行 1-6 列全数字 / 列 7 为 `-`）；自由格式无续行符。**无序号 + 有标识区 + 无续行**的文件靠失败兜底：自由格式解析失败且形态吻合（`unnumbered_fixed_plausible`）时按定长重读一次 |
 | `RENAMES ... THRU` | ✅ 解析并保留 | 同 `66`，不参与布局 |
 
 ### 3.3 `PIC` 类别与位数上限

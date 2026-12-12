@@ -167,6 +167,7 @@ pub(all) struct FieldLayout {
   level : Int32
   redefine_group : Int32
   is_redefining : Bool
+  declares_redefines : Bool
   is_group : Bool
   is_synced : Bool
 }

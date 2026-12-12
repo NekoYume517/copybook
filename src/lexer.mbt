@@ -714,6 +714,112 @@ pub fn tokenize(source : StringView) -> Array[Token] raise ParseError {
 }
 
 ///|
+/// 剥 BOM + 切行（`tokenize` 与其格式可指定版本共用）。
+fn source_lines(source : StringView) -> Array[String] {
+  let src = if source.length() > 0 && source[0] == 0xFEFF {
+    source[1:]
+  } else {
+    source
+  }
+  split_lines(src)
+}
+
+///|
+/// 按**指定**格式词法分析。
+///
+/// 供解析层在「自由格式解析失败、但文件形态像无序号定长」时做第二次尝试
+/// （2026-12-13 第十一轮评审）。公开的 `tokenize` 仍只做一次静态判定 ——
+/// 这条入口改变的是「谁来选格式」，不是格式判定规则本身。
+fn tokenize_with_format(
+  source : StringView,
+  fixed : Bool,
+) -> Array[Token] raise ParseError {
+  tokenize_lines(source_lines(source), fixed)
+}
+
+///|
+/// 主判定的结果：这份文件是否被 `detect_fixed_format_ex` 判成定长格式。
+fn primary_format_is_fixed(source : StringView) -> Bool {
+  let (fixed, _, _) = detect_fixed_format_ex(source_lines(source))
+  fixed
+}
+
+///|
+/// 源文本版本：这份文件是否**看起来**是一份「无序号定长」copybook。
+///
+/// 只在自由格式解析**已经失败**之后调用（见 `parse_copybook`），用来决定要不要
+/// 再按定长读一次。判据刻意收窄到四条**全部满足**，因为误判的代价是把自由格式
+/// 长行静默截断在列 72：
+///
+/// 1. 每一非空行 1-6 列全空白（有序号区就不是「无序号」形态）；
+/// 2. 每一非空行第 7 列是定长格式的合法指示符（空白 / `-` / `*` / `/` / `D`）；
+/// 3. 8-72 列里确实有代码（不是整份空文件）；
+/// 4. **至少一行**超过 72 列，且这些行 73 列之后**只有数字或空白** —— 典型
+///    的标识区（`000100`）。带字母/引号的 73+ 列几乎一定是被当成「标识区」
+///    的自由格式代码，不许翻。
+fn unnumbered_fixed_plausible(source : StringView) -> Bool {
+  let lines = source_lines(source)
+  let mut saw_code = false
+  let mut saw_ident = false
+  for line in lines {
+    let cs = line.to_array()
+    let n = cs.length()
+    // 空行 / 全空白行：中性，不参与判据
+    if trim_end_blank(cs, 0, n) == 0 {
+      continue
+    }
+    // 1. 1-6 列必须全空白
+    let mut i = 0
+    while i < 6 && i < n {
+      if !is_blank(cs[i]) {
+        return false
+      }
+      i = i + 1
+    }
+    // 2. 第 7 列必须是定长格式合法指示符
+    if n >= 7 {
+      let ind = cs[6]
+      if !(is_blank(ind) ||
+        ind == '-' ||
+        ind == '*' ||
+        ind == '/' ||
+        ind == 'D' ||
+        ind == 'd') {
+        return false
+      }
+    }
+    // 3. 8-72 列有代码
+    if first_non_blank(cs, 7) < n {
+      saw_code = true
+    }
+    // 4. 超过 72 列的行：73 列起只能是数字或空白
+    if n > 72 {
+      let mut k = 72
+      while k < n {
+        let c = cs[k]
+        if !(is_digit_char(c) || is_blank(c)) {
+          return false
+        }
+        k = k + 1
+      }
+      saw_ident = true
+    }
+    // 5. 定长格式的标识区是**列 73-80**；第 81 列起还有内容说明这不是标识区，
+    //    而是被误当成标识区的长行（例如一个跨过列 72 的超长数字字面量）。
+    if n > 80 {
+      let mut k = 80
+      while k < n {
+        if !is_blank(cs[k]) {
+          return false
+        }
+        k = k + 1
+      }
+    }
+  }
+  saw_code && saw_ident
+}
+
+///|
 /// 真正的逐行扫描（格式判定由 `tokenize` 决定后传入）。
 fn tokenize_lines(
   lines : Array[String],

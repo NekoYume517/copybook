@@ -398,7 +398,7 @@ pub fn render_table(
   // 列宽：表头 vs 所有单元格
   let widths : Array[Int32] = []
   for field in fields {
-    widths.push(field.name.length())
+    widths.push(display_width(field.name))
   }
   // 先算每列内容最大宽度
   let cell_texts : Array[Array[String]] = []
@@ -428,7 +428,7 @@ pub fn render_table(
       // 宽度也按转义后的文本算，所以列对齐不会因为转义而错。
       let t = escape_cell_controls(v.to_display())
       texts.push(t)
-      if t.length() > widths[i] {
+      if display_width(t) > widths[i] {
         widths[i] = t.length()
       }
     }
@@ -516,7 +516,7 @@ fn escape_cell_controls(s : String) -> String {
 
 ///|
 fn pad_right(s : StringView, width : Int32) -> String {
-  let n = s.length()
+  let n = display_width(s)
   if n >= width {
     return s.to_owned()
   }
@@ -530,7 +530,7 @@ fn pad_right(s : StringView, width : Int32) -> String {
 
 ///|
 fn pad_left(s : StringView, width : Int32) -> String {
-  let n = s.length()
+  let n = display_width(s)
   if n >= width {
     return s.to_owned()
   }
@@ -540,6 +540,78 @@ fn pad_left(s : StringView, width : Int32) -> String {
   }
   sb.write_string(s.to_owned())
   sb.to_string()
+}
+
+///|
+/// 字符的**显示宽度**（终端列数）：East Asian Wide / Fullwidth = 2，
+/// 组合符 / 零宽 = 0，其余 = 1。
+///
+/// 表格排版必须按显示宽度而不是码点数（2026-12-13 第十一轮评审）：
+/// `PIC N(4)` 里的 `中文` 是两个码点、四个显示列，按码点补 2 个空格后
+/// 整列右移两格，和表头、和下一行全都对不齐。`moonbitlang/x/unicode`
+/// 只有大小写/UTF-16 转换，没有宽度表，所以这里自带一份 wcwidth 口径的
+/// 区间表（Wide/Fullwidth 取 2、Mn/Me/Cf 与零宽取 0）。
+///
+/// 表只做「常用区间」，未命中即 1 —— 这与 wcwidth 的默认一致，宁可少判宽
+/// 也不要误判：把一列 ASCII 判成 0 会让整张表反向错位。
+fn char_display_width(c : Char) -> Int32 {
+  let u = c.to_int()
+  // —— 零宽 / 组合符 ——
+  let zero = (u >= 0x0300 && u <= 0x036F) ||
+    (u >= 0x0483 && u <= 0x0489) ||
+    (u >= 0x0591 && u <= 0x05BD) ||
+    (u >= 0x0610 && u <= 0x061A) ||
+    (u >= 0x064B && u <= 0x065F) ||
+    (u >= 0x0670 && u <= 0x0670) ||
+    (u >= 0x06D6 && u <= 0x06DC) ||
+    (u >= 0x0E31 && u <= 0x0E31) ||
+    (u >= 0x0E34 && u <= 0x0E3A) ||
+    (u >= 0x1AB0 && u <= 0x1AFF) ||
+    (u >= 0x1DC0 && u <= 0x1DFF) ||
+    (u >= 0x200B && u <= 0x200F) ||
+    (u >= 0x202A && u <= 0x202E) ||
+    (u >= 0x2060 && u <= 0x206F) ||
+    (u >= 0x20D0 && u <= 0x20FF) ||
+    (u >= 0xFE00 && u <= 0xFE0F) ||
+    (u >= 0xFE20 && u <= 0xFE2F) ||
+    (u >= 0xFEFF && u <= 0xFEFF) ||
+    (u >= 0xE0100 && u <= 0xE01EF)
+  if zero {
+    return 0
+  }
+  // —— 全宽 / 宽 ——
+  let wide = (u >= 0x1100 && u <= 0x115F) ||
+    (u >= 0x2E80 && u <= 0x303E) ||
+    (u >= 0x3041 && u <= 0x33FF) ||
+    (u >= 0x3400 && u <= 0x4DBF) ||
+    (u >= 0x4E00 && u <= 0x9FFF) ||
+    (u >= 0xA000 && u <= 0xA4CF) ||
+    (u >= 0xA960 && u <= 0xA97F) ||
+    (u >= 0xAC00 && u <= 0xD7A3) ||
+    (u >= 0xF900 && u <= 0xFAFF) ||
+    (u >= 0xFE10 && u <= 0xFE19) ||
+    (u >= 0xFE30 && u <= 0xFE6F) ||
+    (u >= 0xFF00 && u <= 0xFF60) ||
+    (u >= 0xFFE0 && u <= 0xFFE6) ||
+    (u >= 0x1B000 && u <= 0x1B2FF) ||
+    (u >= 0x1F300 && u <= 0x1F64F) ||
+    (u >= 0x1F900 && u <= 0x1F9FF) ||
+    (u >= 0x20000 && u <= 0x2FFFD) ||
+    (u >= 0x30000 && u <= 0x3FFFD)
+  if wide {
+    return 2
+  }
+  1
+}
+
+///|
+/// 字符串的显示宽度 = 各字符显示宽度之和。
+fn display_width(s : StringView) -> Int32 {
+  let mut w = 0
+  for ch in s {
+    w = w + char_display_width(ch)
+  }
+  w
 }
 
 ///|
@@ -749,21 +821,27 @@ pub fn render_layout(layout : RecordLayout) -> String {
     // 的 SYNC 是空声明（IBM 把这种情况的 SYNC 当注释）。
     if field.is_synced {
       let m = sync_alignment_boundary(field.pic)
-      if field.is_redefining {
+      if m == 0 {
+        // DISPLAY / COMP-3 上的 SYNC 不产生 slack（IBM 视为注释）——
+        // 这比「是不是视图」更先决，先说这个。
+        sb.write_string("   [SYNC: no effect for this USAGE]")
+      } else if field.declares_redefines {
         // **视图自身不产生 slack**：起点由被重定义项决定（IBM SYNCHRONIZED
         // Table 1：the redefined item must have the proper boundary alignment
-        // for the item that redefines it —— 由源程序保证）。旧文案在这里也印
-        // 「aligned to N-byte boundary (slack bytes precede this item)」，而该
-        // 偏移其实没有补任何字节（SYNC-VIEW-TEXT，2026-12-06 审计）。
+        // for the item that redefines it —— 由源程序保证）。
+        //
+        // 判据必须是 `declares_redefines`（本项自身是否写了 REDEFINES），
+        // **不是** `is_redefining`（会向下继承，视图的下属基本项也是 true）。
+        // 用后者会把 `REDEFINES 组里的普通 SYNC 基本项` 印成「未插 slack」，
+        // 而布局层对它们照常对齐 —— 报告与同一行的 OFFSET 列自相矛盾
+        // （2026-12-13 第十一轮评审，见 REVIEW §2.7/§2.1）。
         sb.write_string(
           "   [SYNC: REDEFINES view, no slack inserted (source must align it)]",
         )
-      } else if m > 0 {
+      } else {
         sb.write_string(
           "   [SYNC: aligned to \{m}-byte boundary (slack bytes precede this item)]",
         )
-      } else {
-        sb.write_string("   [SYNC: no effect for this USAGE]")
       }
     }
     sb.write_char('\n')

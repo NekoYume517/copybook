@@ -6,6 +6,59 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.15] — 2026-12-13（**本版未发布**，只提交）
+
+第十一轮评审：把 `0.1.14` REVIEW §2.7「记录、不改」的三条逐条做出可复现
+失败样例与修改方案，然后三条全修掉。测试 1024 → 1038。
+
+### Fixed — `layout` 的 SYNC 标注对「REDEFINES 视图的下属基本项」说谎
+
+```cobol
+01  R.
+    05  F   PIC S9(1) COMP-3.
+    05  V   REDEFINES F.
+        10  K   PIC S9(1) COMP-3.
+        10  B   PIC S9(4) COMP SYNC.
+```
+
+`R.V.B` 实测在 offset **2**（`K` 占 `[1,2)`，自然落点 1）—— 确实插了 1 字节
+slack，末尾 `HOLES` 也把它算进去了；而括号里印的是
+`[SYNC: REDEFINES view, no slack inserted (source must align it)]`。报告与自己
+同一行的 OFFSET 列自相矛盾。
+
+根因：渲染层用**会向下继承**的 `FieldLayout.is_redefining` 判「这一项是不是
+视图」，布局层用的是「本项**自身**是否写了 REDEFINES」。现在 `FieldLayout`
+多一个不继承的 `declares_redefines`（**公开结构体加字段**：只读它的消费方
+不受影响，手写结构体字面量的会编译失败 —— 与本仓此前给 `PicClause` /
+`FieldLayout` 加 `justified_right` / `is_synced` / `is_group` 同一形态）。
+顺带把判断顺序改成「先看该 USAGE 有没有对齐效果，再看是不是视图」，于是
+`DISPLAY` 上的视图 SYNC 报「no effect」而不是「view」。
+
+### Fixed — 无序号定长 + 列 73-80 标识区 + 无续行 → 被判自由格式
+
+同一内容，1-6 列填了序号就正常、留空就报 `1:73: 期望级别号，得到数字 '100'`。
+静态判定只有「某行 1-6 列全数字」与「列 7 是 `-`」两个信号，这类文件都不满足。
+
+**不在静态判定里加信号**（会把跨过列 72 的自由格式长数字字面量误判成标识区），
+改成**失败路径兜底**：自由格式解析失败、且文件形态像无序号定长
+（`unnumbered_fixed_plausible`：1-6 列全空、第 7 列是合法指示符、8-72 列有
+代码、至少一行超 72 列且 73-80 只含数字、81 列之后为空）时，才按定长再读
+一次。成功路径（含 >72 列的自由格式长行）零影响。
+
+### Fixed — `table` 列宽按码点数算（CJK / 组合字符 / 零宽字符错位）
+
+`PIC N(4)` 里的 `中文` 是两个码点、四个显示列，按码点补空格后整列右移两格；
+`e`+U+0301、`U+200B`+`ABC` 同样错位（JSONL 数据本身是对的，只有排版错）。
+`render_table` 与 `pad_left/pad_right` 现在一律按 `display_width`（终端列数：
+Wide/Fullwidth 2、组合/零宽 0、其余 1）计算，自带一份 wcwidth 口径的区间表
+（`moonbitlang/x/unicode` 没有宽度函数）。纯 ASCII 表格逐字节不变。
+
+### 文档
+
+- `SCOPE.md`：固定格式检测补「无序号 + 标识区」的兜底说明；`table` 排版补
+  「按显示宽度」。
+- `API.md`：`FieldLayout` 增 `declares_redefines`；`--format table` 的宽度口径。
+
 ## [0.1.14] — 2026-12-12
 
 第十轮评审。这一轮**换了四个面并行打**（parser/lexer 的语法鲁棒性、layout 的

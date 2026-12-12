@@ -12,6 +12,7 @@ fn mls_layout(total_length : Int32) -> RecordLayout raise ParseError {
     path: "R.B",
     redefine_group: 1,
     is_redefining: true,
+    declares_redefines: true,
     is_synced: false,
   }
   { ..compiled, fields: [main, view], all_fields: [main, view], }

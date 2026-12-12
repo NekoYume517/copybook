@@ -12,6 +12,7 @@ fn movg_layout() -> RecordLayout raise ParseError {
     total_length: 2,
     redefine_group: 1,
     is_redefining: true,
+    declares_redefines: true,
   }
   {
     ..primary,

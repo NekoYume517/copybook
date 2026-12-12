@@ -348,11 +348,66 @@ fn ParserState::ident_here(self : ParserState) -> String? {
 /// `SyntaxError`（p16 就是这类：词法没错，级别号被列切掉后语法报错）。
 /// `tokenize` 内部也包了一层，覆盖只调用 `tokenize` 的调用方。
 pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError {
-  let p = new_parser(tokenize(source))
-  try parse_program(p) catch {
-    e => raise annotate_flip(e, source)
+  let (roots, _, _) = parse_with_format_fallback(source)
+  roots
+}
+
+///|
+/// 一次「按指定格式解析」的完整尝试：词法 + 语法，失败返回 `Err` 而不是抛。
+///
+/// 单独成函数是为了让「换格式重试」那条路能捕获第一次尝试的错误，再决定
+/// 是报它、还是用第二种读法的结果（见 `parse_with_format_fallback`）。
+fn parse_attempt(
+  source : StringView,
+  fixed : Bool,
+) -> Result[
+  (Array[FieldSpec], Array[ConditionName], Array[RenamesEntry]),
+  ParseError,
+] {
+  try {
+    let p = new_parser(tokenize_with_format(source, fixed))
+    let roots = parse_program(p)
+    Ok((roots, p.conditions, p.renames))
+  } catch {
+    e => Err(e)
   } noraise {
-    roots => roots
+    v => v
+  }
+}
+
+///|
+/// 解析主入口（带「无序号定长」兜底，2026-12-13 第十一轮评审）。
+///
+/// ## 缺陷形态
+///
+/// 1-6 列空白的定长 copybook（无序号）、列 73-80 有标识号、又没有续行时，
+/// `detect_fixed_format_ex` 的两个静态信号都不满足 —— 它回落自由格式，
+/// 第 73 列起的标识号进了词法，报
+/// `1:73: 期望级别号，得到数字 '100'`。同一内容只要把序号填进 1-6 列就正常。
+///
+/// ## 为什么不在 `detect_fixed_format_ex` 里加信号
+///
+/// 静态加「列 73 起是数字」会误伤自由格式的长数字字面量（`VALUE 1234…`
+/// 跨过列 72）。所以改成**失败路径兜底**：先按主判定的格式解析，失败且
+/// 文件形态像无序号定长（`unnumbered_fixed_plausible`，四条全满足）时，
+/// 才按定长再读一次。成功路径（含 >72 列的自由格式长行）零影响。
+fn parse_with_format_fallback(
+  source : StringView,
+) -> (Array[FieldSpec], Array[ConditionName], Array[RenamesEntry]) raise ParseError {
+  let primary_fixed = primary_format_is_fixed(source)
+  match parse_attempt(source, primary_fixed) {
+    Ok(r) => r
+    Err(e) =>
+      if !primary_fixed && unnumbered_fixed_plausible(source) {
+        match parse_attempt(source, true) {
+          Ok(r2) => r2
+          // 定长读法也失败：报**第一次**（自由格式）的错误 —— 那才是用户
+          // 实际写法对应的诊断，不要拿一个「我们猜的格式」的错误顶替它。
+          Err(_) => raise annotate_flip(e, source)
+        }
+      } else {
+        raise annotate_flip(e, source)
+      }
   }
 }
 
@@ -378,13 +433,7 @@ fn annotate_flip(err : ParseError, source : StringView) -> ParseError {
 pub fn parse_copybook_with_extras(
   source : StringView,
 ) -> (Array[FieldSpec], Array[ConditionName], Array[RenamesEntry]) raise ParseError {
-  let p = new_parser(tokenize(source))
-  try {
-    let roots = parse_program(p)
-    (roots, p.conditions, p.renames)
-  } catch {
-    e => raise annotate_flip(e, source)
-  }
+  parse_with_format_fallback(source)
 }
 
 ///|

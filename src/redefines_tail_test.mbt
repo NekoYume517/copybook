@@ -112,6 +112,7 @@ test "redefines tail: gap after a single primary field is preserved (manual layo
     level: 5,
     redefine_group: 1,
     is_redefining: true,
+    declares_redefines: true,
     is_synced: false,
     is_group: false,
   }

@@ -56,7 +56,19 @@ pub(all) struct FieldLayout {
   /// `redefine_group`（与视图共享 id），但它是字节的原主，`false`。
   /// decode/encode 的「主视图优先、视图失败置 Null」判定用它，而不是
   /// `redefine_group == 0`——后者会把 REDEFINES 的目标也误判成视图。
+  ///
+  /// **会向下继承**：重定义组里的下属基本项也是 `true`（它们同样与被重定义
+  /// 项的字节重叠，decode 需要同样的「失败置 Null」处理）。因此它**不能**
+  /// 回答「这一项本身是不是一个视图」—— 那个问题由 `declares_redefines` 答。
   is_redefining : Bool
+  /// 本项**自身**是否声明了 REDEFINES 子句（**不**向下继承）。
+  ///
+  /// 渲染层的 SYNC 标注靠它区分两件事（2026-12-13 第十一轮评审）：
+  /// 「这一项是一个视图（起点由被重定义项决定，编译器不补 slack）」与
+  /// 「这一项是视图里的普通基本项（照常按 m 补 slack）」。用继承的
+  /// `is_redefining` 判会把视图的下属项全印成「视图自身、未插 slack」，
+  /// 而实测那些项确实被对齐了 —— 报告与自己的 OFFSET 列自相矛盾。
+  declares_redefines : Bool
   /// 该条目是**组项**（无 PIC、长度由子项求和）还是基本项。
   ///
   /// 布局层为了统一处理会给组项合成 `X(n) DISPLAY` 的 PIC，所以单看 `pic`
@@ -985,6 +997,7 @@ fn compile_field(
         level: spec.level,
         redefine_group: group_id,
         is_redefining,
+        declares_redefines: spec.redefines is Some(_),
         is_synced: spec.is_synced,
         is_group: false,
       }
@@ -1229,6 +1242,7 @@ fn compile_field(
         level: spec.level,
         redefine_group: group_id,
         is_redefining,
+        declares_redefines: spec.redefines is Some(_),
         is_synced: spec.is_synced,
         is_group: true,
       }

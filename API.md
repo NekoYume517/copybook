@@ -4,7 +4,7 @@
 
 > **权威接口清单以编译产物 `src/pkg.generated.mbti` 为准**（`moon info` 生成）。本文件是**叙述性参考**，随功能演进可能滞后于 mbti。已知差异（2026-12-09 复审，历史遗留，未逐一重写正文）：
 >
-> - 以下类型的字段/变体已比正文多：`Usage`（+`Comp5`）、`TokenKind`（+`StringLiteral`）、`PicClause`（+`justified_right`/`blank_when_zero`）、`FieldSpec`（+`is_synced`）、`FieldLayout`（+`is_redefining`/`is_group`/`is_synced`）、`RecordLayout`（+`float_mode`/`source_specs`）。
+> - 以下类型的字段/变体已比正文多：`Usage`（+`Comp5`）、`TokenKind`（+`StringLiteral`）、`PicClause`（+`justified_right`/`blank_when_zero`）、`FieldSpec`（+`is_synced`）、`FieldLayout`（+`is_redefining`/`declares_redefines`/`is_group`/`is_synced`）、`RecordLayout`（+`float_mode`/`source_specs`）。
 > - 已导出但正文未列签名的函数（节选）：`roundtrip_check`、`parse_jsonl_row(s)`、`compile_layout_with_float_mode`、`layout_sync_warning`、`layout_sync_inert_warning`、`layout_hole_warning`、`layout_static_gaps`、`pic_type_name`、`pic_storage_len`、`parse_pic_clause`、`hfp_encode/decode_short/long`、`ebcdic_*`、`parse_copybook_conditions/renames/with_extras` 等。
 > - 已导出但正文未记录的公开类型：`ConditionName`、`RenamesEntry`、`GapCarrierReport`、`SyncSummary`。
 >
@@ -415,6 +415,9 @@ RDW/BDW 头与自定义尾部填充，见第 7 节 `--record-length`），所以
 pub fn render_jsonl(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> String
 
 /// 定宽文本表格（给人看）
+///
+/// 列宽按**显示宽度**算（2026-12-13 第十一轮评审）：East Asian Wide/Fullwidth
+/// 记 2 列、组合符/零宽记 0、其余 1。控制字符先转义成 `\xHH` 再参与宽度计算。
 pub fn render_table(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> String
 
 /// 布局报告：字段名 / 偏移 / 长度 / 类型
@@ -691,4 +694,5 @@ this_length)`、CLI exit 1、**不写输出文件**。此前它照拼不误：�
 - REDEFINES
 - 记录过短报错
 - 随机数据 create→decode→encode→compare（属性测试）
+
 

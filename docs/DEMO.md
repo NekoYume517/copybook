@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 1024 个测试，全绿
+moon test      # 1038 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 1024, passed: 1024, failed: 0.
+Total tests: 1038, passed: 1038, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -252,6 +252,7 @@ moon test
 ## 十、看到这里还没被说服？
 
 `docs/implementation.md` 记录了 11 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）。这些不是假设性问题，是实际发生并被测试锁住的。
+
 
 
 
