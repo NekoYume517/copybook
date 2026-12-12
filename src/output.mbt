@@ -638,8 +638,14 @@ pub fn render_layout(layout : RecordLayout) -> String {
   sb.write_string("RECORD: ")
   sb.write_string(layout.name)
   let name_end = 8 + layout.name.length()
-  // LENGTH 从第 49 列开始
-  for i = name_end; i < 49; i = i + 1 {
+  // LENGTH 从第 49 列开始。**记录名到第 49 列时仍要留一个空格**
+  // （2026-12-12 第九轮评审）：`for i = name_end; i < 49` 在 name_end ≥ 49
+  // 时一次都不执行，于是长记录名的报告头粘成
+  //   RECORD: A-VERY-LONG-…-COLUMNSLENGTH: 4 bytes
+  // —— 输出既不可读，也不再是「`RECORD:` 与 `LENGTH:` 两个字段」的形状。
+  // 目标列取 `max(49, name_end + 1)`：短名的一行逐字符不变（API.md 样例不受影响）。
+  let length_col = if name_end + 1 > 49 { name_end + 1 } else { 49 }
+  for i = name_end; i < length_col; i = i + 1 {
     sb.write_char(' ')
   }
   sb.write_string("LENGTH: ")

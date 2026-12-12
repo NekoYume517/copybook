@@ -428,16 +428,19 @@ pub(all) suberror DecodeError {
   /// 字节集，长度不对只可能是损坏或蓄意构造——短缺曾被静默写成 0x40、
   /// 超长曾被静默忽略，两者都让「无损往返」变成 exit 0 的静默改字节。
   InvalidBypass(String)
-  /// 文本值里有 cp037 **表内存在、但 decode 会拒收**的码点（C5，2026-11-17）。
+  /// 文本值**写不出去**（C5，2026-11-17 起；0.1.13 扩面）。
   ///
-  /// `decode_text` 用 `ebcdic_is_printable` 逐字节校验（C0 / DEL / C1 /
-  /// U+00AD 一律 `InvalidEbcdic`），而 `encode_text` 只查「cp037 表里有没有」，
-  /// 于是 `PIC X(1)` 写 `"\u{0080}"` 得到 0x20、写 `"\u{00AD}"` 得到 0xCA，
-  /// exit 0 —— encode 的输出落在 decode 的可接受集合之外，与 2026-11-15 的
-  /// `sign=13 落无符号字段` 完全同型。
+  /// 三条触发路径，都是「文本路径」而不是「数值路径」：
+  /// 1. cp037 表内存在、但 decode 会拒收的码点（C0 / DEL / C1 / U+00AD）；
+  /// 2. cp037 表里根本没有的字符（`PIC X` 写中文）；
+  /// 3. `PIC X/A` 的**宽度越界**（`text length 7 exceeds field width 4`）。
   ///
-  /// 追加变体（与 `RecordRemainder` / `EncodeFailed` 同类），不属于签名变更。
-  /// `(offset, detail)`：detail 里带字段路径、码点与对应 EBCDIC 字节。
+  /// 第 2、3 条在 0.1.13 之前走 `InvalidNumeric`，于是 CLI 把一个纯文本字段报成
+  /// `invalid numeric at offset 0: text length 7 exceeds field width 4` —— 类别
+  /// 把排查方向指错，且与本变体在同一个函数里并存（自相矛盾）。判据同 0.1.12
+  /// 拆出 `InvalidNational` 那一条：类别要指向真正的失败机制。
+  ///
+  /// `(offset, detail)`：detail 里带字段路径与具体原因。
   TextNotEncodable(Int32, String)
   /// **批量编码时各行长度不一致**（2026-12-10 评审修复）。
   ///
@@ -1567,6 +1570,14 @@ fn layout_with_odo_counts_from_bytes(
     return Ok(layout)
   }
   let counts : Map[String, Int32] = Map([])
+  // **报告偏移要用对象字段自己的偏移**（2026-12-12 第九轮评审）：
+  // 下面 `compile_layout_with_counts` 的 raised 错误（典型是
+  // 「runtime count 5 超出声明范围 0 TO 3」）此前被包成 `InvalidNumeric(0, …)`，
+  // 于是偏移恒为 0 —— 而记录里第 0 字节往往跟那个计数项毫无关系
+  // （`05 HEADER PIC X(20). 05 CNT PIC 9(1). 05 ARR … OCCURS 0 TO 3
+  // DEPENDING ON CNT.` 会报 offset 0，指针指到 HEADER 去）。计数项已知，
+  // 直接用它。
+  let mut count_offset : Int32 = 0
   for pair in pairs {
     let (odo_path, dep_path) = pair
     let dep = match layout.find(dep_path) {
@@ -1579,6 +1590,7 @@ fn layout_with_odo_counts_from_bytes(
           ),
         )
     }
+    count_offset = dep.offset
     let v = match decode_field(dep, record, layout.float_mode) {
       Ok(v) => v
       Err(e) => return Err(e)
@@ -1590,7 +1602,7 @@ fn layout_with_odo_counts_from_bytes(
     counts[odo_path.to_lower()] = n
   }
   try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
-    e => Err(InvalidNumeric(0, e.to_display()))
+    e => Err(InvalidNumeric(count_offset, e.to_display()))
   } noraise {
     v => v
   }
@@ -1608,6 +1620,9 @@ fn layout_with_odo_counts_from_values(
     return Ok(layout)
   }
   let counts : Map[String, Int32] = Map([])
+  // 与 `layout_with_odo_counts_from_bytes` 同一条：raised 的计数越界
+  // 错误要带**计数项自己的偏移**，而不是恒定的 0。
+  let mut count_offset : Int32 = 0
   for pair in pairs {
     let (odo_path, dep_path) = pair
     let dep = match layout.find(dep_path) {
@@ -1620,6 +1635,7 @@ fn layout_with_odo_counts_from_values(
           ),
         )
     }
+    count_offset = dep.offset
     let v = match field_value(dep, values) {
       Some(v) => v
       None =>
@@ -1637,7 +1653,7 @@ fn layout_with_odo_counts_from_values(
     counts[odo_path.to_lower()] = n
   }
   try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
-    e => Err(InvalidNumeric(0, e.to_display()))
+    e => Err(InvalidNumeric(count_offset, e.to_display()))
   } noraise {
     v => v
   }

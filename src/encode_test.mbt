@@ -250,8 +250,11 @@ test "encode 文本超长报错不截断" {
   m["V"] = Text("TOOLONG")
   match encode_record(layout, m) {
     Ok(_) => fail("expected error")
-    Err(InvalidNumeric(_, detail)) => assert_true(detail.contains("exceeds"))
-    Err(_) => fail("expected InvalidNumeric")
+    // 2026-12-12 第九轮评审：这条断言此前锁的是 `InvalidNumeric` —— 等于把
+    // 「文本字段报成数值错误」写成了契约，于是缺陷不可能被回归发现。类别已
+    // 修为 `TextNotEncodable`（与同函数里不可打印码点那一支一致）。
+    Err(TextNotEncodable(_, detail)) => assert_true(detail.contains("exceeds"))
+    Err(e) => fail("expected TextNotEncodable, got \{e.to_display()}")
   }
 }
 

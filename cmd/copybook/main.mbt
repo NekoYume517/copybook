@@ -791,6 +791,23 @@ fn cmd_encode(opts : Options, _out : (String) -> Unit) -> Int32 {
       return EXIT_USAGE
     }
   }
+  // **`--out` 撞上输入文件就拒绝**（2026-12-12 第九轮评审）：
+  // 此前
+  //     copybook encode --copybook r.cpy --json rows.jsonl --out rows.jsonl
+  // **exit 0**，把 rows.jsonl 原地覆盖成定长记录流 —— 那份 JSONL 通常是
+  // 上游唯一的产物，覆盖后既读不回来也没有任何提示。本工具其余地方一律
+  // 「宁可拒绝也不静默损坏」（原子写出、`InvalidBypass` 不填 0x40、
+  // 文本超宽报错不截断），这条按同一判据处理：用法错误，一个字节都不写。
+  // 检查放在读文件之前，连读取副作用都不留给用户。
+  match output_path_conflict(out_path, json_path, cpy) {
+    Some((which, other)) => {
+      diag(
+        "encode: --out '\{out_path}' is the same file as \{which} '\{other}': refusing to overwrite an input file with the encoded record stream (pass a different --out path)",
+      )
+      return EXIT_USAGE
+    }
+    None => ()
+  }
   let (layout, _) = match load_layout_with_text(cpy, opts.float_mode) {
     Ok(l) => l
     Err(msg) => {
@@ -1070,8 +1087,62 @@ fn write_binary_file(path : String, bytes : Bytes) -> Result[Unit, String] {
   let r = try_write(path, bytes)
   match r {
     Ok(_) => Ok(())
-    Err(_) => Err("cannot write output file")
+    // **失败要说清是哪个文件**（2026-12-12 第九轮评审）：`encode` 至少有
+    // 三个路径参数，旧文案 `cannot write output file` 一个字都不提 --out ——
+    // 用户无法分辨是目录不存在、是目标是个目录、还是权限问题。
+    Err(_) => Err("cannot write output file '\{path}'")
   }
+}
+
+///|
+/// 路径的**词法**归一（不碰文件系统）：反斜杠 → 正斜杠、折叠重复的 `/`、
+/// 去掉重复的 `./` 前缀、去掉末尾多余的 `/`。
+///
+/// 折叠重复分隔符是必需的，不是洁癖：Windows 把 `.\\s1.jsonl`（两个字面
+/// 反斜杠）也解析成 `s1.jsonl`，不折叠的话这条写法能绕过下面的撞车检查，
+/// 而它落盘的仍是同一个文件。
+///
+/// 只服务于 `/--out` 撞车检查，不假装是 `realpath`：它不会解 `..`、不会解
+/// 符号链接、不会做 Windows 的盘符/大小写归一。判据是「宁可多拦一次，
+/// 不可少拦一次」—— 多拦只是让用户改个输出路径，少拦是丢掉输入文件。
+fn normalize_path(p : String) -> String {
+  let buf = StringBuilder()
+  let mut prev_slash = false
+  for ch in p {
+    let c = if ch == '\\' { '/' } else { ch }
+    if c == '/' && prev_slash {
+      continue
+    }
+    prev_slash = c == '/'
+    buf.write_char(c)
+  }
+  let mut s = buf.to_string()
+  while s.has_prefix("./") {
+    s = s[2:].to_owned()
+  }
+  while s.length() > 1 && s.has_suffix("/") {
+    s = s[0:s.length() - 1].to_owned()
+  }
+  s
+}
+
+///|
+/// `--out` 是否指向某个输入文件。返回 `(选项名, 该输入的路径)`。
+///
+/// 单独成函数是为了能被白盒测试锁定（与 `allowed_options` 同一个理由）。
+fn output_path_conflict(
+  out_path : String,
+  json_path : String,
+  copybook_path : String,
+) -> (String, String)? {
+  let out = normalize_path(out_path)
+  if out == normalize_path(json_path) {
+    return Some(("--json", json_path))
+  }
+  if out == normalize_path(copybook_path) {
+    return Some(("--copybook", copybook_path))
+  }
+  None
 }
 
 ///|

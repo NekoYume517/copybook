@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.12`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.13`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -94,6 +94,10 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 
 > `verify` 走的是内存内 decode→encode，不经过 JSON。要验证「导出成 JSON 再导回」
 > 这条真实工作流，用上面最后两条命令，然后比较文件。这两条路径不同，都测过。
+
+> `encode --out` **不许指向输入文件**：`--out out.jsonl --json out.jsonl` 是用法
+> 错误（exit 2），一个字节都不写。这不是洁癖 —— 旧实现 exit 0 并把那份 JSONL
+> 原地覆盖成定长记录流，而它通常是上游唯一的产物（`0.1.13` 修）。
 
 > 注意 `decode --format jsonl` 把定点小数写成 JSON 数字，并**保留 PIC 声明的
 > scale**：`PIC S9(7)V99` 的 5 分导出成 `5.00`（不是 `5`，也不是 `0.05`）。

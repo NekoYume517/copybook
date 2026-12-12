@@ -1,93 +1,175 @@
-# REVIEW — 2026-12-12（第八轮评审）
+# REVIEW — 2026-12-12（第九轮评审）
 
-> 评审对象：`NekoYume517/copybook` `0.1.11`（review 前）。
-> 评审方式：**读源码 + 用独立第二实现交叉核对 + 三后端回归**，不以「代码与自身
-> 文档一致」为判据（这条判据在 SYNC 那一轮已经翻过车，见 README / `INVARIANTS.md` C-7）。
-> 结论：**核心编解码路径未发现功能性错误**；修掉一处用户可见的错误归类，删掉一处
-> 指向不存在文件的文档引用。版本推进到 `0.1.12`。
-
----
-
-## 1. 评审范围
-
-| 层 | 关注点 |
-|---|---|
-| 解析 / 词法 | `PIC` / `USAGE` / `OCCURS` / `REDEFINES` / `SIGN` / 固定格式列 7·73-80 |
-| 布局 | 各 USAGE 的字节宽度、`OCCURS` 展开、`REDEFINES` 叠加、SYNC slack、多 `01` 隐式重定义 |
-| 编解码 | zoned / packed / COMP / COMP-5 / COMP-1·2（HFP & IEEE）/ 文本 / NATIONAL / 编辑型 |
-| 数据面 | JSONL 四个旁路键、`OCCURS DEPENDING ON`、错误面与退出码 |
-| 工程 | 三后端（wasm / wasm-gc / js）、`fmt --check`、`check`、接口快照、CI、打包 |
+> 评审对象：`NekoYume517/copybook` `0.1.12`（review 前）。
+> 评审方式：**从使用面黑盒打**（`moon run cmd/copybook -- …` 的参数矩阵、JSONL
+> 旁路组合、输出路径、报告排版），不重复前八轮已经打透的数值保真度。
+> 结论：核心编解码仍然没找到功能性错误；修掉**一条数据丢失**、**一条错误类别**
+> （与 0.1.12 同根因，但上一轮只修了 decode 侧）以及三处诊断/排版问题。
+> 版本推进到 `0.1.13`，测试 983 → 995。
 
 ---
 
-## 2. 独立交叉核对（不复用本仓任何代码）
+## 1. 为什么换角度
 
-所有对照实现都是**另写的 Python 脚本**，只把 CLI 当黑盒（`moon run cmd/copybook -- …`）。
+前八轮的证据链已经覆盖：cp037 256/256、独立 Python oracle 的 350 条随机记录
+往返、HFP 对 IBM 官方示例、COMP-5 满量程、31 位 `COMP-3`、ODO 实际长度、SYNC
+对齐、`REDEFINES`、JSONL 旁路键、三后端。继续在同一个面上加大样本量，边际
+信息量已经很低。
 
-| 核对项 | 方法 | 结果 |
+这一轮问的是另一个问题：**用户坐在这条 CLI 前面，哪些形态会让他拿到错的东西
+或者丢掉东西** —— 也就是错误面的正确性、路径的安全、输出的可读性。前八轮的
+判据（「实现与自己的文档一致」不算证据）在这里同样适用：判定标准是**实测行为**
+与**工具自己声明的原则**（宁拒不改、不静默截断）是否自洽。
+
+---
+
+## 2. 发现
+
+### 2.1 已修 —— `encode --out` 撞上输入文件，把输入覆盖掉（数据丢失）
+
+```
+$ copybook encode --copybook r.cpy --json rows.jsonl --out rows.jsonl
+encoded 1 record(s), 8 bytes -> rows.jsonl        # exit 0
+$ head -c 8 rows.jsonl
+c1 c2 40 40 f0 f0 f1 f2                           # 原 JSONL 没了
+$ copybook decode --copybook r.cpy --data rows.jsonl
+decode: 'rows.jsonl' is not valid UTF-8: …        # 也读不回来
+```
+
+`rows.jsonl` 通常是上游唯一的产物（`decode --format jsonl > rows.jsonl` 的
+下一步就是把它编回去，复制粘贴命令行时最容易撞）。旧实现 exit 0、零提示。
+
+这与本仓其它判据直接冲突：原子写出（失败不产出文件）、`InvalidBypass` 宁拒
+不改 `0x40`、文本超宽报错不截断。现在**用法错误（exit 2），一个字节都不写**，
+检查排在读文件之前。
+
+路径判定是词法的：反斜杠、重复分隔符、`./` 前缀、末尾分隔符归一到同一路径。
+**重复分隔符必须折叠**不是洁癖 —— Windows 把 `.\\s1.jsonl`（两个字面反斜杠）
+也解析成 `s1.jsonl`，第一版没折叠，实测仍绕过去了（`exit 0`）。`..`、符号
+链接、盘符大小写不归一，作为已知边界写进 `API.md`。
+
+### 2.2 已修 —— `PIC X/A` 的写出失败被报成 "invalid numeric"
+
+```
+$ copybook encode --copybook r.cpy --json c1.jsonl --out c.dat
+encode: invalid numeric at offset 0: text contains characters not representable in cp037 EBCDIC
+$ copybook encode --copybook r.cpy --json c3.jsonl --out c.dat
+encode: invalid numeric at offset 0: text length 7 exceeds field width 4
+```
+
+字段是纯文本，没有数字半字节；第二句「numeric」与「text」自相矛盾。**这与
+0.1.12 修掉的 NATIONAL 是同一个根因**，只是上一轮只看了解码侧：`encode_text`
+里两条非数值失败仍走 `InvalidNumeric`，而 `TextNotEncodable` 就在同一个函数里
+五行之外用着（不可打印码点那一支）。
+
+**这类缺陷能躺住，是因为测试把它锁成了契约**：`src/encode_test.mbt:247`
+「文本超长报错不截断」断言的是 `Err(InvalidNumeric(…))`。回归再全绿也发现不了
+类别错 —— 判据是错的，绿灯只证明「实现没变」。本轮连同该断言一起改。
+
+### 2.3 已修 —— ODO 计数越界的报错偏移恒为 0
+
+`layout_with_odo_counts_from_bytes` / `…_from_values` 把收尾的
+`compile_layout_with_counts` raised 错误包成 `InvalidNumeric(0, …)`。这条错误
+的典型来源是「数据里的计数项超出声明的 `OCCURS min TO max`」：
+
+```cobol
+01  R.
+    05  HDR  PIC X(20).
+    05  CNT  PIC 9(1).
+    05  ARR  PIC X(2) OCCURS 0 TO 3 TIMES DEPENDING ON CNT.
+    05  TAIL PIC X(1).
+```
+
+实测（0.1.12）：
+
+```
+encode: invalid numeric at offset 0: OCCURS DEPENDING ON 'R.ARR' has runtime count 9,
+outside the declared range 0 TO 3 (object 'CNT', line 4)
+```
+
+计数项在 offset 20，报 0 让用户去 `xxd` HDR 的一片 `A`。现在报 `offset 20`。
+
+### 2.4 已修 —— `layout` 的长记录名标题行粘连
+
+```
+RECORD: A-VERY-LONG-RECORD-NAME-THAT-EXCEEDS-FORTY-COLUMNSLENGTH: 4 bytes
+```
+
+补空格循环 `for i = name_end; i < 49` 在名字到 49 列时一次都不执行。
+41 字符以上的 01 级名在真实 copybook 里很常见
+（`RPT-CUSTOMER-MONTHLY-BALANCE-EXTRACT-RECORD` 就 43 字符）。修法保证至少
+一个空格；短名那一行逐字符不变（`API.md` 样例有测试锁住）。
+
+### 2.5 已修 —— 写失败不提文件名
+
+`cannot write output file` → `cannot write output file 'nodir/x.dat'`。
+`encode` 至少三个路径参数，旧文案分辨不出是目录不存在、目标是目录、还是权限。
+
+---
+
+## 3. 打过了、确认正确（不必再查）
+
+| 面 | 形态 | 实测 |
 |---|---|---|
-| EBCDIC cp037 | 导出 `src/ebcdic.mbt` 的 256 项表，与 Python 标准库 `cp037` 逐项比 | 256/256 全等，单射（256 个互异码点） |
-| IBM HFP | 独立实现 HFP 编解码，先复算 IBM 官方示例（1.5→`41 18 00 00` 等）自检，再与 CLI decode 逐值比 | 0 失配 |
-| 数值往返 | Python 独立实现 zoned / packed / COMP / COMP-5 / HFP，随机 **350 条记录** → `decode → JSONL → encode` | **逐字节恒等**，数值 0 失配 |
-| 边界 | COMP 十进制容量越界、COMP-5 容器满量程（含 8 字节无符号 `2^64−1`）、31 位 COMP-3 | 与文档一致 |
-| NATIONAL | 孤立高/低代理、错序代理、`PIC N(1)` 存 emoji | 逐条显式报错带偏移，不替换、不截断 |
-| ODO | `OCCURS DEPENDING ON` + TAIL，count = 0 / 2 / 3 | 实际记录长度 / 偏移正确，往返恒等 |
-| encode 原子性 | 中途某行非法时对已存在输出文件与新建文件分别观测 | 出错**不改写**既有文件、**不产出**新文件 |
-
-覆盖的记录生成包含：`S9(n)`、`S9(i)V9(f)`、`SIGN SEPARATE`（LEADING/TRAILING）、
-COMP-3（1..9 位）、COMP / COMP-5（2/4/8 字节）、COMP-1/COMP-2（HFP）、
-`X/A`、编辑型（`$9,999.99` / `ZZ9.99` / `9(5)CR`）、`OCCURS` 叶级 / 组级、嵌套组、
-`REDEFINES`。
+| 参数矩阵 | 无参 / 未知子命令 / 未知选项 / `--opt=值` / 缺值 / 不存在的文件 / 目录当文件 | 退出码 2 / 2 / 2 / 0 / 2 / 1 / 1，与 `DEMO.md` 逐条相符 |
+| `--record-length` | `abc` / `0` / `-8` | 全 exit 2，文案 `expects a positive integer, got '…'` |
+| `--format` | `bogus` / `table` | exit 2 并列出合法值 / 列宽与右对齐正确 |
+| 空数据 | 0 字节文件（decode / verify） | exit 1，`data file '…' is empty (expected 54-byte records)` |
+| ODO | 逐元素键 `R.ARR(1)`、`CNT=0/1/2/3`、`CNT` 缺键、`CNT="-1"`、`CNT` 超上界、给了 `ARR(4)` | 实际长度/偏移/往返全对；越界与缺键逐条显式报错 |
+| JSONL 保留键 | `__record_bytes` 出现在 JSONL、`__nibbles.sign=13` 落无符号字段 | 拒收，文案列出六个合法保留键 / 说明 decode 从不写 D 符号 |
+| JSONL 数字 | 5 位进 `9(4)`、负数进无符号、`-0`、数字写成字符串 | 前两条 exit 1 带「几位/几位」，后两条按字段 PIC 解析正确 |
+| JSON 转义 | `\uD800` 孤立代理 | 拒收为 `invalid JSON`（不替换字符） |
+| 输入编码 | CRLF 的 `.cpy` / `.jsonl`、带 BOM 的 `.jsonl` | 全部正常（BOM 由 CLI 显式剥、词法层也剥） |
+| 冲突不误伤 | `rows.jsonl.bak`、`a/rows.jsonl` 当 `--out` | 不拦（前缀相同不等于同文件） |
 
 ---
 
-## 3. 发现
+## 4. 记录、不改
 
-### 3.1 已修 —— NATIONAL 码元结构错误被误报成 `invalid numeric`
-
-`PIC N(n)`（UTF-16BE）的非法字节（奇数字节、孤立/错序代理对、码元容量越界）
-此前复用 `DecodeError::InvalidNumeric`，CLI 把一个**没有数字**的文本字段报成：
-
-```
-decode: invalid numeric at offset 0: truncated UTF-16BE surrogate pair
-```
-
-类别与文案都把排查方向指错。`0.1.12` 增加独立变体
-`DecodeError::InvalidNational(offset, detail)`，文案 `invalid national text at
-offset N: …`。属**追加变体**，不是签名变更；`to_display` / `API.md` /
-`SCOPE.md` 错误面表同步，回归见 `src/national_standard_test.mbt`（同时断言类别
-与文案）与 `src/national_capacity_test.mbt`。
-
-### 3.2 已修 —— `CHANGELOG` 指向不存在的文件
-
-开头让读者去看「仓库根的 `HANDOVER.md`」，但本仓（单独 git 仓）里没有该文件。
-已改为：0.1.0～0.1.8 的逐轮记录不随包发布，本文件从 0.1.9 起逐版追加。
-
-### 3.3 记录、不改（范围外或已属正确行为）
-
-- **上层工作区 README** 里 copybook 的测试条数写成 917，实际 983 —— 那是五仓合并的
-  上级目录，不属于本仓 git，不在本仓改动范围；此处记录备查。
-- 编辑型 PIC 走**纯文本往返**（`README` / `SCOPE` 已声明）：非法但可打印的编辑型文本
-  也能原样往返，这不是静默修正，而是「文本路径不做数值求值」的既定边界。
-- `PIC A(n)` 不校验「全字母」：同样属布局/字节工具不承担 COBOL 语义求值的边界。
+- **JSONL 重复键**（`{"R.X":"AA","R.X":"BB"}`）静默取后者。JSON 本身允许重复
+  名字，主流解析器都取最后一个；把它做成错误会拒掉真实存在的生产数据。
+  收益小于风险，记为已知语义。
+- **JSONL 里的数组**（`"R.ARR":["AA","BB"]`）不是合法输入形态：本工具的键空间
+  是 `R.ARR(1)` 这种扁平的逐元素路径（`decode` 就按这个形状输出）。文案已经
+  指路（`expected a string/number/null, got an array` + `check OCCURS naming:
+  a group OCCURS element is written G.A(1)`），不额外加「数组展开」语法。
+- **`--out` 指向不存在的目录** exit 1 而不是 2：与「读不到 copybook 也 exit 1」
+  同一套既有口径（`DEMO.md` 有记载），这一轮只补了文件名，不动退出码。
+- **`cannot read copybook '.'`**（目录当文件）文案没有进一步区分 —— 跨后端
+  拿不到可用的 `errno`/`IsADirectory`，与其猜不如原样。
 
 ---
 
-## 4. 回归
+## 5. 回归
 
 | 门 | 结果 |
 |---|---|
-| `moon test`（wasm） | 983 / 983 |
-| `moon test --target wasm-gc` | 983 / 983 |
-| `moon test --target js` | 983 / 983 |
-| `moon fmt --check` | 干净 |
+| `moon test`（wasm） | 995 / 995 |
+| `moon test --target wasm-gc` | 995 / 995 |
+| `moon test --target js` | 995 / 995 |
 | `moon check`（wasm / wasm-gc / js） | 0 错误 |
-| `moon info` 接口快照 | 无差异（`InvalidNational` 已进 `.mbti`） |
+| `moon fmt --check` | 干净 |
+| `moon info` 接口快照 | 无差异（本轮无公开签名变更） |
+
+新增 12 条测试：
+
+- `src/text_field_error_category_test.mbt`（3）：类别 + 文案 + 「不含 invalid numeric」
+- `src/odo_count_error_offset_test.mbt`（3）：行值路径 / 字节路径 / 前提自检
+- `src/layout_header_long_name_test.mbt`（2）：长名不粘连 / 短名逐字符不变
+- `cmd/copybook/out_path_conflict_wbtest.mbt`（4）：五种同路径写法、撞 copybook、
+  不误伤、归一化边界
+
+反证（每条都实测过「改回旧行为即变红」）：文本两条改回 `InvalidNumeric`、
+ODO 两处改回 `0`、`length_col` 改回常量 49、折叠分隔符去掉 —— 对应测试分别变红。
 
 ---
 
-## 5. 结论
+## 6. 结论
 
-`0.1.11` 的实现质量很高：数值与浮点编解码、布局、ODO、错误面、原子写出都在独立
-oracle 下与文档承诺一致。本轮唯一的功能性改动是把 NATIONAL 的错误类别从数值里
-拆出来（诊断正确性），其余为文档一致性。发布 `0.1.12`。
+`0.1.12` 的编解码依旧干净：这一轮 20 多种边角形态没有一个让值变错。问题都在
+**错误面与路径面**：一条会丢文件的路径（`--out` 撞输入）、一条把排查方向指错的
+类别（文本报成数值，且被测试锁死）、一条偏移恒为 0 的报错、一处排版粘连。
+
+值得记下来的是 2.2 的机制：**上一轮修了同一个根因的一半，另一半躺在测试的
+「契约」里**。评审要看的不是「这条断言绿不绿」，而是「这条断言锁的判据对不对」。
+发布 `0.1.13`。

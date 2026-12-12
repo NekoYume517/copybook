@@ -6,6 +6,96 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.13] — 2026-12-12
+
+第九轮评审。这一轮从**使用面**入手（前八轮做的是数值保真度与独立 oracle 交叉
+核对）：跑 CLI 的参数矩阵、JSONL 旁路组合、输出路径、报告排版，找「用户会撞到
+但测试没锁住」的形态。四条修掉、一条记录不改。
+
+### Fixed — `encode --out` 撞上输入文件时把输入覆盖掉（数据丢失）
+
+```bash
+$ copybook encode --copybook r.cpy --json rows.jsonl --out rows.jsonl
+encoded 1 record(s), 8 bytes -> rows.jsonl        # exit 0
+$ head -c 8 rows.jsonl
+c1 c2 40 40 f0 f0 f1 f2                           # 原 JSONL 没了
+```
+
+`rows.jsonl` 往往是上游唯一的产物；覆盖后既读不回来（`decode` 报
+`not valid UTF-8`），旧实现也一个字都没提示。本仓其余地方一律「宁可拒绝也不
+静默损坏」（原子写出、`InvalidBypass` 不填 `0x40`、文本超宽报错不截断），这条
+判断与它们同源：现在 `--out` 与 `--json` / `--copybook` 指向同一文件是**用法
+错误（exit 2）**，检查排在读文件之前，一个字节都不写。
+
+路径判定是**词法**的（反斜杠、重复分隔符、`./` 前缀、末尾分隔符归一），不假装
+是 `realpath`：不解析 `..`、符号链接、Windows 盘符大小写——这些留作已知边界，
+写进 `API.md`。误拦只是让用户改个输出路径，漏拦才是丢文件。
+
+### Fixed — `PIC X/A` 的写出失败被报成 "invalid numeric"
+
+```bash
+$ copybook encode --copybook r.cpy --json c1.jsonl --out c.dat
+encode: invalid numeric at offset 0: text contains characters not representable in cp037 EBCDIC
+$ copybook encode --copybook r.cpy --json c3.jsonl --out c.dat
+encode: invalid numeric at offset 0: text length 7 exceeds field width 4
+```
+
+字段是纯文本，没有数字半字节；第二句甚至「numeric」与「text」自相矛盾。这与
+`0.1.12` 修掉的 NATIONAL 是同一个根因（类别把排查方向指错），而
+`TextNotEncodable` 就在同一个函数里五行之外用着。现在两条都走
+`TextNotEncodable`，文案 `text is not encodable at offset N: field 'R.X' …`。
+
+**这类缺陷能躺住，是因为测试把它锁成了契约**：`src/encode_test.mbt` 里那条
+「文本超长报错不截断」断言的是 `Err(InvalidNumeric(…))`——回归再全绿也发现不了
+类别错。本轮连同该断言一起改，并补 3 条断言文案与类别的测试。
+
+### Fixed — ODO 计数越界的报错偏移恒为 0
+
+`layout_with_odo_counts_from_bytes` / `…_from_values` 的收尾把
+`compile_layout_with_counts` 抛出的错误包成 `InvalidNumeric(0, …)`。这条错误的
+典型来源是「数据里的计数项超出声明的 `OCCURS min TO max`」，而计数项通常不在
+第 0 字节：
+
+```cobol
+01  R.
+    05  HDR  PIC X(20).
+    05  CNT  PIC 9(1).
+    05  ARR  PIC X(2) OCCURS 0 TO 3 TIMES DEPENDING ON CNT.
+    05  TAIL PIC X(1).
+```
+
+旧输出 `invalid numeric at offset 0: … runtime count 9, outside the declared
+range 0 TO 3`，按偏移去 `xxd` 会看到 HDR 的一片 `A`。现在报的是计数项自己的
+偏移（`offset 20`）。
+
+### Fixed — `layout` 报告的长记录名标题行粘连
+
+记录名一到第 49 列，`RECORD:` 与 `LENGTH:` 就粘成一个词：
+
+```
+RECORD: A-VERY-LONG-RECORD-NAME-THAT-EXCEEDS-FORTY-COLUMNSLENGTH: 4 bytes
+```
+
+现在保证两者之间至少一个空格；短记录名那一行**逐字符不变**（`API.md` 的样例
+输出有测试锁住）。
+
+### Fixed — 写失败不提文件名
+
+`cannot write output file` → `cannot write output file 'nodir/x.dat'`。`encode`
+至少有三个路径参数，旧文案无法分辨是目录不存在、目标是目录、还是权限问题。
+
+### Tests — 983 → 995
+
+新增 12 条（`src/text_field_error_category_test.mbt` 3、
+`src/odo_count_error_offset_test.mbt` 3、`src/layout_header_long_name_test.mbt` 2、
+`cmd/copybook/out_path_conflict_wbtest.mbt` 4），改写 1 条既有断言。
+
+### Docs
+
+`API.md` 的退出码与 `--out` 说明、`SCOPE.md` 的错误面表（`TextNotEncodable`
+增加「文本宽度越界」一栏）、`README.md` 的版本号、`PLAN.md` / `DEMO.md` /
+`SUBMISSION-NOTES.md` 的测试条数同步；`REVIEW.md` 换成本轮记录。
+
 ## [0.1.12] — 2026-12-12
 
 第八轮评审。这一轮用**独立的第二实现**做交叉核对（不复用本仓任何代码），

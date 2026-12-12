@@ -190,10 +190,10 @@
 
 | 类别 | 触发 | 例子 |
 |---|---|---|
-| `InvalidNumeric` | 非法数字半字节、前导填充非零、非法符号半字节、无符号字段出现负号、容量越界、宽度与 PIC 不符、scale 越界 | `packed leading pad nibble must be zero`、`value … has N digits, field holds M` |
+| `InvalidNumeric` | 非法数字半字节、前导填充非零、非法符号半字节、无符号字段出现负号、容量越界、**数值**宽度与 PIC 不符、scale 越界、ODO 计数越界（偏移指向计数项） | `packed leading pad nibble must be zero`、`value … has N digits, field holds M` |
 | `InvalidEbcdic` | 文本字段出现不可打印/控制字节 | `invalid EBCDIC byte 0x00 at offset 3` |
 | `InvalidNational` | NATIONAL 码元结构非法（奇数字节、孤立/错序代理对、码元容量越界） | `invalid national text at offset 1: truncated UTF-16BE surrogate pair` |
-| `TextNotEncodable` | 文本含 cp037 表内但 decode 会拒收的码点 | 保证 encode 输出落在 decode 可接受集合内 |
+| `TextNotEncodable` | 文本**写不出去**：cp037 表外字符、`PIC X/A` 宽度越界、cp037 表内但 decode 会拒收的码点 | `text is not encodable at offset 0: field 'R.X': text length 7 exceeds field width 4`；保证 encode 输出落在 decode 可接受集合内 |
 | `RecordTooShort` / `RecordRemainder` | 数据长度不足 / 不是记录长度整数倍 | 附总长与记录长 |
 | `VariableRecordLength` | `OCCURS DEPENDING ON` 让各行不等长 | 拒绝写出自己读不回的文件 |
 | `InvalidBypass` | 旁路键（`__tail_hex` / `__filler_hex` / `__nibbles` / `__float_hex`）损坏或空洞无载体 | 不静默补 `0x40` |
@@ -210,7 +210,7 @@
 | 独立参考实现 | `scripts/gen_copybook_data.py`（Python，零共享代码）生成测试数据 |
 | 外部例题 | IBM `Slack bytes within records` 的 161 字节、Fujitsu EXAMPLE 7-29 的 SYNC 布局 |
 | 回退验证 | 关键回归「把实现改回旧行为即变红」逐条实测 |
-| 本轮专项 | `src/wide_decimal_test.mbt`（31 位 COMP-3、19 位边界、COMP-5 满量程、32 位拒收） |
+| 本轮专项 | `src/text_field_error_category_test.mbt`（文本错误类别）、`src/odo_count_error_offset_test.mbt`（ODO 报错偏移）、`src/layout_header_long_name_test.mbt`（报告排版）、`cmd/copybook/out_path_conflict_wbtest.mbt`（`--out` 撞输入） |
 
 ---
 
@@ -218,6 +218,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.13` | 2026-12-12 | 第九轮评审（使用面）：`encode --out` 撞输入文件由「exit 0 覆盖」改为用法错误（exit 2）；`PIC X/A` 的宽度越界与 cp037 表外字符归入 `TextNotEncodable`；ODO 计数越界的偏移改报计数项自身；`layout` 长记录名标题行不再粘连；写失败文案带路径 |
 | `0.1.12` | 2026-12-12 | 第八轮评审：NATIONAL 码元结构错误独立为 `InvalidNational`（不再误报 "invalid numeric"）；错误面表同步；独立 oracle 复核（cp037 256/256、350 条随机记录往返/取值 0 失配） |
 | `0.1.11` | 2026-12-11 | 系数改为任意精度十进制：`COMP-3` 20..31 位值全量支持；`COMP-5` 8 字节无符号满量程（到 2^64−1）支持；表示层上限 38 位显式声明 |
 | `0.1.10` | 2026-12-10 | 重复子句、level-77 记录长度、JSONL 错误面收口 |

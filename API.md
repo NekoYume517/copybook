@@ -316,7 +316,8 @@ pub(all) enum DecodeError {
   FieldOutOfBounds(field : String, offset : Int, length : Int)
   EncodeFailed(detail : String)            // 追加（CB-19）：自检的编码阶段失败
   InvalidBypass(detail : String)           // 追加（CB-A2）：旁路键字节数与空洞几何不符
-  TextNotEncodable(offset : Int, detail : String)  // 追加（C5）：文本值含 decode 会拒收的码点
+  TextNotEncodable(offset : Int, detail : String)  // 追加（C5）：文本值无法写成合法 EBCDIC 文本
+                                           //   （cp037 表外字符 / 宽度越界 / 非可打印码点；0.1.13 起宽度越界也在这一类）
   VariableRecordLength(row : Int32, first : Int32, this_length : Int32)
                                            // 追加（0.1.9）：批量 encode 的各行 ODO 长度不一致
   InvalidJson(detail : String)             // 追加（0.1.10）：JSONL 行解析失败（见第 6 节）
@@ -358,6 +359,12 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
 - 字符类字段（`X` / `A` / `N` / 编辑型）的值必须是文本/数值单元格；
   `CellValue::Bytes` 是旁路键（`__record_bytes` / `__tail_hex` /
   `__filler_hex`）的载体，喂给字段会报 `TextNotEncodable`，不会静默写成空白。
+- `PIC X/A` 的**三条**写出失败都归 `TextNotEncodable`（0.1.13）：cp037 表外字符、
+  **宽度越界**（`text length 7 exceeds field width 4`）、decode 会拒收的可打印码点。
+  宽度越界此前走 `InvalidNumeric`，于是 CLI 把一个纯文本字段报成
+  `invalid numeric at offset 0: text length 7 exceeds field width 4` —— 类别把
+  排查方向指到数值路径去（与 0.1.12 拆出 `InvalidNational` 同一个判据）。
+  回归：`src/text_field_error_category_test.mbt`。
 - COMP 二进制：按字节数用**大端**读取，有符号用补码。**十进制容量按 PIC 声明双向强制**：
   `S9(4) COMP` 的 2 字节容器放得下 32767，但字段声明只有 4 位十进制数，
   所以 decode 与 encode 都会拒绝越界值（报 `InvalidNumeric`，不截断、不静默取值）。
@@ -635,6 +642,14 @@ copybook verify --copybook <file.cpy> --data <file.dat>     # 往返自检
 ```
 
 退出码：0 成功，1 数据错误，2 用法错误。
+
+**`--out` 不许指向输入文件**（0.1.13）：`--out` 与 `--json` / `--copybook` 指向
+同一文件是用法错误（exit 2），一个字节都不写。旧实现 exit 0 并把那份 JSONL 原地
+覆盖成定长记录流 —— 它通常是上游唯一的产物，覆盖后 `decode` 也读不回来。
+判定是**词法**的：反斜杠、重复分隔符、`./` 前缀、末尾分隔符都归一到同一路径再比；
+`..`、符号链接、Windows 盘符大小写**不**归一（已知边界：`--out a/../rows.jsonl`
+拦不住，这与「多拦一次只是改个路径、漏拦是丢文件」的取舍一致）。
+回归：`cmd/copybook/out_path_conflict_wbtest.mbt`。
 
 `--record-length N` 语义：按 N 字节切分数据文件，每条记录按布局解码
 前 `布局长度` 字节；`N > 布局长度` 时每条记录**超出布局的尾部字节被跳过**

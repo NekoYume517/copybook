@@ -462,9 +462,18 @@ fn encode_text(
   let codes = match strict {
     Some(v) => v
     None =>
+      // **类别必须是文本，不是数值**（2026-12-12 第九轮评审）：
+      // 这里是 `PIC X/A` 的字节写出，字段里根本没有数字半字节。旧实现报
+      // `InvalidNumeric`，于是 CLI 把一个纯文本字段说成
+      //   encode: invalid numeric at offset 0: text contains characters not
+      //   representable in cp037 EBCDIC
+      // —— 与 0.1.12 修掉的 NATIONAL 同型（把排查方向指到数值路径去）。
+      // `TextNotEncodable` 就在下面五行用着，同一个函数里两套类别本身就是
+      // 不一致。
       return Err(
-        InvalidNumeric(
-          offset, "text contains characters not representable in cp037 EBCDIC",
+        TextNotEncodable(
+          offset,
+          "field '\{path}' contains characters not representable in cp037 EBCDIC",
         ),
       )
   }
@@ -481,8 +490,14 @@ fn encode_text(
   }
   let n = codes.length()
   if n > width {
+    // 同上：`PIC X(4)` 写 7 个字符是**文本宽度**越界，不是数值容量问题。
+    // 旧文案 `invalid numeric … text length 7 exceeds field width 4` 里
+    // 「numeric」与「text」直接自相矛盾，且这条路径此前**零测试覆盖**。
     return Err(
-      InvalidNumeric(offset, "text length \{n} exceeds field width \{width}"),
+      TextNotEncodable(
+        offset,
+        "field '\{path}': text length \{n} exceeds field width \{width}",
+      ),
     )
   }
   // 右对齐：前面补空格；左对齐：值从 offset 起、尾部补空格。
