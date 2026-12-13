@@ -84,7 +84,9 @@ test "pic report guard: parser-produced pics render exactly as before" {
     ("R.C", "PP9(2) DISPLAY"),
     ("R.D", "X(30) DISPLAY"),
     ("R.E", "N(5) DISPLAY"),
-    ("R.F", "EDITED(5) DISPLAY"),
+    // 编辑型印源模式串（review15 O6）：`EDITED(5)` 分不出 `PIC ZZ,ZZ9.99`
+    // 与 `PIC 9(5)`，也看不出 9 个字符位的形状。
+    ("R.F", "ZZ,ZZ9.99 DISPLAY"),
     ("R.G", "S9(7)V99 COMP-3"),
     // **COMP-5 必须保留自己的 USAGE 名**（D8，2026-12-04 验收修复）：
     // 旧实现把它并进 Comp，报告里也写成 COMP，使用者看不出取值范围差异。

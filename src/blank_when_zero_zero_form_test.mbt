@@ -43,7 +43,7 @@ test "BWZ: non-blank zero forms must roundtrip byte-identically" {
       ],
     ),
     (
-      "01 R.\n  05 A PIC S9(3) SIGN SEPARATE BLANK WHEN ZERO.\n",
+      "01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE BLANK WHEN ZERO.\n",
       [bzz_bs([0xF0, 0xF0, 0xF0, 0x4E]), bzz_bs([0xF0, 0xF0, 0xF0, 0x60])],
     ),
   ]
@@ -83,7 +83,7 @@ test "BWZ: all-blank zero still encodes as all blanks" {
   let row = decode_record(layout, rec).unwrap()
   assert_eq(encode_record(layout, row).unwrap(), rec)
   let sep = bzz_layout(
-    "01 R.\n  05 A PIC S9(3) SIGN SEPARATE BLANK WHEN ZERO.\n",
+    "01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE BLANK WHEN ZERO.\n",
   )
   let rec4 = bzz_bs([0x40, 0x40, 0x40, 0x40])
   let row4 = decode_record(sep, rec4).unwrap()

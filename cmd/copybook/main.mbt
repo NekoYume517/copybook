@@ -647,7 +647,10 @@ fn warn_layout_holes(layout : @lib.RecordLayout) -> Unit {
 fn warn_sync_layout(layout : @lib.RecordLayout) -> Unit {
   let sync = layout.sync_summary()
   if sync.affected_leaves > 0 {
-    advisory(@lib.layout_sync_warning(sync.affected_leaves))
+    // 用 `layout_sync_warning_for`（而不是只吃一个计数的旧入口）：NOTE/警告的
+    // 措辞要按「到底有没有真的插入 slack」分两种，否则零 slack 的布局上也会
+    // 说「slack bytes are inserted」（OW-5，2026-12-13 第十四轮）。
+    advisory(@lib.layout_sync_warning_for(sync))
   }
   if sync.inert_groups.length() > 0 {
     advisory(@lib.layout_sync_inert_warning(sync.inert_groups))
@@ -714,6 +717,124 @@ fn first_failing_record(
     pos = pos + rec_len
   }
   None
+}
+
+///|
+/// 一条记录**实际的**布局长度：ODO 按记录里的对象值重编译得到实际长度
+/// （`encode_record_with` 用的就是同一个量），非 ODO 恒等于静态
+/// `layout.byte_length`。
+///
+/// 第十五轮评审 C2：静态 `byte_length` 在 ODO 上是**上界**，拿它当记录长度会
+/// 让两个判断同时错位 —— `decode --record-length 9`（上界 9、实际 6）既不出
+/// 现「尾字节被跳过」的警告，`verify` 又按 9 字节喂 `roundtrip_check`，把
+/// 「多出来的 3 字节没人承载」报成 `byte mismatch at offset 9`（该记录只有
+/// 0..8，offset 9 根本不存在）。警告与覆盖区间必须与**实际**长度同源。
+///
+
+///|
+/// 探不出对象值（数据坏 / 记录比对象字段还短）时退回静态上界：真正的错误由
+/// 随后的 `decode_records` / `roundtrip_check` 报，这里不抢错误通道。
+///
+/// 「每条记录尾部多少字节」是一个**全称**量词，而 ODO 布局里各条记录的实际长度
+/// 可以不同（静态上界 6、record 0 的 `CNT=1` 实际 2、record 1 的 `CNT=5` 实际 6）。
+/// 只拿整份缓冲区的第一条记录算长度，会让「the trailing 4 byte(s) of each record
+/// are skipped on decode」这句话被紧跟的那一行 `V(2)…V(5)` 直接否定 —— 那 4 个
+/// 字节正是从被「跳过」的区域里解出来的（第十五轮复核 F3）。所以这里给区间。
+fn record_trailing_span(
+  layout : @lib.RecordLayout,
+  data : BytesView,
+  rec_len : Int32,
+) -> (Int32, Int32) {
+  let static_trailing = if rec_len > layout.byte_length {
+    rec_len - layout.byte_length
+  } else {
+    0
+  }
+  if data.length() < rec_len {
+    return (static_trailing, static_trailing)
+  }
+  let mut lo = rec_len
+  let mut hi = 0
+  let mut pos = 0
+  while pos + rec_len <= data.length() {
+    let actual = record_layout_length(layout, data[pos:pos + rec_len])
+    let trailing = if rec_len > actual { rec_len - actual } else { 0 }
+    if trailing < lo {
+      lo = trailing
+    }
+    if trailing > hi {
+      hi = trailing
+    }
+    pos = pos + rec_len
+  }
+  if lo == rec_len && hi == 0 {
+    return (static_trailing, static_trailing)
+  }
+  (lo, hi)
+}
+
+///|
+/// 「尾部 N 字节」那句的一半：全相等给 `the trailing 3 byte(s)`，不等给
+/// `between 2 and 4 trailing byte(s)` —— 量词跟着真实计数走。
+fn trailing_phrase(lo : Int32, hi : Int32) -> String {
+  if lo == hi {
+    "the trailing \{hi} byte(s)"
+  } else {
+    "between \{lo} and \{hi} trailing byte(s)"
+  }
+}
+
+///|
+fn record_layout_length(
+  layout : @lib.RecordLayout,
+  record : BytesView,
+) -> Int32 {
+  match layout.record_length_for_data(record) {
+    Ok(n) => n
+    Err(_) => layout.byte_length
+  }
+}
+
+///|
+/// `decode_records` 的这个错误是不是**文件级**的（与某一条记录无关）？
+///
+/// 第十五轮评审 C3：`cmd_decode` 拿到 `Err` 后无条件重扫一遍取「第一条失败
+/// 的记录号」，而重扫只能看见「按 `rec_len` 切出来的每一片」。于是文件级
+/// 错误必被替换成第 0 条记录的局部错误：
+///
+///     decode --record-length 5（18 字节）
+///     → decode: record 0: record too short: expected 6 bytes, got 5
+///     → verify: data length 18 is not a multiple of record length 5
+///
+/// 前者指向一条**根本不存在的坏记录**（18 字节里没有第 0 条 5 字节记录，
+/// 只有残片），而后者才是同一份数据的真实形态。分流按错误构造子做：
+///
+///   - `RecordRemainder`：尾部残片，整份文件的形态；
+///   - `VariableRecordLength`：各行长度不一，整份文件的形态；
+///   - 整文件 `RecordTooShort` 有两种：数据连一条记录都不满
+///     （`actual == 数据总长`），或记录长度短于布局长度
+///     （`expected == 布局长度 && actual == rec_len`）。
+///
+/// 其余（`InvalidNumeric` / `InvalidEbcdic` / `TextNotEncodable` /
+/// 记录真的短于**实际**布局长度 …）都是某条记录的局部错误，由
+/// `first_failing_record` 补记录号。
+fn decode_error_is_file_level(e : @lib.DecodeError, data_len : Int32) -> Bool {
+  match e {
+    @lib.RecordRemainder(_, _, _) => true
+    @lib.VariableRecordLength(_, _, _) => true
+    @lib.RecordTooShort(_, actual) =>
+      // 只有「整份数据连一条记录都不满」才是文件级的：那时 `actual` 就是
+      // 整个缓冲区的长度。
+      //
+      // 旧判据还有第二个子句 `expected == layout_len && actual == rec_len`，
+      // 想表达「每条都短」。它在 ODO 上必然误判：`layout_len` 是**静态上界**，
+      // 一条按自己 count 需要 6 字节、而切片只有 `rec_len`（4）时两个等号
+      // 同时成立 —— 于是一条记录太短被报成整份文件的形态，
+      // `decode: record too short` 与 `verify: record 1: …` 互相打脸
+      // （第十五轮复核 F1）。
+      actual == data_len
+    _ => false
+  }
 }
 
 ///|
@@ -786,14 +907,29 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
     )
     return EXIT_USAGE
   }
-  // --record-length 大于布局长度：每条记录的尾部（rec_len - 布局长度）字节
-  // 不属于任何字段，解码跳过、重编码也不会还原。这是 RDW/BDW 头或自定义
-  // 填充的合法用法，但静默截尾会让「8 字节数据每条丢 1 字节」无迹可查——
-  // 明确警告一次（不改变退出码：解码本身仍逐条成功）。
-  if rec_len > layout.byte_length {
-    advisory(
-      "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)",
-    )
+  // --record-length 大于**这条记录实际的布局长度**：每条记录的尾部
+  // （rec_len - 实际长度）字节不属于任何字段，解码跳过、重编码也不会还原。
+  // 这是 RDW/BDW 头或自定义填充的合法用法，但静默截尾会让「18 字节数据
+  // 每条丢 3 字节」无迹可查 —— 明确警告一次（不改变退出码：解码本身仍逐条
+  // 成功）。
+  //
+  // **判据用实际长度，不是静态上界**（第十五轮评审 C2）：ODO 上静态 9 是
+  // `OCCURS 1 TO 5` 的上界，实际只有 6；`rec_len == 9` 时 `9 > 9` 不成立，
+  // 那条「有 3 字节不会还原」的警告一个字都不出。同一份数据 `--record-length
+  // 10` 反而会警告 —— 于是「丢 4 字节有警告、丢 3 字节没有」。
+  // 各条记录的实际长度一致时口径与旧文案逐字相同（`layout length 6` + 单个数字）；
+  // 不一致时给区间，绝不让「each record 的 trailing N 字节」这句话变成假的。
+  let (min_trailing, max_trailing) = record_trailing_span(layout, data, rec_len)
+  if max_trailing > 0 {
+    if min_trailing == max_trailing {
+      advisory(
+        "warning: --record-length \{rec_len} exceeds the layout length \{rec_len - max_trailing}; the trailing \{max_trailing} byte(s) of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)",
+      )
+    } else {
+      advisory(
+        "warning: --record-length \{rec_len} exceeds the layout length of the shortest record (\{rec_len - max_trailing}); \{trailing_phrase(min_trailing, max_trailing)} of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)",
+      )
+    }
   }
   warn_sync_layout(layout)
   warn_layout_holes(layout)
@@ -806,13 +942,23 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
     return EXIT_DATA
   }
   match @lib.decode_records(layout, data, rec_len) {
-    Err(e) =>
+    Err(e) => {
       // **失败要报记录号**（2026-12-12 第十轮评审）：同一份数据走 `verify`
       // 报的是 `verify: record 17: decode failed: …`，走 `decode` 只报
       // `decode: invalid numeric at offset 4: …` —— 一万条记录的文件里，
       // offset 4 是每条记录都有的位置，用户无从知道是哪一条坏。
       // `decode_records` 的返回类型里没有记录号（那是公开错误面，不动），
       // 所以在失败后重扫一遍取第一条失败的记录号：正常路径不多付成本。
+      //
+      // **但文件级错误不许被替换**（第十五轮评审 C3）：重扫看见的只有「按
+      // rec_len 切出来的每一片」，尾部残片 / 整份文件装不下一条记录 / 记录
+      // 长度短于布局，这些形态在重扫里都会变成「第 0 条记录解不出」，报出来
+      // 的 `record 0: record too short: expected 6 bytes, got 5` 指向一条
+      // 根本不存在的坏记录，与 `verify` 对同一份数据的结论不是一个毛病。
+      if decode_error_is_file_level(e, data.length()) {
+        diag("decode: " + e.to_display())
+        return EXIT_DATA
+      }
       match first_failing_record(layout, data, rec_len) {
         Some((idx, inner)) => {
           diag("decode: record \{idx}: " + inner.to_display())
@@ -823,6 +969,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
           EXIT_DATA
         }
       }
+    }
     Ok(rows) =>
       if as_table {
         // 与 JSONL 分支同一个理由：`render_table` 的每一行都已自带 `\n`，
@@ -888,6 +1035,24 @@ fn cmd_encode(opts : Options, _out : (String) -> Unit) -> Int32 {
     Some((which, other)) => {
       diag(
         "encode: --out '\{out_path}' is the same file as \{which} '\{other}': refusing to overwrite an input file with the encoded record stream (pass a different --out path)",
+      )
+      return EXIT_USAGE
+    }
+    None => ()
+  }
+  // **词法判据之后补一道「内容判据」**（第十五轮评审 C1）：
+  //
+  //     --json rows_for_alias_repro.jsonl --out ROWS_F~1.JSO   → exit 0，输入被覆盖
+  //
+  // 8.3 短名 / 硬链接 / 符号链接都是**同一个文件、两个字符串**，`path_identity`
+  // 只比字符串，判不出来；解析它们需要 `GetLongPathName` / `realpath`，wasm/js
+  // 上没有。三个后端都成立的唯一判据是「目标已存在且内容与某个输入逐字节
+  // 相同」。副作用（真要用相同内容覆盖另一个文件被拦）可接受，见
+  // `output_content_identity_conflict` 的注释。
+  match output_content_identity_conflict(out_path, json_path, cpy) {
+    Some((which, other)) => {
+      diag(
+        "encode: --out '\{out_path}' already exists and its content is byte-identical to \{which} '\{other}': that makes it very likely the same file under another name (an 8.3 short name, a hard link, or a symlink), which no comparison of path spellings can detect — refusing to overwrite an input file with the encoded record stream (pass a different --out path)",
       )
       return EXIT_USAGE
     }
@@ -1078,21 +1243,33 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
     )
     return EXIT_USAGE
   }
-  if rec_len > layout.byte_length {
-    advisory(
-      "warning: --record-length \{rec_len} exceeds the layout length \{layout.byte_length}; the trailing \{rec_len - layout.byte_length} byte(s) of each record are outside the copybook and are NOT checked against any field",
-    )
+  // **判据用记录实际的布局长度，不是静态上界**（第十五轮评审 C2）。ODO 上
+  // 静态 `byte_length` 是 `OCCURS … TO max` 的上界，实际长度由对象值决定；
+  // `--record-length` 正好等于上界时，旧判据 `rec_len > layout.byte_length`
+  // 不成立 → 警告不出，而 `check_len = min(rec_len, layout.byte_length)` 却
+  // 按上界切，于是每条多出来的 3 字节被报成 `byte mismatch at offset 9`
+  // （该记录只有 0..8）。警告、覆盖区间、结论句的数字必须同源。
+  let (min_trailing, max_trailing) = record_trailing_span(layout, data, rec_len)
+  if max_trailing > 0 {
+    if min_trailing == max_trailing {
+      advisory(
+        "warning: --record-length \{rec_len} exceeds the layout length \{rec_len - max_trailing}; the trailing \{max_trailing} byte(s) of each record are outside the copybook and are NOT checked against any field",
+      )
+    } else {
+      advisory(
+        "warning: --record-length \{rec_len} exceeds the layout length of the shortest record (\{rec_len - max_trailing}); \{trailing_phrase(min_trailing, max_trailing)} of each record are outside the copybook and are NOT checked against any field",
+      )
+    }
   }
-  // N > 布局时只校验每条记录的前 layout.byte_length 字节：roundtrip_check
-  // 是「整记录重编码必须逐字节一致」的语义，直接喂 N 字节切片会因为
-  // 「重编码只有布局长」而必然 byte mismatch @ 布局长度（实测）。与
-  // decode 的「尾字节在 copybook 之外」语义对齐 —— 只对布局覆盖的字节
-  // 做往返校验。
-  let check_len = if rec_len < layout.byte_length {
-    rec_len
-  } else {
-    layout.byte_length
-  }
+  // 覆盖长度 = `min(rec_len, 这条记录实际的布局长度)`：`roundtrip_check` 是
+  // 「整记录重编码必须逐字节一致」的语义，直接喂 rec_len 字节切片会因为
+  // 「重编码只有实际布局那么长」而必然 mismatch @ 实际长度（实测）。与
+  // decode 的「尾字节在 copybook 之外」语义对齐 —— 只对布局覆盖的字节做
+  // 往返校验。
+  //
+  // 结论句用的是**所有记录里最小的覆盖长度**（`cover_len`，见循环）：记录
+  // 等长时它等于实际长度；万一这份数据里各条 ODO count 不同，也只会把
+  // 「至少覆盖了多少」说保守，不会把没检查的字节算进「byte-identical」。
   // 零长度布局（如只有 `01 EMPTY.`）没有任何字段，除零会以运行时栈崩溃的
   // 方式暴露。空布局意味着「没有任何数据契约」，verify 对它无事可做。
   if rec_len == 0 {
@@ -1116,7 +1293,21 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
   }
   let mut checked = 0
   let mut pos = 0
+  let mut cover_len = rec_len
   while pos < data.length() {
+    // **每条记录按自己的实际布局长度夹取覆盖区间**（第十五轮评审 C2）：
+    // ODO 上 `rec_len` 可能等于静态上界而实际只有 6 字节，此时喂 9 字节给
+    // `roundtrip_check` 会得到一个指向记录之外的 `Some(9)`。
+    let full = data[pos:pos + rec_len]
+    let record_actual = record_layout_length(layout, full)
+    let check_len = if rec_len < record_actual {
+      rec_len
+    } else {
+      record_actual
+    }
+    if check_len < cover_len {
+      cover_len = check_len
+    }
     let rec = data[pos:pos + check_len]
     match @lib.roundtrip_check(layout, rec) {
       Err(e) => {
@@ -1140,18 +1331,26 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
     checked = checked + 1
     pos = pos + rec_len
   }
-  diag(verify_conclusion(layout.byte_length, rec_len, checked))
+  // 结论句的「布局长度」用**实际覆盖长度**（`cover_len`），不是静态
+  // `byte_length`（第十五轮评审 C2）：否则 ODO 上「实际只校验了 6 字节」
+  // 会被说成「byte-identical roundtrip」，而每条记录还有 3 字节没参与。
+  diag(verify_conclusion(cover_len, rec_len, checked))
   EXIT_OK
 }
 
 ///|
 /// verify 成功时的结论文案。
 ///
-/// `rec_len` 与 `layout_len` 的关系决定「往返」的覆盖范围：`cmd_verify`
-/// 在 `rec_len > layout_len` 时只把每条记录的前 `layout_len` 字节喂给
-/// `roundtrip_check`（整记录重编码必然在布局长度处 mismatch），尾字节
-/// 根本不参与往返。结论文案必须跟着这个夹取一起改口，否则用户拿到的
-/// 是「同一行输出里先声明没检查、再宣称逐字节一致」。
+/// `layout_len` 是**实际参与往返的覆盖长度**（`cmd_verify` 的 `cover_len`
+/// = `min(rec_len, 每条记录实际的布局长度)`），不是静态 `byte_length`：
+/// ODO 上两者可以差一截（静态 9、实际 6），拿静态值写结论会把「只校验了
+/// 6 字节」说成「byte-identical roundtrip」（第十五轮评审 C2）。
+///
+/// `rec_len > layout_len` 时尾字节根本不参与往返：encode 只写 layout_len
+/// 字节/记录，所以整个文件的 `encode(decode(bytes)) == bytes` **不成立**。
+/// 结论文案必须跟着这个夹取一起改口，否则用户拿到的是「同一行输出里先声明
+/// 没检查、再宣称逐字节一致」。两个数字都写出来，调用方不会把「部分校验
+/// 通过」误读成「整个文件无损」。
 fn verify_conclusion(
   layout_len : Int32,
   rec_len : Int32,
@@ -1540,6 +1739,76 @@ fn output_path_conflict_in(
 }
 
 ///|
+/// 两个字节串是否**逐字节相同**。
+///
+/// 显式逐字节比，不依赖 `Bytes` 的相等语义；长度不同直接短路。
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i].to_int() != b[i].to_int() {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `--out` 已存在，且**内容与某个输入逐字节相同** → 极可能是同一文件的另一个
+/// 名字（8.3 短名 / 硬链接 / 符号链接）。返回 `(选项名, 该输入的路径)`。
+///
+/// 第十五轮评审 C1（丢文件级缺陷的第五次）：
+///
+///     copybook encode --copybook r.cpy --json rows.jsonl --out ROWS_F~1.JSO
+///     → encoded 1 record(s), 4 bytes      exit 0
+///
+/// `ROWS_F~1.JSO` 是 `rows.jsonl` 的 8.3 短名，Win32 上是同一个文件；而
+/// `path_identity` 只比字符串 —— 短名与长名是两个不同的串，判据必然放行。
+///
+/// **为什么在这里比内容**：把短名解析成长名要 `GetLongPathName`，判硬链接 /
+/// 符号链接要看 inode 或 `realpath`，wasm / wasm-gc / js 上都拿不到（`API.md`
+/// 早就把「不解符号链接」写成边界）。三个后端都成立的判据只有这一条：*目标
+/// 已存在、且内容和某个输入一模一样*。代价是「真要用相同内容覆盖另一个文件」
+/// 也会被拦 —— 那种覆盖没有语义，可以接受；换来的是「宁可多拦一次，不可丢
+/// 一个输入文件」这条既有取舍在三个后端上一致。
+///
+/// 空内容不算证据（两个空文件内容相同是废话），所以目标或输入为 0 字节时
+/// 不放行也不拦：交给后续流程照旧处理。
+///
+/// 成本：最多多读目标 + 两个输入各一遍；`encode` 本来就要整份读入 `--json`，
+/// 这里是同一量级，且只在写盘之前跑一次。
+fn output_content_identity_conflict(
+  out_path : String,
+  json_path : String,
+  copybook_path : String,
+) -> (String, String)? {
+  let existing = match read_binary_file(out_path) {
+    Some(b) => b
+    None => return None
+  }
+  if existing.length() == 0 {
+    return None
+  }
+  let candidates : Array[(String, String)] = [
+    ("--json", json_path),
+    ("--copybook", copybook_path),
+  ]
+  for (which, other) in candidates {
+    match read_binary_file(other) {
+      Some(b) =>
+        if b.length() > 0 && same_bytes(existing, b) {
+          return Some((which, other))
+        }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
 /// `--out` 的词法身份**无法判定**时的理由（第十四轮评审 K1）。
 ///
 /// 唯一的情形是盘符相对形式 `X:name` 且 CWD 不在 `X:` 盘上：Win32 会把它
@@ -1880,11 +2149,26 @@ fn run_cli(
   //
   // 位置判定全部交给 `help_in_key_position`，它按 `parse_options` 的取值规则
   // 走一遍，因此「值位上的 `--help`」仍是「缺值」错误（review13 锁住的判据）、
-  // 「`--` 之后」仍没有键位。未知子命令不走这里：它的错是子命令名错，
-  // `allowed_options` 为空，由下面的 unknown-subcommand 分支报。
-  if help_requested && allowed_options(sub).length() > 0 {
-    out(subcommand_usage_text(sub))
-    return EXIT_OK
+  // 「`--` 之后」仍没有键位。
+  //
+  // **帮助词出现时先判子命令是否已知**（第十五轮评审 C4）：旧条件是
+  // `help_requested && allowed_options(sub).length() > 0`，未知子命令的白名单
+  // 是空的，于是
+  //
+  //     copybook frobnicate --help  → error: unknown option '--help'   exit 2
+  //     copybook frobnicate help    → error: unknown option 'help'     exit 2
+  //
+  // ——真正的错是子命令名，报出来的却是一个根本不存在的选项。这里改成
+  // 「已知 → 打印本子命令用法；未知 → 走 unknown-subcommand 分支」，与不带
+  // 帮助词时的结论同一条。
+  if help_requested {
+    if allowed_options(sub).length() > 0 {
+      out(subcommand_usage_text(sub))
+      return EXIT_OK
+    }
+    warn("error: unknown subcommand '\{sub}'")
+    warn(usage_text())
+    return EXIT_USAGE
   }
   let opts = match parse_options(rest) {
     Ok(o) => o

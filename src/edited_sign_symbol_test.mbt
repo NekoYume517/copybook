@@ -42,7 +42,7 @@ test "S in a numeric item still works and still occupies no byte" {
   inspect(layout.find("R.B").unwrap().byte_length, content="5")
   // SIGN SEPARATE 才加一个独立符号字节
   let sep = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE.\n"),
   )
   inspect(sep.find("R.A").unwrap().byte_length, content="4")
 }

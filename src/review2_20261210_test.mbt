@@ -79,7 +79,7 @@ test "复审2: 01 之后紧跟 77（无中间组）也是独立顶层项" {
 ///|
 test "复审2: 无符号 DISPLAY 数值项写 SIGN IS SEPARATE 被解析期拒绝" {
   // 旧实现凭空加 1 个符号字节：PIC 9(3) SIGN IS SEPARATE → 4 字节。
-  let msg = r2_err("01 R.\n  05 A PIC 9(3) SIGN IS SEPARATE.\n")
+  let msg = r2_err("01 R.\n  05 A PIC 9(3) SIGN IS TRAILING SEPARATE.\n")
   assert_true(msg != "ok")
   assert_true(msg.contains("SIGN"))
 }
@@ -95,7 +95,7 @@ test "复审2: 无符号 DISPLAY 数值项写 SIGN IS LEADING 被解析期拒绝
 ///|
 test "复审2: 有符号 PIC S9(3) 写 SIGN 子句仍然合法（不误伤）" {
   let l = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE.\n"),
   )
   assert_eq(l.fields[0].byte_length, 4)
 }
@@ -105,7 +105,7 @@ test "复审2: COMP 族上无符号写 SIGN SEPARATE 仍按已声明限制忽略
   // 这条不改成报错：COMP 族的 SIGN 在表示内部，本实现已声明「照 IBM 忽略、
   // +0 字节」且有 C2 回归锁着。只收紧 DISPLAY（zoned）会凭空加字节的形态。
   let l = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC 9(2) COMP SIGN IS SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A PIC 9(2) COMP SIGN IS TRAILING SEPARATE.\n"),
   )
   assert_eq(l.fields[0].byte_length, 2)
   assert_true(!l.fields[0].pic.signed)

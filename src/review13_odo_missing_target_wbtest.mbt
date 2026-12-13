@@ -44,6 +44,7 @@ test "review13 P2: DEPENDING ON 带目标名仍然正常记录（回归）" {
   let specs = parse_copybook(
     "01  R.\n    05  CNT PIC 9(1).\n    05  A PIC X(3) OCCURS 5 TIMES DEPENDING ON CNT.\n",
   )
-  inspect(specs[0].children[1].occurs_depending_on, content="Some(CNT)")
+  // PA6（第十五轮评审）：目标名解析成唯一完整路径写回（原为裸名 `CNT`）
+  inspect(specs[0].children[1].occurs_depending_on, content="Some(R.CNT)")
   inspect(specs[0].children[1].occurs, content="5")
 }

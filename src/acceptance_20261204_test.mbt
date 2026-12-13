@@ -12,6 +12,20 @@ fn acc20261204_layout(src : String) -> RecordLayout raise ParseError {
 }
 
 ///|
+/// 「错误消息 / ok」：本轮给 `SEPARATE CHARACTER LEADING` 那条改成「必须被拒」
+/// 的断言，需要一个不抛异常的取值口。
+fn acc20261204_err(src : String) -> String {
+  try {
+    let _ = acc20261204_layout(src)
+    "ok"
+  } catch {
+    e => e.to_display()
+  } noraise {
+    _ => "ok"
+  }
+}
+
+///|
 fn acc20261204_bytes(vals : Array[Int32]) -> Bytes {
   let out : Array[Byte] = []
   for v in vals {
@@ -189,12 +203,16 @@ test "SIGN clause: SEPARATE CHARACTER is parsed and adds exactly one byte" {
   assert_eq(layout.byte_length, 4)
   assert_true(layout.find("R.F").unwrap().pic.sign_separate)
   assert_true(layout.find("R.F").unwrap().pic.sign_leading)
-  // 也接受 `SEPARATE CHARACTER LEADING`（IBM：顺序不拘）
-  let layout2 = acc20261204_layout(
-    "01 R.\n  05 F PIC S9(3) SIGN IS SEPARATE CHARACTER LEADING.\n",
+  // `SEPARATE CHARACTER LEADING`（SEPARATE 在位置词之前）在 2026-12-13 第十五轮
+  // 评审（R3）按 IBM 语法收窄为解析期错误：LEADING/TRAILING 是必需词，
+  // SEPARATE 只能跟在它们后面。锁移到
+  // `src/review15_r3_sign_separate_test.mbt`（本文件只留合法形态）。
+  assert_true(
+    acc20261204_err(
+      "01 R.\n  05 F PIC S9(3) SIGN IS SEPARATE CHARACTER LEADING.\n",
+    ) !=
+    "ok",
   )
-  assert_eq(layout2.byte_length, 4)
-  assert_true(layout2.find("R.F").unwrap().pic.sign_leading)
 }
 
 // ---------------------------------------------------------------------------

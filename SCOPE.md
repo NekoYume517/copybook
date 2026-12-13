@@ -7,7 +7,8 @@
 > **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
 > 逐字节往返（`verify` 硬锁定）。
 >
-> 版本锚点：`0.1.17`（2026-12-13 第十四轮评审）。
+> 版本锚点：`0.1.18`（2026-12-13 第十五轮评审）。`moon.mod` 的版本号与
+> `CHANGELOG.md` 由发布流程推进，本文只按能力口径记「哪一轮把哪条边界挪到哪儿」。
 
 ---
 
@@ -52,9 +53,9 @@
 | 层号 | 状态 | 说明 |
 |---|---|---|
 | `01`..`49` | ✅ | 组项与基本项；`OCCURS` 只允许 `02`..`49`（IBM IGYDS1063-E） |
-| `66`（`RENAMES`） | ✅ 解析并保留 | **不产生布局字段**：本项目按存储视图解码，`66` 的重叠视图不额外占字节 |
+| `66`（`RENAMES`） | ✅ 解析并保留 | **不产生布局字段**：本项目按存储视图解码，`66` 的重叠视图不额外占字节。**条目必须用句点收尾**（0.1.18：`66 C RENAMES G.A` 后面直接跟下一条时解析期报「条目缺少句点」并点名级别号） |
 | `77` | ✅ | stand-alone item，见上 |
-| `88`（条件名） | ✅ 解析并保留 | **不求值**（没有过程部，`SET` / 条件判断不存在）；可用 `parse_copybook_conditions` 取出 |
+| `88`（条件名） | ✅ 解析并保留 | **不求值**（没有过程部，`SET` / 条件判断不存在）；可用 `parse_copybook_conditions` 取出。取值写 `{VALUE\|VALUES} [IS\|ARE]`（三种形态等价），**完全不写 `VALUE`**（`88 F.`）解析期拒绝；`ConditionName.parent` 是紧邻前一项的**完整路径**且可以是组项（0.1.18）；**条目必须用句点收尾**（缺句点时旧实现静默吞掉下一条，记录 5 字节变 3 字节而 `encode` 照写） |
 | 其他（`78`、`50`..`65`、`88` 以外的特殊层号） | ❌ 解析期报错 | `期望级别号，得到数字 '78'（合法级别号：01..49、66、77、88）` |
 
 ### 3.2 子句
@@ -63,13 +64,15 @@
 |---|---|---|
 | `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠。**字符类（`A` / `X` / `N`）里出现 `S` / `V` / `P` 解析期拒绝**（0.1.17：`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)` 都报「S / V / P 只能出现在数值类 PICTURE 里」；旧实现静默丢弃、字段变窄、其后偏移整体前移） |
 | `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先。**numeric-edited 的 `PIC` 不接受数值 USAGE**（0.1.17：`PIC Z(3) COMP-3` 报「基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3」；编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式，旧实现静默忽略 USAGE 而报告 TYPE 列照印 `COMP-3`） |
-| `SIGN`（`LEADING` / `TRAILING` / `SEPARATE`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝 |
+| `SIGN`（`[IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出两种正确写法（`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头） |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
-| `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译。**`DEPENDING ON` 的目标名必须在整份 copybook 里真实存在**（0.1.17：`DEPENDING ON CNTT` 拼错在解析期报错并列出最接近的可用名字；旧实现 layout 按上界静默展开，decode/encode 在运行期报一类不相干的错） |
+| `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译。**`DEPENDING ON` 的目标必须存在**（0.1.17：`DEPENDING ON CNTT` 拼错在解析期报错并列出最接近的可用名字）、**且必须唯一解析、不可变址**（0.1.18，IBM《OCCURS DEPENDING ON clause》）：目标上溯路径里不能有 `OCCURS n>1` 的祖先（外层每个元素各有一份计数器，而 decode 只有一条记录级计数表），目标的声明序不能位于同一条 `01` 内「含 ODO 的项」之后（否则它自己的偏移随前一张表的实际长度浮动，`encode` 写出的字节 `decode` 读不回）；同名对象无法唯一解析时报歧义并要求写限定名 |
 | `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ❌ 解析期报错 | 索引与排序键属于过程部/表处理语义，不参与字节布局；报 `数据项 'A' 的子句里出现意料之外的 关键字 'INDEXED'` |
-| `REDEFINES` | ✅ | 必须**同层同父**（跨组/跨 `01` 报 `InvalidLayout`）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写 |
+| `REDEFINES` | ✅ | 必须**同层同父**（跨组/跨 `01` 报 `InvalidLayout`）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写。目标接受**限定名**（0.1.18：`REDEFINES R.LIM`；解析层按尾段写回 `FieldSpec.redefines`） |
+| 限定名（`R.G.A` 形式） | ✅ | `REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `66 C RENAMES R.G.A` 都接受点分名（0.1.18）。词法判据：只有**紧贴名字**的 `.`（同一行、列号连续）续接成限定名，语句终止句点仍然必须后跟空白或行尾 —— 旧实现把限定名里的 `.` 一律当终止符，报「期望数据描述项」并把列号指到名的中间 |
 | `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点；含 10..18 位整数，0.1.16 之前 >9 位被词法层误按「级别号安全上限」拒收）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局。**自由格式里行首的负数 `VALUE` 字面量合法**（0.1.17：`05 A PIC S9(3) VALUE` 换行 `-5.` → `exit 0`；`-` 后面跟空格或行尾仍是续行标记错误，报「续行符 '-' 只在固定格式的列 7 有效」） |
 | `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项上解析期报错。**重复出现解析期拒绝**（0.1.17：`JUSTIFIED RIGHT JUSTIFIED LEFT` 报「数据项 'B' 有重复的 JUSTIFIED 子句」；旧实现后者覆盖前者，右对齐字段静默变左对齐） |
+| `VALUE` / `VALUES` 写在组项上 | ❌ 解析期拒绝（0.1.18） | `05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项，不能用在组项 'G' 上」—— 组项不占存储，没有位置承载这个值，编解码路径也不会读它（与组项上的 `JUSTIFIED` / `BLANK WHEN ZERO` 同一判据） |
 | `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1）；**组项与字符项（`X`/`A`/`N`）上解析期拒绝**（0.1.16：字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受并静默不生效）。**残缺写法与重复写法解析期拒绝**（0.1.17：`BLANK.` / `BLANK WHEN.` 报「BLANK 子句不完整」，重复两次报「有重复的 BLANK WHEN ZERO 子句」；旧实现把残缺形态当成完整子句，零值落盘从 `F0 F0 F0` 变全空格） |
 | `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
 | `EXTERNAL` / `GLOBAL` | ⚠️ 接受并忽略 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标） |
@@ -86,7 +89,7 @@
 | 数值 + `USAGE COMP` / `COMP-4` / `BINARY` | **1..18** | 2 / 4 / 8 字节 | ✅ |
 | 数值 + `USAGE COMP-5` | **1..18**（宽度按位数取 2/4/8；取值按容器满量程） | 2 / 4 / 8 字节 | ✅ 满量程 |
 | 数值 + `USAGE COMP-1` / `COMP-2` | 宽度固定 4 / 8 字节，PIC 可省 | 4 / 8 字节 | ✅ |
-| 编辑型（`ZZ9.99`、`$9,999.99`、`9(5)CR`、`9(5)DB`、`B`/`0`/`/`/`*`） | 数字位 **1..31** | 按 IBM 符号表：`V`/`P`/`S` 不占位，`CR`/`DB` 各占 2 位 | ✅ 文本路径往返；`CR`/`DB` **各只能出现一次且必须在模式串最右端**，`C`+`R` / `D`+`B` 必须成对，违反时解析期拒绝（0.1.16：`PIC 9(5)CRCR` 曾被接受成 9 字节，后续字段整体后移） |
+| 编辑型（`ZZ9.99`、`$9,999.99`、`9(5)CR`、`9(5)DB`、`B`/`0`/`/`/`*`） | 数字位 **1..31** | 按 IBM 符号表：`V`/`P`/`S` 不占位，`CR`/`DB` 各占 2 位 | ✅ 文本路径往返；`CR`/`DB` **各只能出现一次且必须在模式串最右端**，`C`+`R` / `D`+`B` 必须成对，违反时解析期拒绝（0.1.16：`PIC 9(5)CRCR` 曾被接受成 9 字节，后续字段整体后移）。**位置判据补齐（0.1.18）**：`P` 必须是最左/最右的连续一段（`Z9P9` 拒）、数字位至少 1 个（`PIC $$` / `PIC V` 拒）、`,` 只能在小数点左侧（`9.99,99` 拒）、`+`/`-` 只能是一段同字符且在最左或最右端（`++-9` / `9++9` 拒）；合法浮动插入串 `$$$9.99` / `***9` / `+++9` / `---9` / `ZZZ-` 不变。**编辑型上写任何 `SIGN` 子句解析期拒绝**（0.1.18，不只是 `SEPARATE`：符号位置由模式串自身表达） |
 | 字母数字 `X(n)` | 1..（受布局 Int32 上限约束） | n 字节 | ✅ |
 | 字母 `A(n)` | 同上 | n 字节 | ✅ |
 | 国家 `N(n)` | 同上 | **2n 字节**（UTF-16BE 码元） | ✅ 代理对不截断 |
@@ -200,6 +203,11 @@
 | 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | 解析期报错（0.1.17）：字符类没有符号位、隐含小数点与缩放位；旧实现静默丢弃，字段变窄、其后偏移整体前移 |
 | `OCCURS ... DEPENDING ON` 的目标名不存在（拼错） | 解析期报错（0.1.17）：报错点名最接近的可用名字；旧实现 layout 按上界静默展开 |
 | `SIGN` on `COMP` 族 | 接受并忽略（符号在表示内部，不加字节） |
+| 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` / `SIGN SEPARATE LEADING` | 解析期报错（0.1.18）：IBM 的语法是 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`，位置词必需；`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头，缺了它字节布局无从确定 |
+| `SIGN` 写在**编辑型** PIC 上（`PIC 9(3)- SIGN IS TRAILING`） | 解析期报错（0.1.18）：编辑型的符号位置由模式串自身表达（`+` / `-` / `CR` / `DB`），独立 `SIGN` 没有落点。旧实现只拒 `SEPARATE` 一种，`LEADING` / `TRAILING` 照收后原地丢弃 |
+| `VALUE` / `VALUES` 写在**组项**上 | 解析期报错（0.1.18）：组项不占存储，没有位置承载它 |
+| `88` / `66` 条目缺句点、`88` 不写 `VALUE` | 解析期报错（0.1.18）：缺句点会被当成下一条的残留（旧实现静默吞掉整条，记录变短而 `encode` 照写）；`level-88` 必须用 `VALUE` / `VALUES` 列举取值 |
+| `DEPENDING ON` 的目标变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后）或同名无法唯一解析 | 解析期报错（0.1.18）：IBM 规定 object 不能变址；同名时要求写限定名，猜一个会让 `decode` 读错计数器 |
 | 重复字段路径（如两个同名 `01`、重复的 `OCCURS` 路径） | 布局阶段报 `duplicate field path`（数据面无法区分两个同路径值） |
 | 多个 `01` 并列拼接 | 不做：按 IBM 隐式重定义共享起点（见 2） |
 | 手工构造的 `PicClause` 超过 38 位 | decode/encode 显式报错（表示层上限，两侧对称） |
@@ -224,6 +232,7 @@
 | `RecordTooShort` / `RecordRemainder` | 数据长度不足 / 不是记录长度整数倍 | 附总长与记录长 |
 | `VariableRecordLength` | `OCCURS DEPENDING ON` 让各行不等长 | 拒绝写出自己读不回的文件 |
 | `InvalidBypass` | 旁路键（`__tail_hex` / `__filler_hex` / `__nibbles` / `__float_hex`）损坏或空洞无载体 | 不静默补 `0x40` |
+| `InvalidJson` | JSONL 行不是合法 JSON、**同一个对象里重复声明同一个键**、或单元格形态非法（数组/对象喂给标量字段） | `duplicate key 'R.B' at character 10: the same key already appears at character 2 of this JSON object …`（0.1.18；键按原文比较，嵌套对象同样查，数组里不同对象的同名键不算重复） |
 | `FieldOutOfBounds` | 手工布局与实际宽度不符（防御性） | — |
 
 ---
@@ -245,6 +254,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.18` | 2026-12-13 | 第十五轮评审（深水第二轮，18 条代码缺陷 + 文档收口）。**解析期收窄**：`SIGN` 语法按 IBM 收窄到 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`（裸 `SEPARATE` 与错序写法拒绝）；编辑型 PIC 上写任何 `SIGN` 拒绝；`88` / `66` 条目缺句点拒绝并点名级别号；`88` 不写 `VALUE` 拒绝；组项上的 `VALUE` 拒绝；编辑型 PIC 的位置判据补齐（`P` 连续段 / 至少 1 个数字位 / 逗号在小数点左侧 / `+`- 一段同字符在最左或最右端）；`DEPENDING ON` 的目标必须唯一解析且不可变址。**合法面变宽**：限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`）可用。**数据面**：`decode_record_ordered` 与 `decode_record` 同语义（重定义视图解不出即 `Null`）；浮点 `-0` 在 `render_table` / `to_display` / `Show` 上保真；`RecordLayout::find` 的查询域写成四步规则；`FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 改存唯一绝对路径（值语义变更）；`SyncSummary` 新增 `inserted_slack`、新增 `layout_sync_warning_for`，SYNC 的 `NOTE:` 按「有没有真的插入 slack」分两支；组级 `OCCURS` 里 FILLER 的 SYNC 计数按祖先前缀的展开倍数。**JSONL / 报告**：重复 JSON 键解析期拒绝；`render_jsonl` 对同一行幂等、数值类字段再渲染仍是 JSON number、ODO 重编译失败时不编造 `null` 键；编辑型 TYPE 列回放源模式串。**CLI**：`--out` 补内容同一性判据；ODO 上 `--record-length` 的警告与 `verify` 的覆盖区间改用该记录的实际布局长度；`decode` 不再用记录级错误替换文件级错误；未知子命令带 `--help` 报 `unknown subcommand` |
 | `0.1.17` | 2026-12-13 | 第十四轮评审（拒收面扩张为主，一条合法面变宽）：重复的 `JUSTIFIED` / `BLANK WHEN ZERO` 子句改为解析期拒绝；残缺的 `BLANK` / `BLANK WHEN` 不再被当成完整子句；numeric-edited `PIC` 配数值 `USAGE` 拒绝；字符类 PIC（`A`/`X`/`N`）里的 `S` / `V` / `P` 拒绝；`OCCURS ... DEPENDING ON` 的目标名必须真实存在；自由格式里行首的负数 `VALUE` 字面量改为**合法**。数据面：非零浮点字面量塌成 0 一律报错（HFP 与 IEEE 两侧）、`Decimal` 的极端 scale 落成真 denormal 或报错、无符号字段的符号半字节收敛到 10/12/14/15（B 与 D 同判据）、>38 位数字字面量的守卫只作用于定点字段。报告面：SYNC 逐行标注改按「起点前一字节是否被非视图字段覆盖」判、`affected_leaves` 按展开后的叶子出现次数计、TYPE 列宽 `max(16, …)`、非 BMP 宽字符记 2 列。CLI：`--out` 补 Win32 语法归一（尾随空格/尾随点/`\\?\`/盘符相对）、`--help` 在键位上生效、`--float-mode` 六种拼写与 `decode --format` 默认值写进文档、wasm-gc 上 Advisory 的落点按 `has_stderr || !machine_output` 订正 |
 | `0.1.16` | 2026-12-13 | 第十二轮评审（范围升降各三条）：`VALUE` 的 10..18 位整数字面量不再被误判为超长级别号；`OCCURS ... DEPENDING ON` **缺 identifier**（`DEPENDING ON.`）改为解析期报错（旧实现静默退化成定长；「目标名写错但存在与否」这一半是 0.1.17 才拒的）；序号区 5 位/右对齐与列 7 `/` 的定长文件走失败兜底；`BLANK WHEN ZERO` 在字符项上改为拒绝；`CR`/`DB` 重复或不在最右端改为拒绝；`Numeric` 的 scale 域按类别推导（`COMP-3` 到 31），编辑型跳过；JSONL 有效数字 >38 位改为拒绝该行（旧实现经 `Double` 静默舍入） |
 | `0.1.13` | 2026-12-12 | 第九轮评审（使用面）：`encode --out` 撞输入文件由「exit 0 覆盖」改为用法错误（exit 2）；`PIC X/A` 的宽度越界与 cp037 表外字符归入 `TextNotEncodable`；ODO 计数越界的偏移改报计数项自身；`layout` 长记录名标题行不再粘连；写失败文案带路径 |

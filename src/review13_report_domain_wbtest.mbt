@@ -45,7 +45,9 @@ test "review13 报告域: numeric-edited 不展开 scale，报告域必须放过
   let a = layout.find("R.A").unwrap()
   let name = pic_type_name(a.pic)
   assert_false(name.contains("out of range"))
-  assert_true(name.contains("EDITED"))
+  // 编辑型印源模式串（review15 O6：`EDITED(digits)` 分不出 `Z(1)V9(19)` 与
+  // `ZZ9.99-` 这类不同形状；`pic_text` 回放的就是源里的写法）。
+  assert_true(name.contains("Z(1)V9(19)"))
   assert_false(
     render_layout(layout).contains("outside the supported decimal domain"),
   )

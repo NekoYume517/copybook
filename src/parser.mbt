@@ -113,7 +113,9 @@ pub fn Usage::name(self : Usage) -> String {
 /// 编辑型（`ZZ,ZZ9.99`）的 `digits`/`scale` 与数字型同构：
 /// 小数点左边的数字位计 `digits`，右边计 `scale`。插入字符（`$` `,` `.`
 /// `CR` `DB` `+` `-`）不是数字位，但它们**确实占存储位置** ——
-/// 布局层算这类字段的字节数应使用 `pic_storage_len(pic_text)`。
+/// 编辑型字段的字节宽度由布局层的 `edited_storage_len` 算（去掉 `V` / `P` /
+/// `S` 后的字符数），**不能**用 `pic_storage_len`（后者回答的是「模式串
+/// 展开后有几个字符」，编辑型上会多算 `V` / `P`，见 PA9 的说明）。
 pub(all) struct PicClause {
   category : PicCategory
   digits : Int32
@@ -178,7 +180,13 @@ pub(all) struct FieldSpec {
 /// 88 条件名（不占存储空间）
 pub(all) struct ConditionName {
   name : String
-  parent : String // 所挂的基本项名字
+  /// 所挂数据项的**完整路径**（`R.G` / `R.G.A`）。
+  ///
+  /// IBM「level-88」：条件名从属于**紧邻的前一个数据描述项**，而那一项
+  /// 可以是组项。旧实现（PA3，第十五轮评审）这里只放「上一个基本项的名字」，
+  /// 于是组项后面的 88 指到别组的字段、跨 01 时指到另一条记录、第一个 88
+  /// 之前干脆是空串。现在按层级栈给出完整路径。
+  parent : String
   values : Array[String] // VALUE 列举的取值（原始字面量文本）
   line : Int32
 }
@@ -466,7 +474,21 @@ fn new_parser(toks : Array[Token]) -> ParserState {
 ///|
 fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
   let flat : Array[RawEntry] = []
-  let mut last_elementary : String = ""
+  // **88 条件名要挂到「紧邻前一项」上**，而那一项可以是**组项**（IBM
+  // 「level-88」），所以这里维护的不是「上一个基本项的名字」，而是完整的
+  // 层级路径（PA3，第十五轮评审）。
+  //
+  // 旧实现只有一个 `last_elementary: String`，且只在 `entry.pic is Some(_)`
+  // （基本项）时更新：
+  //   - 88 紧跟在**组项**后面时，parent 留在上一个基本项上（跨组，实测
+  //     `05 A PIC X(1). 05 G. 88 GF VALUE 'Y'.` 得 parent = 'A'）；
+  //   - 组项 / 01 都不重置它，跨 01 时指到另一条记录的字段；
+  //   - 第一个 88 之前没有任何基本项时仍是初始空串。
+  // 层级栈与 `flat_entry_paths` 同一套父子判据（层级号更大的项挂在前面
+  // 最近的、层级号更小的项下面），因此 01 / 同级项会自然回退。
+  let mut last_path : String = ""
+  let path_levels : Array[Int32] = []
+  let path_names : Array[String] = []
 
   while !p.at_eof() {
     // 多余的句点（空语句）直接跳过
@@ -497,7 +519,7 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
     if lvl == 66 {
       let entry = parse_renames(p, start.line)
       p.renames.push(entry)
-      skip_to_dot(p)
+      skip_to_dot(p, "66 级 RENAMES 项", entry.name)
       continue
     }
 
@@ -515,14 +537,9 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
             "88 级条件名缺少名字，得到 \{p.peek().kind.describe()}",
           )
       }
-      let values = parse_condition_values(p)
-      p.conditions.push({
-        name,
-        parent: last_elementary,
-        values,
-        line: start.line,
-      })
-      skip_to_dot(p)
+      let values = parse_condition_values(p, name, start.line, start.column)
+      p.conditions.push({ name, parent: last_path, values, line: start.line, })
+      skip_to_dot(p, "88 级条件名", name)
       continue
     }
 
@@ -556,9 +573,6 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
         "层级号 \{lvl} 的项 '\{name}' 不允许 OCCURS 子句：IBM COBOL 规定 OCCURS 不能用于 level-01 / level-77（IGYDS1063-E），表定义必须写在 02..49 层的数据项上",
       )
     }
-    if entry.pic is Some(_) {
-      last_elementary = name
-    }
     flat.push({
       level: lvl,
       name,
@@ -576,6 +590,20 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
       explicit_usage: entry.explicit_usage,
       is_synced: entry.is_synced,
     })
+    // 更新「紧邻前一项的完整路径」：77 是独立项（不进任何组的路径），
+    // 其余项按层级号维护栈 —— 与 `flat_entry_paths` 同一套判据。
+    if lvl == 77 {
+      last_path = name
+    } else {
+      while path_levels.length() > 0 &&
+            path_levels[path_levels.length() - 1] >= lvl {
+        let _ = path_levels.pop()
+        let _ = path_names.pop()
+      }
+      path_levels.push(lvl)
+      path_names.push(name)
+      last_path = join_dotted_path(path_names)
+    }
   }
 
   // **`OCCURS ... DEPENDING ON` 的目标名必须存在**（第十四轮评审 P2）。
@@ -599,10 +627,10 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
 // ============================================================================
 
 ///|
-/// **`OCCURS ... DEPENDING ON` 的目标名必须在本 copybook 里存在**
-/// （第十四轮评审 P2）。
+/// `OCCURS ... DEPENDING ON` 的目标名校验与解析（第十四轮评审 P2 /
+/// 第十五轮评审 PA6）。
 ///
-/// ## 缺陷形态（修复前实测）
+/// ## P2：目标必须存在（修复前实测）
 ///
 ///     01 R.
 ///        05 CNT PIC 9(1).
@@ -611,57 +639,168 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
 ///
 /// `CNTT` 是 `CNT` 的拼写错误。修复前 `layout` exit 0、按上界 5 展开；
 /// 而 `decode` / `encode` 走到 `layout_with_odo_counts_from_bytes`，报
-/// `invalid numeric at offset 0: OCCURS DEPENDING ON object 'R.CNTT' for
-/// 'R.ITEMS' is not present in the layout` —— 偏移 0 还是**合法字段 CNT 的
-/// 偏移**。同一份 copybook 上「layout 成功」与「目标不存在」自相矛盾。
+/// `... object 'R.CNTT' for 'R.ITEMS' is not present in the layout` ——
+/// 偏移 0 还是**合法字段 CNT 的偏移**。同一份 copybook 上「layout 成功」
+/// 与「目标不存在」自相矛盾。
 ///
-/// 根因是解析期只保证「DEPENDING ON 后面有一个名字」（`expect_ident`），
-/// 不保证「这个名字存在」。IBM「OCCURS clause / variable-length tables」：
-/// identifier-1 必须是本 copybook 里已声明的数据项（简单名，或足以唯一
-/// 确定它的限定名）。
+/// ## PA6：目标必须**不可变址**（IBM《OCCURS DEPENDING ON clause》）
 ///
-/// 判据取**显式拒绝**，并给出行列、缺失的名字、以及可用名字里最接近的
-/// 几个（拼写错误一眼可见）。layout / decode 侧的同族兜底消息保留：
-/// 手建 `FieldSpec`（公开 API）不走 parser，仍会从那里报出来。
+/// object（identifier-1）不能变址：它不能是含 `OCCURS DEPENDING ON` 的项的
+/// 下属，也不能在声明序上跟在任何长度可变的项之后。两条被实测证明会
+/// **写出 decode 读不回的字节**、或让 decode 报假错的形态：
+///
+///     05  CNT1 PIC 9(1).
+///     05  T1 OCCURS 0 TO 5 TIMES DEPENDING ON CNT1.
+///         10  A PIC X(1).
+///     05  CNT2 PIC 9(1).      <- 偏移随 T1 的实际长度浮动
+///     05  T2 OCCURS 0 TO 5 TIMES DEPENDING ON CNT2.
+///
+/// （`encode` 写出 6 字节 exit 0，`verify` / `decode` 报
+/// `field 'CNT2' out of bounds`。）以及「计数器在 `OCCURS n>1` 组之内」：
+/// 外层每个元素都有一份自己的计数器，而解码只有一条记录级的计数表。
+///
+/// ## PA6：写回**唯一的完整路径**
+///
+/// `FieldSpec.occurs_depending_on` 存解析出的绝对路径（`R.G.CNT`），而不是
+/// 调用方写的裸名 —— decode 侧要用它定位计数项。同名对象（两个组下各有一个
+/// `CNT`）无法唯一解析时，解析期报歧义并要求调用方写限定名；否则 decode
+/// 只能挑一个，挑错就是静默读错元素数。
+///
+/// layout / decode 侧的同族兜底消息保留：手建 `FieldSpec`（公开 API）不走
+/// parser，仍会从那里报出来。
 fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
-  let mut saw_odo = false
+  let mut saw_ref = false
   for e in flat {
-    if e.occurs_depending_on is Some(_) {
-      saw_odo = true
+    if e.occurs_depending_on is Some(_) || e.redefines is Some(_) {
+      saw_ref = true
     }
   }
-  if !saw_odo {
+  if !saw_ref {
     return
   }
-  let paths = flat_entry_paths(flat)
+  let (paths, parents, roots) = flat_entry_facts(flat)
   let names : Array[String] = []
   for e in flat {
     names.push(e.name)
   }
-  for e in flat {
+  for k = 0; k < flat.length(); k = k + 1 {
+    let e = flat[k]
+    // ---- REDEFINES 的限定名（PA4）----
+    match e.redefines {
+      Some(target_text) =>
+        if target_text.contains(".") {
+          match
+            resolve_name_ref(
+              paths,
+              parents,
+              k,
+              target_text,
+              e.name,
+              e.line,
+              e.col,
+              "REDEFINES",
+            ) {
+            Some(idx) => {
+              if parents[idx] != parents[k] {
+                raise SyntaxError(
+                  e.line,
+                  e.col,
+                  "项 '\{e.name}' 的 REDEFINES 目标 '\{target_text}'（= '\{paths[idx]}'）不是同级兄弟：COBOL 的 REDEFINES 是把**紧邻前项**的存储重新描述一遍，目标必须与本项同一个父项、同一层；跨 01 与跨组重定义不成立",
+                )
+              }
+              // 布局层按「同一父项 + 名字」解析目标，所以限定前缀只用于
+              // 消歧，写回的是尾段（`R.G.A` -> `A`）。
+              flat[k] = {
+                ..flat[k],
+                redefines: Some(last_name_segment(paths[idx])),
+              }
+            }
+            None =>
+              raise SyntaxError(
+                e.line,
+                e.col,
+                "项 '\{e.name}' 的 REDEFINES 目标 '\{target_text}' 在整份 copybook 里不存在：限定名必须精确指向一个已声明的数据项。最接近的可用名字：\{pick_nearest_names(last_name_segment(target_text.to_upper()), names, 3)}",
+              )
+          }
+        }
+      None => ()
+    }
+    // ---- OCCURS ... DEPENDING ON（P2 + PA6）----
     match e.occurs_depending_on {
       Some(target_text) => {
         let target = target_text.to_upper()
-        // 限定名（`R.G.CNT`）只按最后一段与完整路径比对：本实现的词法层
-        // 目前还不产出带点的目标名，但判据按 IBM 的口径放宽 —— 名字存在
-        // 就算数，不给未来留一个「合法的限定名被误拒」的地雷。
-        let last = last_name_segment(target)
-        let mut found = false
-        for j = 0; j < flat.length(); j = j + 1 {
-          if flat[j].name == target ||
-            flat[j].name == last ||
-            paths[j] == target {
-            found = true
-          }
+        let idx = match
+          resolve_name_ref(
+            paths,
+            parents,
+            k,
+            target,
+            e.name,
+            e.line,
+            e.col,
+            "OCCURS ... DEPENDING ON",
+          ) {
+          Some(i) => i
+          None =>
+            raise SyntaxError(
+              e.line,
+              e.col,
+              "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 在整份 copybook 里不存在（找不到同名数据项）：DEPENDING ON 必须指向本 copybook 里已声明的另一个数据项（简单名或限定名均可），否则变长表的元素个数无从确定 —— layout 会按上界静默展开，而 decode / encode 在运行期找不到这个计数项。最接近的可用名字：\{pick_nearest_names(last_name_segment(target), names, 3)}",
+            )
         }
-        if !found {
-          let near = pick_nearest_names(last, names, 3)
+        // (a0) **必须落在本记录内**：level-77 是 stand-alone 项，它的字节既
+        // 不被 decode 读、也不被 encode 写（`layout` 的 77 NOTE 自己就这么写），
+        // 所以「计数从每条记录里的运行期对象值重算」对它是空话 —— 而
+        // `RecordLayout::find` 恰好在 `all_fields` 里能命中 77 项，于是
+        // `record_length_for_data` 会拿偏移 0 上那个其实是表首元素的字节当
+        // 计数（实测 `77 CNT` + ODO 表：`decode` 报 record 1 too short、
+        // `verify` 报 decode 成功但 encode 失败，两个入口对同一件事给互斥
+        // 结论；第十五轮复核 F2）。
+        if flat[roots[idx]].level != 1 {
           raise SyntaxError(
             e.line,
             e.col,
-            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 在整份 copybook 里不存在（找不到同名数据项）：DEPENDING ON 必须指向本 copybook 里已声明的另一个数据项（简单名或限定名均可），否则变长表的元素个数无从确定 —— layout 会按上界静默展开，而 decode / encode 在运行期找不到这个计数项。最接近的可用名字：\{near}",
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）是 level-77 stand-alone 项：77 级项不属于任何 01 记录，它的字节既不被 decode 读也不被 encode 写，元素个数也就无从从记录里得到。请把这个计数器放进记录（例如移到 01 之下、变长表之前）",
           )
         }
+        // (a) **不能是变址项**：上溯路径里不能有 OCCURS n>1 的祖先。
+        let mut anc = parents[idx]
+        let mut bad_anc = -1
+        while anc >= 0 {
+          if flat[anc].occurs > 1 {
+            bad_anc = anc
+          }
+          anc = parents[anc]
+        }
+        if bad_anc >= 0 {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 位于组项 '\{paths[bad_anc]}' 之内，而该组声明了 OCCURS \{flat[bad_anc].occurs} TIMES：IBM 规定 DEPENDING ON 的对象不能变址 —— object 不能位于任何 OCCURS n>1（含 `0 TO n`）的组之内，因为外层每个元素都有一份自己的计数器，而解码只有一条记录级的计数表，元素个数无从确定",
+          )
+        }
+        // (b) **不能跟在含 ODO 的项之后**：**同一条记录**里声明序上有更早的
+        // ODO 项即拒绝。跨 01 不算 —— 多个 01 按 IBM 的隐式重定义共享同一
+        // 存储起点（长度取 max），前一条记录的表长不会挪动这条记录的字段。
+        let mut j = 0
+        let mut bad_odo = -1
+        while j < idx {
+          if roots[j] == roots[idx] &&
+            flat[j].occurs_depending_on is Some(_) &&
+            bad_odo < 0 {
+            bad_odo = j
+          }
+          j = j + 1
+        }
+        if bad_odo >= 0 {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 在声明序上位于含 OCCURS DEPENDING ON 的项 '\{flat[bad_odo].name}' 之后：IBM 规定 DEPENDING ON 的对象不能变址 —— object 不能跟在任何长度可变的项之后，否则它自己的偏移会随前一张表的实际长度浮动，encode 写出的字节 decode 读不回（实测报 field '...' out of bounds）",
+          )
+        }
+        // 写回唯一的完整路径（decode 侧据此定位计数项）。
+        flat[k] = { ..flat[k], occurs_depending_on: Some(paths[idx]), }
       }
       None => ()
     }
@@ -669,33 +808,148 @@ fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
 }
 
 ///|
-/// 扁平表里每一项的完整路径（`R.G.CNT` 形态），供 DEPENDING ON 的限定名
-/// 比对使用。
+/// 把名字引用（简单名 / 全限定名 / 部分限定名）解析成扁平表下标。
+///
+/// 返回 `None` 表示「一个都对不上」（由调用方给出带上下文的「不存在」
+/// 诊断）；对不上多个则是**歧义**，在这里直接报错并要求写限定名。
+///
+/// ## 简单名按**最近的限定作用域**解析（COBOL 的限定名规则）
+///
+/// 不能一上来就按最后一段做全局匹配：多记录 copybook（`01 R1.` / `01 R2.`
+/// 各带一张 ODO 表和一个计数项 `CNT`）是真实世界最常见的形态，全局匹配会
+/// 给每个 `DEPENDING ON CNT` 找到两个候选、报出**假歧义**。COBOL 的规则是
+/// 「简单名指最近的、包含它的限定作用域里的那个」：先看本组，再逐级向外，
+/// 只有真的找不到才回落到全局匹配（此时同名多个才是真歧义）。
+fn resolve_name_ref(
+  paths : Array[String],
+  parents : Array[Int32],
+  site : Int32,
+  raw : String,
+  site_name : String,
+  site_line : Int32,
+  site_col : Int32,
+  clause : String,
+) -> Int32? raise ParseError {
+  let target = raw.to_upper()
+  let dotted = target.contains(".")
+  let matches : Array[Int32] = []
+  if dotted {
+    // 全限定（`R.G.CNT`）优先；否则按后缀（`G.CNT`）容忍部分限定。
+    for j = 0; j < paths.length(); j = j + 1 {
+      if paths[j] == target {
+        matches.push(j)
+      }
+    }
+    if matches.length() == 0 {
+      let suffix = "." + target
+      for j = 0; j < paths.length(); j = j + 1 {
+        if paths[j].has_suffix(suffix) {
+          matches.push(j)
+        }
+      }
+    }
+  } else {
+    // 1) 最近的限定作用域：`<本组路径>.<名字>`，逐级向外。
+    let mut scope = parents[site]
+    let mut hit = -1
+    while scope >= 0 && hit < 0 {
+      let wanted = paths[scope] + "." + target
+      let mut j = 0
+      while j < paths.length() && hit < 0 {
+        if paths[j] == wanted {
+          hit = j
+        }
+        j = j + 1
+      }
+      scope = parents[scope]
+    }
+    // 2) 顶层（无父项）的同名项。
+    if hit < 0 {
+      let mut j = 0
+      while j < paths.length() && hit < 0 {
+        if paths[j] == target {
+          hit = j
+        }
+        j = j + 1
+      }
+    }
+    if hit >= 0 {
+      return Some(hit)
+    }
+    // 3) 全局按最后一段：只有唯一命中才接受，多个即真歧义。
+    for j = 0; j < paths.length(); j = j + 1 {
+      if last_name_segment(paths[j]) == target {
+        matches.push(j)
+      }
+    }
+  }
+  if matches.length() == 0 {
+    return None
+  }
+  if matches.length() > 1 {
+    let shown : Array[String] = []
+    for m in matches {
+      shown.push(paths[m])
+    }
+    raise SyntaxError(
+      site_line,
+      site_col,
+      "项 '\{site_name}' 的 \{clause} 目标 '\{target}' 在 copybook 里有 \{matches.length()} 个同名数据项（\{joined_names(shown, 8)}）：无法唯一确定它指的是哪一个，请写限定名（如 \{shown[0]}）—— 猜一个会让 decode 读错计数器，元素个数随之全错",
+    )
+  }
+  Some(matches[0])
+}
+
+///|
+/// 扁平表里每一项的完整路径（`R.G.CNT` 形态）、**父项下标**（-1 = 顶层）与
+/// **所属顶层项下标**（所属 01 / 77）。
 ///
 /// 与 `build_children` 同一套父子判据：层级号更大的项挂到前面最近的、
-/// 层级号更小的项下面。`77` 是独立项（stand-alone item），不进任何组的
-/// 路径，也不当任何组的父。
-fn flat_entry_paths(flat : Array[RawEntry]) -> Array[String] {
+/// 层级号更小的项下面。`77` 是独立项（stand-alone item），路径就是它自己、
+/// 父项为 -1，也不当任何组的父。
+///
+/// 父项下标供 PA6 的「目标不能是变址项」判据上溯用（`OCCURS n>1` 的祖先）；
+/// 顶层项下标把判据**限定在同一条记录里** —— `01 R1.` 与 `01 R2.` 各自带一张
+/// ODO 表时，R1 的表长不会挪动 R2 里任何字段（多个 01 按 IBM 的隐式重定义
+/// 共享同一存储起点、长度取 max），把跨 01 的 ODO 也算进「声明序之前」
+/// 就会误拒合法的多记录 copybook。
+fn flat_entry_facts(
+  flat : Array[RawEntry],
+) -> (Array[String], Array[Int32], Array[Int32]) {
   let out : Array[String] = []
+  let parents : Array[Int32] = []
+  let roots : Array[Int32] = []
   let levels : Array[Int32] = []
+  let idxs : Array[Int32] = []
   let names : Array[String] = []
-  for e in flat {
+  for i = 0; i < flat.length(); i = i + 1 {
+    let e = flat[i]
+    let standalone = e.level == 77
     while levels.length() > 0 && levels[levels.length() - 1] >= e.level {
       let _ = levels.pop()
+      let _ = idxs.pop()
       let _ = names.pop()
     }
     let parts : Array[String] = []
-    for n in names {
-      parts.push(n)
+    if !standalone {
+      for n in names {
+        parts.push(n)
+      }
     }
     parts.push(e.name)
     out.push(join_dotted_path(parts))
-    if e.level != 77 {
+    if standalone {
+      parents.push(-1)
+      roots.push(i)
+    } else {
+      parents.push(if idxs.length() > 0 { idxs[idxs.length() - 1] } else { -1 })
+      roots.push(if idxs.length() > 0 { idxs[0] } else { i })
       levels.push(e.level)
+      idxs.push(i)
       names.push(e.name)
     }
   }
-  out
+  (out, parents, roots)
 }
 
 ///|
@@ -725,6 +979,25 @@ fn last_name_segment(s : String) -> String {
     }
   }
   chars_sub(cs, start, cs.length())
+}
+
+///|
+/// 把前 k 个名字用 `、` 连成一句（歧义诊断里列出候选路径用）。
+///
+/// 与 `pick_nearest_names` 的区别：这里**保持原顺序**（声明序），不按编辑
+/// 距离重排 —— 同名候选之间没有「更接近」可言，声明序才是用户能对照的。
+fn joined_names(names : Array[String], k : Int32) -> String {
+  let mut s = ""
+  let mut i = 0
+  while i < names.length() && i < k {
+    if i == 0 {
+      s = names[i]
+    } else {
+      s = s + "、" + names[i]
+    }
+    i = i + 1
+  }
+  s
 }
 
 ///|
@@ -1232,6 +1505,8 @@ fn parse_entry_clauses(
   let mut occurs_line = 0
   let mut redefines_line = 0
   let mut value_line = 0
+  // VALUE 子句的列号（PA5）：组项上的 VALUE 要报出真列号，不写 1。
+  let mut value_col = 0
   // 本项**自己写了** SIGN 子句（CB-B6）：组级 SIGN 只在叶子未声明时继承。
   // 必须独立记标志 —— `sign_leading = false`（TRAILING）与「没写」同值。
   let mut sign_declared = false
@@ -1325,16 +1600,29 @@ fn parse_entry_clauses(
       _ => ()
     }
 
-    // ---- SIGN [IS] [LEADING|TRAILING] [SEPARATE] ----
+    // ---- SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]] ----
     //
-    // **顺序自由**（CB-32）：IBM Enterprise COBOL 的 SIGN 子句语法是
-    // `SIGN [IS] [LEADING|TRAILING] [SEPARATE]`，文档同时写明
-    // 「LEADING/TRAILING 与 SEPARATE 的先后不拘」（GnuCOBOL、Micro Focus
-    // 同样接受），实际主机侧的 copybook 里 `SIGN IS SEPARATE LEADING` 与
-    // `SIGN IS LEADING SEPARATE` 两种写法都在流通。旧实现只吃「位置动词
-    // 在前」一种，`SEPARATE LEADING` 会被下一轮子句扫描当成意料之外的
-    // 关键字 —— 一份完全合法的 copybook 直接解析失败（误报）。
-    // 两个子句各自最多出现一次，剩下的 `SEPARATE` 仍由下面的独立分支接住。
+    // **语法按 IBM 收窄**（2026-12-13 第十五轮评审，R3）。IBM「SIGN
+    // clause」的语法是
+    //
+    //     SIGN [IS] {LEADING | TRAILING} [SEPARATE [CHARACTER]]
+    //
+    // `LEADING` / `TRAILING` 是**必需词**：`SEPARATE` 只说明符号独占一个
+    // 字节，不说明它在哪一头。旧实现接受裸 `SIGN SEPARATE` 并悄悄按
+    // TRAILING 处理（+1 字节、`sign_leading = false`），同时把
+    // `SIGN IS SEPARATE LEADING` 当成「意料之外的关键字」拒掉 —— 同一子句
+    // 族一处放松一处收紧，两边都没有依据（accepted-invalid，REVIEW 里记着
+    // 的那条）。现在三种不合法形态一律在解析期点名：
+    //
+    //   - `SIGN SEPARATE` / `SIGN IS SEPARATE`（没写位置词）→ 缺 LEADING/
+    //     TRAILING，文案给两种正确写法；
+    //   - `SIGN SEPARATE LEADING` / `SIGN IS SEPARATE TRAILING`（词序）→
+    //     词序错误，文案给 `SIGN IS LEADING SEPARATE` 这条规范形态；
+    //   - 裸 `SEPARATE`（连 SIGN 关键字都不写，见下面那个分支）。
+    //
+    // 收窄的只有「没写 LEADING/TRAILING」这一类；四种规范写法
+    // （`LEADING` / `TRAILING` / `LEADING SEPARATE` /
+    // `TRAILING SEPARATE [CHARACTER]`）与组级继承一个字都不动。
     if p.at_keyword("SIGN") {
       if sign_declared {
         reject_duplicate_clause(name, "SIGN", tok.line, tok.column, sign_line)
@@ -1349,22 +1637,26 @@ fn parse_entry_clauses(
       sign_declared = true
       let mut saw_where = false
       let mut saw_separate = false
-      // `SEPARATE CHARACTER` 是 IBM 的规范写法（「SIGN clause」：
-      // `SIGN [IS] [LEADING|TRAILING] [SEPARATE CHARACTER]`，且文档明确
-      // 「LEADING/TRAILING 与 SEPARATE 的先后不拘」）。旧实现只吃
-      // LEADING/TRAILING/SEPARATE 三个词，把后面的 CHARACTER 当成下一轮
-      // 子句扫描里的意外标识符 —— 一份完全合法的 copybook 直接解析失败。
-      // CHARACTER 只是 SEPARATE 的语法后缀，不影响布局（+1 字节仍由
-      // sign_separate 表达）。
+      // `SEPARATE CHARACTER` 是 IBM 的规范写法。CHARACTER 只是 SEPARATE
+      // 的语法后缀，不影响布局（+1 字节仍由 sign_separate 表达）。
       let mut saw_character = false
+      // `SEPARATE` 先出现、位置词后出现 = **词序错误**（不是「缺位置词」）：
+      // 两种错的修法不同，文案必须分开，所以单独记一个标志。
+      let mut where_after_separate = false
       let mut keep_going = true
       while keep_going {
         if !saw_where && p.eat_keyword("LEADING") {
           sign_leading = true
           saw_where = true
+          if saw_separate {
+            where_after_separate = true
+          }
         } else if !saw_where && p.eat_keyword("TRAILING") {
           sign_leading = false
           saw_where = true
+          if saw_separate {
+            where_after_separate = true
+          }
         } else if !saw_separate && p.eat_keyword("SEPARATE") {
           sign_separate = true
           saw_separate = true
@@ -1374,20 +1666,41 @@ fn parse_entry_clauses(
           keep_going = false
         }
       }
+      if where_after_separate {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "'SEPARATE' 写在 LEADING/TRAILING 之前：SIGN 子句的词序是 SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]，SEPARATE 只能跟在位置词后面。正确写法是 SIGN IS LEADING SEPARATE（符号字节在数字之前）或 SIGN IS TRAILING SEPARATE（符号字节在数字之后）",
+        )
+      }
+      if saw_separate && !saw_where {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]，LEADING/TRAILING 是必需词（SEPARATE 只说明符号独占一个字节、不说明它在哪一头）。请写成 SIGN IS LEADING SEPARATE（符号字节在数字之前）或 SIGN IS TRAILING SEPARATE（符号字节在数字之后）",
+        )
+      }
       continue
     }
-    // 单独的 SEPARATE（SIGN IS 被省略的写法）
+    // **裸 `SEPARATE`（连 SIGN 关键字都不写）不再接受**（R3）：IBM 的 SIGN
+    // 子句必须写 SIGN 关键字，而位置词是必需词 —— 只写 SEPARATE 既没有
+    // 关键字、也没有位置，旧实现给它一个隐式 TRAILING 符号字节，属于
+    // 「凭空发明存储」。与上面同一句文案（同一个违例、同一句修法）。
     if p.at_keyword("SEPARATE") {
+      // 已经写过一份完整的 SIGN（LEADING/TRAILING [+ SEPARATE]）时，第二个
+      // SEPARATE 是**重复子句**而不是「缺位置词」：`SIGN LEADING SEPARATE
+      // CHARACTER SEPARATE` 第 13 列就写着 LEADING，报「请补 LEADING」并给出
+      // 用户已经写过的写法，是把一句正确的诊断换成错的（第十五轮复核 F6；
+      // 同族 JUSTIFIED / BLANK WHEN ZERO 走的就是 reject_duplicate_clause）。
+      let sep = p.peek()
       if sign_declared {
-        reject_duplicate_clause(name, "SIGN", tok.line, tok.column, sign_line)
+        reject_duplicate_clause(name, "SIGN", sep.line, sep.column, tok.line)
       }
-      sign_line = tok.line
-      let _ = p.advance()
-      sign_declared = true
-      sign_separate = true
-      // `SEPARATE CHARACTER` 同样合法（SIGN IS 省略时的规范写法）。
-      let _ = p.eat_word("CHARACTER")
-      continue
+      raise SyntaxError(
+        tok.line,
+        tok.column,
+        "SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]，LEADING/TRAILING 是必需词（SEPARATE 只说明符号独占一个字节、不说明它在哪一头）。请写成 SIGN IS LEADING SEPARATE（符号字节在数字之前）或 SIGN IS TRAILING SEPARATE（符号字节在数字之后）",
+      )
     }
 
     // ---- REDEFINES ----
@@ -1440,6 +1753,25 @@ fn parse_entry_clauses(
         occurs_min = first
         occurs = upper
         saw_to = true
+        // **`OCCURS n TO m TIMES` 不写 `DEPENDING ON` 时按「定长上界」
+        // 接受**（2026-12-13 第十五轮评审，R4 —— 维持接受，把口径写在这里
+        // 免得下一轮又当缺陷重开）。
+        //
+        // 两种读法都真实存在：
+        //   - IBM「OCCURS clause」的**变长表格**语法里 `TO integer-2` 与
+        //     `DEPENDING ON` 成对出现（`OCCURS integer-1 TO integer-2 TIMES
+        //     DEPENDING ON x`）：只写 `TO` 在 IBM 的语法图上没有位置；
+        //   - GnuCOBOL / Micro Focus 的**定长上界**读法：没有 ODO 对象，
+        //     表按 `integer-2` 个元素分配存储。
+        //
+        // 取舍：主机侧流通的 copybook 里两种写法都有，而这类输入携带的信息
+        // 就是「最多 m 个元素」—— 按上界展开既不丢字节、也不会读错偏移
+        // （真正的变长表只要写了 `DEPENDING ON` 就走运行期重算，
+        // `compile_layout_with_counts`），而且结果**可见**：`layout` 报告的
+        // LENGTH / OFFSET / OCCURS 就是这个上界布局，不存在「静默按错的
+        // 元素数读」。拒绝它只会把一份能正确读的数据挡在门外，所以维持
+        // 接受。判据锁在 `src/review15_r4_occurs_to_upper_bound_test.mbt`
+        // （上界展开 + 无运行期重算 + 短记录照旧被拒）。
       }
       let _ = p.eat_keyword("TIMES")
       if p.at_keyword("DEPENDING") {
@@ -1490,6 +1822,7 @@ fn parse_entry_clauses(
         None => ()
       }
       value_line = tok.line
+      value_col = tok.column
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       value_literal = Some(parse_value_literal(p))
@@ -1641,11 +1974,23 @@ fn parse_entry_clauses(
       // 同形）。组项上的 JUSTIFIED 早已被拒绝，这里把判据补齐到叶项。
       match pc.category {
         Edited => {
-          if sign_separate {
+          // **判据从 `sign_separate` 扩成「写了 SIGN 子句」即拒**（PA7，
+          // 第十五轮评审）。旧实现只拒 `SIGN ... SEPARATE`，`SIGN IS
+          // LEADING` / `SIGN IS TRAILING` 照收后原地丢弃：`05 A PIC 9(3)-
+          // SIGN IS TRAILING.` 的 exit 0、宽度 4、**落盘与不写 SIGN 逐字节
+          // 相同** —— copybook 声明了一个编码器完全不理会、也不告诉调用者
+          // 的属性，而 `verify` 因两侧用同一份被忽略的布局仍报 byte-identical。
+          // SCOPE.md 与 docs/implementation.md 两处文档都写「编辑型上写 SIGN
+          // 解析期拒绝」，实现只做到了一半。
+          //
+          // 编辑型的符号位置**完全由模式串自身表达**（`+` / `-` 浮动插入、
+          // `CR` / `DB` 后缀），独立的 SIGN [IS] {LEADING|TRAILING|SEPARATE}
+          // 在模式串里没有任何落点 —— 既不能加字节，也不能改对齐。
+          if sign_declared {
             raise SyntaxError(
               pic_line,
               pic_col,
-              "编辑型 PIC '\{pc.pic_text}' 不允许 SIGN ... SEPARATE：edited item 的符号位置由模式串自身表达（+ / - / CR / DB / S），不能再叠加独立的符号字节（IBM 规则）",
+              "编辑型 PIC '\{pc.pic_text}' 不允许 SIGN 子句：edited item 的符号位置由模式串自身表达（+ / - 浮动插入符号、CR / DB 后缀），独立的 SIGN [IS] {LEADING | TRAILING | SEPARATE} 在模式串里没有落点 —— 加了不会多一个字节、也不会改变符号处理，声明会被静默忽略。请把符号写进 PIC（如 `PIC 9(3)-` 或 `PIC 9(3)CR`），或去掉 SIGN 子句（IBM 规则）",
             )
           }
           if is_justified_right {
@@ -1824,6 +2169,22 @@ fn parse_entry_clauses(
         "BLANK WHEN ZERO 只能用于基本数值项（numeric / numeric-edited），不能用在组项 '\{name}' 上（IBM 规则）",
       )
     }
+    // **VALUE 同样是基本项专属子句**（PA5，第十五轮评审）：旧实现照收后
+    // 原地留在 `FieldSpec.value_literal` 上，而编码 / 解码路径从不读组项的
+    // value_literal —— 用户以为组有了默认值，实际一个字节都不受它影响
+    // （`05 G VALUE 'ABC'.` + 子项实测 exit 0、value_literal = Some(...)）。
+    // 与同一分支的 JUSTIFIED / BLANK WHEN ZERO 同口径、同风格：
+    // IBM「VALUE clause」只允许 VALUE 用于基本项（level-88 的条件值走
+    // `parse_condition_values`，不经过这里）。
+    match value_literal {
+      Some(_) =>
+        raise SyntaxError(
+          value_line,
+          value_col,
+          "VALUE 只能用于基本项，不能用在组项 '\{name}' 上（IBM 规则）：组项不占存储 —— 它的字节完全由子项决定，没有位置承载这个值，编码 / 解码路径也不会读它。要给出默认值请写到具体的基本项上（如 `10 A PIC X(3) VALUE 'ABC'.`）",
+        )
+      None => ()
+    }
   }
   let group_usage = match pic {
     Some(_) => None
@@ -1864,10 +2225,29 @@ fn parse_entry_clauses(
 }
 
 ///|
-/// 期待一个标识符（字段名）
+/// 期待一个标识符（字段名），支持**点分限定名**（`R.G.CNT`）。
+///
+/// ## 名字里的点 vs 终止句点（PA4，第十五轮评审）
+///
+/// 词法层把 `.` 一律发成 `Dot`（语句终止符），于是旧实现只吃掉 `R` 就返回，
+/// `parse_entry_clauses` 的循环看到 `Dot` 便以为本项结束（顺手把句点吃掉），
+/// 回到 `parse_program` 时下一个 token 是 `G`：
+///
+///     05  ARR PIC X(2) OCCURS 0 TO 3 TIMES DEPENDING ON R.G.CNT.
+///       -> 4:57: 期望数据描述项（以级别号开头），得到 标识符 'G'
+///
+/// 报的位置落在 `G` 上，与真实原因（限定名里的点被当成句点）无关。
+///
+/// COBOL 的语句终止句点**后面必须是空白或行尾**，所以「紧贴着前一个名字的
+/// 点」按定义是限定名的分隔符。判据就用这条：`Dot` 与紧随其后的名字段
+/// 同一行、且列号连续（`R.G` 里 `G` 的列 = 点的列 + 1）才续接成
+/// `R.G.CNT`；`... 'Y'.` 后面跟行尾 / 空格，永远不会被误续接。
+///
+/// 不做「限定名拆成多段再回头核对」的额外工作：写回的值由调用方决定
+/// （`occurs_depending_on` 存解析后的绝对路径，`redefines` 存兄弟名）。
 fn expect_ident(p : ParserState, what : String) -> String raise ParseError {
   let t = p.peek()
-  match p.ident_here() {
+  let first = match p.ident_here() {
     Some(s) => {
       let _ = p.advance()
       s
@@ -1878,6 +2258,39 @@ fn expect_ident(p : ParserState, what : String) -> String raise ParseError {
         t.column,
         "\{what}，得到 \{t.kind.describe()}",
       )
+  }
+  let mut name = first
+  while true {
+    let dot = p.peek()
+    let is_dot = match dot.kind {
+      Dot => true
+      _ => false
+    }
+    if !is_dot || p.pos + 1 >= p.toks.length() {
+      break
+    }
+    let next = p.toks[p.pos + 1]
+    // 限定名的点必须**紧贴**下一个名字段：同一行 + 列号连续
+    if next.line != dot.line || next.column != dot.column + 1 {
+      break
+    }
+    let seg = match name_of_token(next.kind) {
+      Some(s) => s
+      None => break
+    }
+    p.pos = p.pos + 2
+    name = name + "." + seg
+  }
+  name
+}
+
+///|
+/// token 能否充当名字（标识符 / FILLER），限定名的续接段用它判定。
+fn name_of_token(k : TokenKind) -> String? {
+  match k {
+    Identifier(s) => Some(s)
+    Keyword(w) => if w == "FILLER" { Some("FILLER") } else { None }
+    _ => None
   }
 }
 
@@ -2005,13 +2418,64 @@ fn parse_value_literal(p : ParserState) -> String raise ParseError {
 }
 
 ///|
-/// 解析 88 条件名的 VALUE 列表（可多个，空格或逗号分隔）
-fn parse_condition_values(p : ParserState) -> Array[String] raise ParseError {
+/// 解析 88 条件名的 VALUE 列表（可多个，空格或逗号分隔）。
+///
+/// ## `{VALUE | VALUES} [IS | ARE]` 归一（PA2，第十五轮评审）
+///
+/// 旧实现把三个前缀词按**固定顺序**贪吃：
+///
+///     eat_keyword("VALUE") → eat_keyword("IS") → eat_keyword("VALUES")
+///
+/// `VALUES` 不在第一位就吃不到 `IS`/`ARE`；而 `ARE` 不在词法层的关键字表里，
+/// 是一个普通标识符，落进取值循环的 `_ => break` —— 整个 `'Y' 'N'` 被
+/// `skip_to_dot` 扫进垃圾桶，`values = []`、exit 0、零诊断：
+///
+///     88  F  VALUES ARE 'Y' 'N'.     -> values = []   （应为 2 个）
+///     88  F  VALUES IS  'Y' 'N'.     -> 同上
+///
+/// IBM 的语法是 `VALUE [IS|ARE] | VALUES [IS|ARE]`，IS 与 ARE 同义、顺序
+/// 固定为「VALUE(S) 在前」但实现允许任意顺序（两种前缀都认）。
+///
+/// ## 至少一个取值（PA2）
+///
+/// IBM「level-88」：条件名必须列举至少一个取值。旧实现对 `88 F.`（连 VALUE
+/// 都不写）与 `88 F VALUE.`（VALUE 后零字面量）都给出 0 值 + exit 0 ——
+/// 条件名存在、却什么也不代表。这里两条都在解析期报错。
+fn parse_condition_values(
+  p : ParserState,
+  cond_name : String,
+  line : Int32,
+  column : Int32,
+) -> Array[String] raise ParseError {
   let out : Array[String] = []
-  let _ = p.eat_keyword("VALUE")
-  let _ = p.eat_keyword("IS")
-  let _ = p.eat_keyword("VALUES")
+  // 前缀：`VALUE`/`VALUES` 任选其一（必需），`IS`/`ARE` 任选其一（可省）。
+  let mut saw_value_word = false
+  let mut saw_is_are = false
+  let mut scanning = true
+  while scanning {
+    if (p.at_keyword("VALUE") || p.at_keyword("VALUES")) && !saw_value_word {
+      let _ = p.advance()
+      saw_value_word = true
+    } else if (p.at_keyword("IS") || p.at_word("ARE")) && !saw_is_are {
+      let _ = p.advance()
+      saw_is_are = true
+    } else {
+      scanning = false
+    }
+  }
+  if !saw_value_word {
+    raise SyntaxError(
+      line,
+      column,
+      "88 级条件名 '\{cond_name}' 缺少 VALUE 子句：IBM 规定 level-88 必须用 VALUE / VALUES 列举至少一个取值（`88 \{cond_name} VALUE 'Y'.`），否则这个条件名什么也不代表",
+    )
+  }
   while !p.at_eof() && !p.at_dot() {
+    // **下一个数据描述项已经开始了**（PA1）：上一句缺句点。不在这里消费它，
+    // 交给 `skip_to_dot` 统一报「条目缺少句点」。
+    if looks_like_entry_start(p) {
+      break
+    }
     if p.at_keyword("VALUE") || p.at_keyword("VALUES") {
       let _ = p.advance()
       continue
@@ -2024,8 +2488,9 @@ fn parse_condition_values(p : ParserState) -> Array[String] raise ParseError {
     }
     let t = p.peek()
     match t.kind {
-      Number(_) | Level(_) | StringLiteral(_) =>
-        out.push(parse_value_literal(p))
+      // **级别号不是取值**（PA1）：它只出现在语句起点，能走到这里就说明
+      // 上一句缺了句点（取值循环不替 `skip_to_dot` 兜底，交给它报错）。
+      Number(_) | StringLiteral(_) => out.push(parse_value_literal(p))
       Keyword(w) =>
         // 88 里也允许 SPACE/ZERO 之类的比喻常量
         match w {
@@ -2047,6 +2512,13 @@ fn parse_condition_values(p : ParserState) -> Array[String] raise ParseError {
         }
       _ => break
     }
+  }
+  if out.length() == 0 {
+    raise SyntaxError(
+      line,
+      column,
+      "88 级条件名 '\{cond_name}' 的 VALUE 子句没有任何取值：IBM 规定 level-88 至少列举一个取值（`88 \{cond_name} VALUE 'Y'.`；多个取值用 `'Y' 'N'` 或 `VALUES ARE 'Y' 'N'`），零取值的条件名既不匹配任何数据、也不会被编码或解码",
+    )
   }
   out
 }
@@ -2075,9 +2547,78 @@ fn parse_renames(
 }
 
 ///|
-/// 跳到下一个句点（用于 88/66 这类"整条语句可忽略"的场合）
-fn skip_to_dot(p : ParserState) -> Unit {
+/// 当前 token 是否像一个**新数据描述项的起点**（PA1，第十五轮评审）。
+///
+/// 缺句点的 66 / 88 后面，下一项的级别号**未必**是 `Level` token：词法层只在
+/// `stmt_start`（语句起点，通常是上一个句点之后）才把 1-2 位数字判成级别号。
+/// 上一句没句点 → 新一行的 `05` 落成 `Number(5)`，于是
+///
+///     05  A PIC X(2).
+///     88  FLAG VALUE 'Y'      <- 少了句点
+///     05  B PIC X(2).
+///
+/// 里的 `5` 被当成 88 的一个取值。判据因此要同时认两种形态：`Level(_)`
+/// 一定是（它只出现在语句起点）；`Number(n)` 则需要「n 是合法级别号」
+/// **且**「紧跟一个名字段」—— 两者合起来不可能是 88 的取值（取值只能是
+/// 字面量 / 比喻常量 / `THRU 字面量`），而在数据描述项里正是
+/// `级别号 名字 ...` 的固定形状。
+fn looks_like_entry_start(p : ParserState) -> Bool {
+  match p.peek().kind {
+    Level(_) => true
+    Number(n) =>
+      if !is_level_number(n) || p.pos + 1 >= p.toks.length() {
+        false
+      } else {
+        match name_of_token(p.toks[p.pos + 1].kind) {
+          Some(_) => true
+          None => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+/// 跳到下一个句点（用于 88 / 66 这类"整条语句可忽略"的场合）。
+///
+/// **遇到下一个数据描述项（级别号）就停，并报「条目缺少句点」**（PA1，
+/// 第十五轮评审）。
+///
+/// ## 缺陷形态（修复前实测）
+///
+///     01  R.
+///         05  A PIC X(2).
+///         88  FLAG VALUE 'Y'        <- 少了句点
+///         05  B PIC X(2).
+///         05  C PIC X(1).
+///
+/// `layout` exit 0、stderr 空、LENGTH **3**（正确 5），字段表里只有 `R.A` 与
+/// `R.C`：**B 整条消失**，C 的偏移从 4 挪到 2；`encode` 照写 3 字节、exit 0。
+/// 旧实现一路吃到**下一个**句点，把 B 的整条子句当成 88 的残留 —— 而同样的
+/// 缺句点写在普通数据项上是硬拒（`数据项 'B' 的子句里出现意料之外的
+/// 级别号`），只有 66 / 88 这一对走了这里。
+///
+/// 一个级别号 token 只可能出现在**语句起点**（词法层的 `stmt_start`），所以
+/// 在 66 / 88 的条目内部看到它就是「上一句没结束、下一句已经开始」。
+fn skip_to_dot(
+  p : ParserState,
+  what : String,
+  name : String,
+) -> Unit raise ParseError {
   while !p.at_eof() && !p.at_dot() {
+    if looks_like_entry_start(p) {
+      let t = p.peek()
+      let lvl_text = match t.kind {
+        Level(n) => n.to_string()
+        Number(n) => n.to_string()
+        _ => ""
+      }
+      raise SyntaxError(
+        t.line,
+        t.column,
+        "\{what} '\{name}' 的条目缺少句点：这里出现了级别号 \{lvl_text}（后面紧跟数据项名），说明上一句没有用句点收尾，而下一个数据描述项已经开始了。COBOL 用句点终止每个数据描述项（`... VALUE 'Y'.`），缺句点时后面的整条子句会被当成上一条的残留 —— 字段整条消失、其后每个字段的偏移整体前移",
+      )
+    }
     let _ = p.advance()
   }
   if p.at_dot() {
@@ -2590,6 +3131,121 @@ fn parse_edited(
         )
     }
   }
+  // ==========================================================================
+  // 位置判据（PA8，第十五轮评审）
+  // ==========================================================================
+  //
+  // 数值分支早就为同一族问题立了判据（`99P9` 被拒、`里没有任何数字位 9`、
+  // `P 不能夹在数字位之间`），编辑型分支此前**只**校验了 CR / DB，于是下面
+  // 这些形态全部 exit 0：
+  //
+  //     PIC Z9P9      P 夹在数字位之间
+  //     PIC $$        0 个数字位、2 字节（报告里出现 EDITED(0)）
+  //     PIC .         1 字节、0 个数字位
+  //     PIC 9.99,99   逗号在小数点右侧
+  //     PIC P9Z       前导 P 与浮动插入 Z 混用
+  //
+  // 修法取**最小必要**的位置判据，逐条对应 IBM「Symbols used in the
+  // PICTURE clause」：
+  //   1) P 必须是数字位最左或最右的连续一段；
+  //   2) 数字位（9 / Z / * / 0）至少一个；
+  //   3) 小数点至多一个（已有），逗号只能在小数点左侧；
+  //   4) CR / DB 各至多一次且在最右端（已有，不动）；
+  //   5) `+` / `-` 只能是一段、同一种字符、且必须在模式串最左或最右端。
+  //
+  // **不能误伤浮动插入串**（`$$$9.99` / `***9` / `+++9` / `---9` / `ZZZ-` /
+  // `9(3)PP`）：它们的整段符号 / 插入字符本身就是「最左或最右的连续一段」，
+  // 判据逐条都放过。
+  let p_pos : Array[Int32] = []
+  let sign_pos : Array[Int32] = []
+  let mut dec_pos = -1
+  let mut comma_after_dec = false
+  let mut saw_z_or_star = false
+  for i, c in chars {
+    match c {
+      '9' | 'Z' | '*' | '0' => if c == 'Z' || c == '*' { saw_z_or_star = true }
+      'P' => p_pos.push(i)
+      '+' | '-' => sign_pos.push(i)
+      '.' | 'V' => if dec_pos < 0 { dec_pos = i }
+      ',' => if dec_pos >= 0 { comma_after_dec = true }
+      _ => ()
+    }
+  }
+  // 2) 至少一个数字位：`$$` / `PIC .` / `PIC B` 只有插入字符与符号，
+  //    存储宽度为 0 或纯插入，没有任何位置能装数字。
+  if int_digits + frac_digits == 0 {
+    raise SyntaxError(
+      line,
+      column,
+      "numeric-edited PIC '\{text}' 里没有任何数字位（9 / Z / * / 0）：只有插入字符（$ , . / B）或符号（+ - CR DB）的模式串没有位置能装数字，宽度有意义而值永远是空的 —— IBM 的 numeric-edited 至少需要一个数字位",
+    )
+  }
+  // 3) 逗号只能在小数点左侧。
+  if comma_after_dec {
+    raise SyntaxError(
+      line,
+      column,
+      "numeric-edited PIC '\{text}' 的逗号出现在小数点右侧：编辑型的 `,` 是**整数部分**的千位分隔插入字符，只能在小数点（`.` 或隐含小数点 `V`）左边；右侧的逗号既不是千位分隔、也不占小数位",
+    )
+  }
+  // 1) P 的位置。
+  if p_pos.length() > 0 {
+    let mut contiguous = true
+    let mut i = 1
+    while i < p_pos.length() {
+      if p_pos[i] != p_pos[i - 1] + 1 {
+        contiguous = false
+      }
+      i = i + 1
+    }
+    if !contiguous {
+      raise SyntaxError(
+        line,
+        column,
+        "numeric-edited PIC '\{text}' 的缩放位 P 必须是连续的一段（IBM：P 只能出现在模式串的最左端或最右端，且同一串里只能有一段）",
+      )
+    }
+    let at_left = p_pos[0] == 0
+    let at_right = p_pos[p_pos.length() - 1] == chars.length() - 1
+    if !at_left && !at_right {
+      raise SyntaxError(
+        line,
+        column,
+        "numeric-edited PIC '\{text}' 的缩放位 P 夹在其它字符之间：IBM 规定 P 只能出现在模式串的**最左端或最右端**（`P99` / `9(3)PP`），不能夹在数字位中间（`Z9P9`）。P 不占存储，它的位置决定小数点落点，夹在中间无法确定",
+      )
+    }
+    if at_left && saw_z_or_star {
+      raise SyntaxError(
+        line,
+        column,
+        "numeric-edited PIC '\{text}' 把前导缩放位 P 与浮动插入字符（Z / *）混用：前导 P 表示「整项都是小数位」，而 Z / * 的浮动插入是整数部分的零抑制，两者语义冲突（IBM：`P99` 与 `Z99` 不能合写）",
+      )
+    }
+  }
+  // 5) `+` / `-` 的位置。
+  if sign_pos.length() > 0 {
+    let mut contiguous = true
+    let mut same_char = true
+    let mut i = 1
+    while i < sign_pos.length() {
+      if sign_pos[i] != sign_pos[i - 1] + 1 {
+        contiguous = false
+      }
+      if chars[sign_pos[i]] != chars[sign_pos[0]] {
+        same_char = false
+      }
+      i = i + 1
+    }
+    let at_left = sign_pos[0] == 0
+    let at_right = sign_pos[sign_pos.length() - 1] == chars.length() - 1
+    if !contiguous || !same_char || (!at_left && !at_right) {
+      raise SyntaxError(
+        line,
+        column,
+        "numeric-edited PIC '\{text}' 的符号位 + / - 只能是一段、同一种字符、且位于模式串的最左端或最右端（`+++9` / `---9` / `ZZZ-` / `9(3)+`）：夹在数字位之间（`9-9`）、两端各一个（`-9-`）或混用 `+` 与 `-` 都无法确定符号落在哪一位",
+      )
+    }
+  }
   {
     category: Edited,
     // 与数字型保持同一契约：digits 是整数位，scale 是小数位
@@ -2740,9 +3396,27 @@ fn digits_to_int(text : String) -> Int32? {
 }
 
 ///|
-/// 展开 `(n)` 后的 PIC 存储字符数（布局层对编辑型可用）。
+/// 展开 `(n)` 后的 PIC **模式串字符数**。
 ///
 /// 例：`X(30)` → 30，`9(5)CR` → 7，`ZZ,ZZ9.99` → 9。
+///
+/// ## 适用范围（PA9，第十五轮评审：这里原先的说法是错的）
+///
+/// 这个函数回答的是「模式串展开后有几个字符」，它**只对数值类与字符类**
+/// 等于存储宽度：
+///
+///   - 数值类（`9` / `S` / `V` / `P` 组合）：`S` 覆盖末位区号、`V` / `P`
+///     不占存储，所以 `S9(7)V99` 的 11 是**字符数**而不是字节数（zoned
+///     实际占 9 字节）—— 数值字段的宽度请用布局层的 `pic_byte_length`；
+///   - 字符类（`X` / `A` / `N`）：一个字符一位，字符数即存储宽度
+///     （`N` 的字节数还要 ×2，由布局层算）。
+///
+/// **编辑型（`Z` `*` `$` `,` `.` `+` `-` `CR` `DB`）不能用它当宽度**：
+/// `V` 与 `P` 在编辑型模式串里也不占存储，所以 `ZZ9V99` 这里给 6 而布局
+/// 层给 5、`ZZ9PP` 这里给 5 而布局层给 3。编辑型的字节宽度以布局层
+/// （`layout.mbt` 的 `edited_storage_len`，去掉 `V` / `P` / `S` 后的字符数）
+/// 为准 —— docs/implementation.md 记着早期实现拿本函数当宽度、导致其后每个
+/// 字段整体错位的那次修复。
 pub fn pic_storage_len(text : String) -> Int32 {
   // 展开失败时退化为原串长度（不 raise：这是给布局层兜底用的）
   let chars = expand_pic(text, 0, 0) catch { _ => text.to_array() }

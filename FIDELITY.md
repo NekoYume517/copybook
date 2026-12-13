@@ -59,14 +59,18 @@ F1 F2 F3    123，末位符号 F（未符号化写法，同样合法）
 F1 F2 D3    -123，末位符号 D
 ```
 
-同样是「数值相同、字节不同」。`SIGN IS SEPARATE` 则完全换一种布局：符号独占一字节（EBCDIC `0x4E` 是 `+`、`0x60` 是 `-`），数字字节一律 F 区：
+同样是「数值相同、字节不同」。`SIGN IS TRAILING SEPARATE` 则完全换一种布局：符号独占一字节（EBCDIC `0x4E` 是 `+`、`0x60` 是 `-`），数字字节一律 F 区：
 
 ```
-F1 F2 F3 4E    123，符号字节 +
+F1 F2 F3 4E    123，符号字节 +（SIGN IS TRAILING SEPARATE）
+4E F1 F2 F3    123，符号字节 +（SIGN IS LEADING SEPARATE）
 F1 F2 F3 60    -123，符号字节 -
 ```
 
-三种符号布局（内嵌 TRAILING / 内嵌 LEADING / SEPARATE）各有测试。
+三种符号布局（内嵌 TRAILING / 内嵌 LEADING / SEPARATE）各有测试。**写这种布局必须
+把位置词写全**（0.1.18）：IBM 的语法是 `SIGN [IS] {LEADING|TRAILING}
+[SEPARATE [CHARACTER]]`，裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` 解析期拒绝
+（`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头，字节布局无从确定）。
 
 ### 2.3 浮点：HFP 的符号位与 ±0
 
@@ -78,6 +82,12 @@ IBM HFP 没有 IEEE 那种「负零是特殊值」的语义，但**符号位仍�
 ```
 
 本项目保留符号位，让这两者各自往返（否则 `-0` 会被改成 `+0`）。COBOL 在比较语义上区分 `+0` 与 `-0` 的场合（例如某些 `IF` 条件），这个区别是可观察的。
+
+**显示面也必须保住符号（0.1.18）**：字节对了、JSONL 也写了 `-0`，但 `render_table` /
+`CellValue::to_display` / `Show` 曾经把 `-0` 印成 `0` —— 于是同一份数据
+`decode --format jsonl` 给 `-0`、`decode --format table` 给 `0`，报告与正文互相矛盾。
+现在三处都印 `-0`（实测 `C1 80 00 00 00` → 表格 `A   -0`）。回归：
+`src/review15_d3_neg_zero_display_test.mbt`。
 
 ### 2.4 浮点：HFP 与 IEEE 的字节完全不同
 
@@ -108,6 +118,7 @@ IBM HFP 没有 IEEE 那种「负零是特殊值」的语义，但**符号位仍�
 | **FILLER 中部空洞**（FILLER 区与叶子字段之间的裂缝） | `__filler_hex` + `__filler_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | 同上：拒绝，而不是把 `C3 C4` 补成 `40 40`（CB-20-3 之前才是静默补空格） |
 | **`JUSTIFIED RIGHT` 的对齐方向** | `PicClause.justified_right` | 右对齐字段被写成左对齐：`"AB"` 落盘成 `C1 C2 40 40 40`（应 `40 40 40 C1 C2`），主机读出的值变成 `"AB   "` |
 | **`JUSTIFIED RIGHT` 的尾随空格**（补齐在左侧，尾随 0x40 / `00 20` 是数据） | 右侧 `FieldLayout` 不裁切：`decode` 对 JR 字段不 trim | `40 C1 C2 40 40` 被读成 `" AB"` 再右对齐重排成 `40 40 40 C1 C2`（L1 违约，2026-11-21 修复）；NATIONAL 同形 |
+| **旁路键在 JSONL 文本里的存活** | `render_jsonl` 对同一行**幂等**（0.1.18） | `render(parse(render(decode(x))))` 把 `__*_hex` / `__*_gap` 整块丢掉，第二次输出再喂 `encode` 被 CB-20-3 判成「数据缺失」并 `exit 1` —— 同一份数据两次导出不再逐字节相同 |
 
 **负零为什么单独列一行**：整数型的 `0` 与 `-0` 数值相等，但 zoned / packed 的符号半字节不同，字节也就不同。走 `decode → JSONL → encode` 时，文本这一环靠不住——JSON 的数字是 double，`-0` 经核心 JSON 词法后原文不保留，放手写的 `-0` 也可能被折叠成 `0`。所以 **JSONL 里的 `__nibbles.sign` 是符号的权威来源**：`0xD` 就是负号，**系数为 0 且文本是负零（`-0`）或缺键时**同样生效。修复前这条旁路只被当作"写回哪个半字节"的提示，`decode` 出 `-0`、`encode` 回 `+0`，而 `verify`（内存路径，`Decimal.negative` 没丢）还报 `byte-identical roundtrip` —— 两条路径互相矛盾。回归测试在 `src/negative_zero_test.mbt`，同时锁定文本链路与 `verify` 两条路径的结论一致。
 
@@ -246,7 +257,7 @@ L1」在实际数据上一直是假的。现在空洞字节一律带出，于是
   IEEE `00…`），`"-0"` → 负零（符号位 + 全零尾数，见 §2.3 的 ±0 约定）。
   把值清空和把值设成 0 是两件事，实现必须区分。
 - **`REDEFINES` 视图上的浮点项另算**（0.1.16）：视图本身的值是 `null` / `""` /
-  缺键时，按 API.md §6「视图不写」处理 —— `__float_hex` 里对应的条目**不再**
+  缺键时，按 API.md §6.2「视图不写」处理 —— `__float_hex` 里对应的条目**不再**
   把这个视图物化成 `FloatRaw`。旧实现会把「视图为空」读成「视图要按原始字节写
   回」，于是同一段字节上的**主视图编辑被静默丢弃**、写回 decode 时的旧字节，
   `exit 0` 零提示。非视图浮点字段的「空值让旁路胜出」行为不变。
@@ -320,6 +331,15 @@ $ copybook encode ... --float-mode ieee                                 # 文案
 ### 5.4 严格性选择
 
 `decode_record`（宽容版）对 **REDEFINES 视图**解码失败只填 `Null` 不报错；`decode_record_strict`（严格版）任何视图失败都报错。**`verify`（roundtrip_check）用的是宽容版**——主视图失败照样报错（数据真坏了），重定义视图失败置 Null、由尾部字节旁路（`__tail_hex`）保住超出主视图的字节；这与本文件第 3 节的保真机制配套。`decode_record_strict` 留给想证明「每个视图都自洽」的调用方。
+
+**`decode_record_ordered` 与 `decode_record` 同语义（0.1.18）**：有序入口此前复刻了严格版的
+字节校验（`Err(e) => return Err(e)`），于是同一条 REDEFINES 记录
+（`05 A PIC S9(4) COMP-3. 05 B REDEFINES A PIC X(3). 05 C PIC X(1).`，字节 `01 23 4F C1`）
+在 `decode_record` 里是 `Ok` + `R.B = Null`，在 `decode_record_ordered` 里却报
+`invalid EBCDIC byte 0x01 at offset 0` —— 连项目自己的 `examples/redefines.cpy` 都解不动
+（`RAW-BYTE` 视图撞上 packed 数的 `0x12`）。现在有序入口走同一条「重定义视图失败置 Null」
+分支，列数与列序不变，严格语义只留在名字就写明了的 `decode_record_strict`。回归：
+`src/review15_d2_ordered_redefines_test.mbt`。
 
 ### 5.5 REDEFINES 尾部空洞
 

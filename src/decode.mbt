@@ -1436,11 +1436,32 @@ fn decode_record_impl(
 
 ///|
 /// 收集 copybook 里所有 `OCCURS ... DEPENDING ON` 项：`(ODO 项完整路径,
-/// 对象字段完整路径)`。
+/// 对象表达式原样)`。
 ///
-/// 路径按语法树拼（不带 OCCURS 下标）；布局层 `compile_field` 也是在同一层
-/// 前缀下编译 ODO 项本身，所以两边的路径一致。对象必须在同一父项下（IBM：
-/// object 不能变址、不能随 ODO 移动），取「同前缀 + 名字」即可。
+/// 第 1 项（ODO 项路径）按语法树拼、不带 OCCURS 下标 —— 布局层 `compile_field`
+/// 也正是在同一层前缀下编译 ODO 项本身，所以两边的路径必须一致（它是
+/// `compile_layout_with_counts` 里 `counts` 的键）。
+///
+/// 第 2 项**不再拼前缀**（2026-12-13 第十五轮评审 D1）。旧实现用「ODO 项自己
+/// 的父前缀 + 对象名」拼对象路径，只在「计数器是表的同级兄弟」时成立：
+///
+///     01 R.
+///         05 CNT PIC 9(1).
+///         05 G.
+///             10 T OCCURS 0 TO 3 TIMES DEPENDING ON CNT.
+///                 15 A PIC X(1).
+///         05 TAIL PIC X(1).
+///
+/// 这里会拼出 `R.G.CNT` —— 记录里根本没有这个路径（真实路径是 `R.CNT`），
+/// 于是 `layout` exit 0，而 `decode` / `encode` / `verify` 全报
+/// `OCCURS DEPENDING ON object 'R.G.CNT' … is not present in the layout`：
+/// 一条指向**不存在的字段**的诊断。IBM 的约束是「对象不能被 ODO 变址」，
+/// 并不要求同父 —— 计数器在外层组、在另一个组、在表之前都是合法 copybook。
+///
+/// 现在把 `occurs_depending_on` 原样交给 `RecordLayout::find`（它按
+/// 完整路径 → 裸名 → `.后缀` 三段匹配）。两种形态都能命中：
+///   - 解析期写成裸名（`DEPENDING ON CNT`）→ 裸名匹配；
+///   - 解析期把目标改写成唯一完整路径（`DEPENDING ON R.HDR.CNT`）→ 精确匹配。
 fn collect_odo_pairs(
   specs : Array[FieldSpec],
   prefix : String,
@@ -1449,8 +1470,7 @@ fn collect_odo_pairs(
   for spec in specs {
     let path = if prefix == "" { spec.name } else { prefix + "." + spec.name }
     match spec.occurs_depending_on {
-      Some(dep) =>
-        out.push((path, if prefix == "" { dep } else { prefix + "." + dep }))
+      Some(dep) => out.push((path, dep))
       None => ()
     }
     collect_odo_pairs(spec.children, path, out)
@@ -1600,14 +1620,18 @@ fn layout_with_odo_counts_from_bytes(
   // 直接用它。
   let mut count_offset : Int32 = 0
   for pair in pairs {
-    let (odo_path, dep_path) = pair
-    let dep = match layout.find(dep_path) {
+    let (odo_path, dep_ref) = pair
+    // **对象按 `dep_ref` 去布局里查，不再拼父前缀**（第十五轮评审 D1）。
+    // `find` 依次试：完整路径 `R.HDR.CNT` → 裸名 `CNT` → `.cnt` 后缀。
+    // 计数器是表的同级兄弟、在外层组里、在另一个组里都能命中，报错里给出的
+    // 也是 copybook 里真实写着的那个引用，而不是一个拼出来的假路径。
+    let dep = match layout.find(dep_ref) {
       Some(f) => f
       None =>
         return Err(
           InvalidNumeric(
             0,
-            "OCCURS DEPENDING ON object '\{dep_path}' for '\{odo_path}' is not present in the layout",
+            "OCCURS DEPENDING ON object '\{dep_ref}' for '\{odo_path}' is not present in the layout",
           ),
         )
     }
@@ -1651,17 +1675,18 @@ fn odo_counts_from_values(
   collect_odo_pairs(layout.source_specs, "", pairs)
   let counts : Map[String, Int32] = Map([])
   // 与 `layout_with_odo_counts_from_bytes` 同一条：raised 的计数越界
-  // 错误要带**计数项自己的偏移**，而不是恒定的 0。
+  // 错误要带**计数项自己的偏移**，而不是恒定的 0；对象同样按 `dep_ref`
+  // 交给 `find` 解析（裸名 / 完整路径都行，见该函数顶部 D1 的说明）。
   let mut count_offset : Int32 = 0
   for pair in pairs {
-    let (odo_path, dep_path) = pair
-    let dep = match layout.find(dep_path) {
+    let (odo_path, dep_ref) = pair
+    let dep = match layout.find(dep_ref) {
       Some(f) => f
       None =>
         return Err(
           InvalidNumeric(
             0,
-            "OCCURS DEPENDING ON object '\{dep_path}' for '\{odo_path}' is not present in the layout",
+            "OCCURS DEPENDING ON object '\{dep_ref}' for '\{odo_path}' is not present in the layout",
           ),
         )
     }
@@ -1672,7 +1697,7 @@ fn odo_counts_from_values(
         return Err(
           InvalidNumeric(
             dep.offset,
-            "OCCURS DEPENDING ON object '\{dep_path}' is missing from the row; the actual table extent cannot be determined",
+            "OCCURS DEPENDING ON object '\{dep_ref}' is missing from the row; the actual table extent cannot be determined",
           ),
         )
     }
@@ -1799,6 +1824,26 @@ fn decode_record_with(
 ///
 /// 适合 `render_table` 这类需要稳定列序的场合 —— `Map` 的迭代序是插入序，
 /// 但显式数组更不容易被后续改动破坏。
+///
+/// **宽容语义与 `decode_record` 逐值一致**（第十五轮评审 D2）。分工是：
+///   - **主视图**（`redefine_group == 0`）失败 → 整条报错；
+///   - **重定义视图**（`is_redefining`）失败 → 该列置 `Null`，列数不变
+///     （列数恒等于 `layout.fields`，表格不会因为某列是视图而错位）。
+///
+/// 修复前这里复刻的是**严格**那条路（`Err(e) => return Err(e)`），于是同一份
+/// 数据上两个入口互相矛盾：
+///
+///     01 R.
+///         05 A PIC S9(4) COMP-3.
+///         05 B REDEFINES A PIC X(3).
+///         05 C PIC X(1).
+///
+/// 记录 `01 23 4F C1` 的文本视图 `R.B` 必然撞上 packed 字节里的 `0x01`：
+/// `decode_record` → `Ok`（`R.B` 为 `Null`），`decode_record_ordered` → `Err
+/// invalid EBCDIC byte 0x01 at offset 0`。`examples/redefines.cpy` 同样命中。
+/// 「同一段字节的两种解释，其中一种不自洽」是 REDEFINES 的正常用法，不该因为
+/// 换了入口就变成立即失败。要「每个视图都必须自洽」的严格语义请用名字就写明
+/// 了的那一个入口：`decode_record_strict`。
 pub fn decode_record_ordered(
   layout : RecordLayout,
   record : BytesView,
@@ -1840,7 +1885,14 @@ pub fn decode_record_ordered(
         }
         match decode_field(elem, record, actual_layout.float_mode) {
           Ok(v) => out.push(v)
-          Err(e) => return Err(e)
+          // 与 decode_record_with 同一条分支：重定义视图解不出 → Null，
+          // 主视图解不出 → 报错。列数不变（D2）。
+          Err(e) =>
+            if field.is_redefining {
+              out.push(Null)
+            } else {
+              return Err(e)
+            }
         }
         k = k + 1
       }
@@ -1848,7 +1900,7 @@ pub fn decode_record_ordered(
     }
     match decode_field(field, record, actual_layout.float_mode) {
       Ok(v) => out.push(v)
-      Err(e) => return Err(e)
+      Err(e) => if field.is_redefining { out.push(Null) } else { return Err(e) }
     }
   }
   Ok(out)
@@ -1935,23 +1987,39 @@ pub fn decode_records(
 /// —— 编译不过，且错误信息只提 `Map` 的约束，看不出该调什么。README 的库
 /// 用法示例因此在真实消费者工程里逐字复制是跑不通的（第十轮实测）。
 ///
-/// 语义直接复用 `to_display`：表格与 JSONL 用的就是它，不再引入第三套格式。
+/// 语义直接复用 `to_display`：`Map` / 数组打印出来的就是表格上看的文本，
+/// 不再引入第三套格式。浮点那一支同样与 `cell_to_json` 同源
+/// （`format_json_number`），所以 `Show` 也保住 `-0` 的符号位。
 pub impl Show for CellValue with fn to_string(self) {
   self.to_display()
 }
 
 ///|
-/// 单元格的字符串形式（表格 / JSONL 共用）。
+/// 单元格的字符串形式。
 ///
-/// `Null` 渲染成空串（表格里显示为空白；JSONL 里由 output 层转 `null`）。
+/// **表格走这里；JSONL 走 `output.mbt` 的 `cell_to_json`** —— 两条路不是
+/// 同一个函数，所以「共用」这句话必须逐分支核对，不能当成理所当然：
+///   - `Int` / `Decimal` / `Text` / `Bool` / `Bytes`：两边文本一致；
+///   - **浮点**：`cell_to_json` 在 CB-17 就改用了 `format_json_number`
+///     （reinterpret 成 Int64 取符号位），这里曾继续用 `f.to_string()`，
+///     而 `Double::to_string()` 对 ±0 都返回 `"0"` —— 于是同一条 COMP-1 记录
+///     `80 00 00 00` 的 JSONL 是 `{"R.A":-0}`、`--format table` 的单元格是
+///     `0`（第十五轮评审 D3）。现在两边同源，浮点也一致。
+///
+/// `Null` 渲染成空串（表格里显示为空白；JSONL 里由 `cell_to_json` 转 `null`）。
 pub fn CellValue::to_display(self : CellValue) -> String {
   match self {
     Null => ""
     Text(s) => s
     Int(i) => i.to_string()
     Decimal(d) => d.to_string()
-    Float(f) => f.to_string()
-    FloatRaw(f, _) => f.to_string()
+    // **不能用 `f.to_string()`**（第十五轮评审 D3）：`Double::to_string()`
+    // 丢掉 ±0 的符号位（两边都印 `"0"`），而 HFP 的 ±0 字节不同
+    // （`80 00 00 00` vs `00 00 00 00`），FIDELITY.md §2.3/§3 承诺各自往返。
+    // `format_json_number`（jsonl.mbt）按符号位判负零，与 `cell_to_json`
+    // 同一份实现；NaN / ±Infinity / 指数记法的文本与旧输出逐字相同。
+    Float(f) => format_json_number(f)
+    FloatRaw(f, _) => format_json_number(f)
     Bool(b) => if b { "true" } else { "false" }
     Bytes(bs) => {
       let sb = StringBuilder()

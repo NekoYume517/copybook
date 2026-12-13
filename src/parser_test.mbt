@@ -449,7 +449,8 @@ test "clause: OCCURS 1 TO 5 TIMES 取上界并记录下界" {
 test "clause: OCCURS DEPENDING ON" {
   let src = "01 R.\n  05 N PIC 9(2).\n  05 T OCCURS 1 TO 5 TIMES DEPENDING ON N PIC X(2)."
   let roots = @src.parse_copybook(src)
-  assert_eq(roots[0].children[1].occurs_depending_on, Some("N"))
+  // PA6（第十五轮评审）：目标名解析成唯一完整路径写回（原为裸名 "N"）
+  assert_eq(roots[0].children[1].occurs_depending_on, Some("R.N"))
 }
 
 ///|
@@ -545,7 +546,8 @@ test "88: 条件名被单独收集，挂到最近基本项" {
   let conds = @src.parse_copybook_conditions(src)
   assert_eq(conds.length(), 2)
   assert_eq(conds[0].name, "IS-ACTIVE")
-  assert_eq(conds[0].parent, "STATUS")
+  // PA3（第十五轮评审）：parent 是紧邻前一项的完整路径（原为裸名 "STATUS"）
+  assert_eq(conds[0].parent, "R.STATUS")
   assert_eq(conds[0].values.length(), 1)
   assert_eq(conds[0].values[0], "'Y'")
   assert_eq(conds[1].name, "IS-CLOSED")

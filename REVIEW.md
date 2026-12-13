@@ -1,217 +1,274 @@
-# REVIEW — 2026-12-13（第十四轮评审）
+# REVIEW — 2026-12-13（第十四轮评审 · 两轮）
 
-> 评审对象：`NekoYume517/copybook` `0.1.16`（review 前）。
-> 方式：**六个面并行侦察**（lexer/parser、layout+output、decode/encode/hfp、jsonl 旁路、
-> CLI、文档契约），每面在**独立克隆**里从零读代码、先跑出可复现样例再判真假；
-> 主评审再在主仓逐条复验，只留能复现的；然后四个文件域并行修（文件域不相交），
-> 文档单独收口。结论：侦察 **24 条候选**，复验后 **21 条修掉**（18 条代码 +
-> 3 条文档撒谎）外加 4 条契约对齐，**4 条记录不改**（§6）。测试 1095 → 1187，
-> 版本推进到 `0.1.17`。
+> 评审对象：`NekoYume517/copybook` `0.1.16` → `0.1.18`。
+> **第一轮**：六个面并行（lexer/parser、layout+output、decode/encode/hfp、jsonl 旁路、
+> CLI、文档契约），24 条候选 → 修掉 21 条。
+> **深水第二轮**（同日）：七个面重新侦察（parser 深水、PIC/编辑型全符号面、布局几何组合、
+> decode 侧、fuzz 不变量、CLI 深水、文档全量对拍），30 条候选 → 又修掉 18 条代码缺陷，
+> 并把第一轮「记录不改」的 4 条全部处理。
+> **收敛复核**（同日第三次侦察）：大样本 fuzz + 「反打本轮新代码」+ 文档二次对拍，
+> 又找出 7 条「修复自己的边上」的洞（§3.7）。
+> 合计 **39 + 7 = 46 条代码级修复**、3 条记录项收口、7 条文档契约，测试 **1095 → 1332**，
+> 版本 `0.1.17` / `0.1.18`。
 
 ---
 
-## 1. 这一轮的形状：报告的自证一致性
+## 1. 两轮的形状不同，所以修法也不同
 
-前十三轮修的多是「某个值算错」。这一轮最集中的一类不一样：**报告自己没有矛盾，
-但它和自己的另一行矛盾**。
+**第一轮**最集中的是「报告自己跟自己矛盾」：任何一个量有两个来源，而没有测试同时对拍。
 
-| 位置 | 一行说 | 同一份报告的另一行说 |
+| 一处 | 另一处 |
+|---|---|
+| SYNC 逐行标注 `already aligned … no slack bytes needed` | 同一份报告 `HOLES: 1 segment(s), 1 byte(s)` |
+| 组级 `OCCURS` 的 `B(1) … already aligned` | 同表 `B(2) … slack bytes precede`，而全表零洞 |
+| 汇总 `NOTE: 1 field(s) declare SYNC` | 同报告 3 行标注 + `HOLES: 3 segment(s)` |
+| 表头 7 列 | 数据行 8 列（`🚀` 记 1 列） |
+| TYPE 列 NAME 从第 42 列 | 长 TYPE 那行从第 61 列 |
+
+修法因此不是「改对某个数字」，而是把判据收到一处：SYNC 标注改成「起点前一字节是否被
+**非视图**字段覆盖」（与 `HOLES` 同源 —— 视图不分配存储），计数改成扫**摊平后的叶子**，
+列宽取 `max(16, 最长 TYPE 串)`，非 BMP 字符按 East_Asian_Width 记 2 列。
+
+**深水第二轮**换了形状：不再是「报告自相矛盾」，而是**同一份布局在两个入口、或两条路径上
+给出相反结论** —— 而且每一条都能写出「exit 0 的产物另一方读不回来」。
+
+| 一处 | 另一处 |
+|---|---|
+| `encode` 写出 6 字节、`exit 0` | `decode`/`verify` 报 `field 'CNT2' out of bounds` |
+| `layout` 承诺 `re-derive the actual element count` | `decode` 报 `object 'R.G.CNT' … is not present in the layout` |
+| `decode_record` → `Ok`（视图 `Null`） | `decode_record_ordered` → `Err invalid EBCDIC byte` |
+| `decode` 报「第 0 条记录太短」 | `verify` 报「长度不整除」 |
+| 表格印 `0` | 同一记录的 JSONL 是 `-0` |
+| `render_jsonl` 第一次导出带 `__filler_hex` | 第二次导出（经一次 parse）整块丢掉 |
+
+这也解释了为什么两轮都要「并行 + 独立克隆」：这类矛盾的两半通常落在两个文件、两个函数里，
+串行看只会看到其中一半，并且会以为那一半是对的。
+
+---
+
+## 2. 第一轮修掉的 21 条（摘要）
+
+| 类 | 条数 | 代表 |
 |---|---|---|
-| SYNC 逐行标注 | `C@4 … (already aligned at offset 4: no slack bytes needed)` | `HOLES: 1 segment(s), 1 byte(s)` —— 那 1 字节就是 SYNC 插的 slack |
-| SYNC 逐行标注（组级 OCCURS） | `B(1)@2 … already aligned` | 同一张表的 `B(2)@6 … slack bytes precede this item`，而全表**零个洞** |
-| SYNC 汇总 | `NOTE: 1 field(s) declare SYNC` | 同报告 3 行 SYNC 标注 + `HOLES: 3 segment(s), 3 byte(s)` |
-| 表格列宽 | 表头与分隔线 7 列 | 数据行 8 列（`🚀` 记成 1 列） |
-| TYPE 列 | NAME 从第 42 列 | 长 TYPE 那行 NAME 从第 61 列 |
-| `layout` 行数契约 | 契约表算出 10 行 | 实测 11 行（组级 SYNC 空声明那一行没进契约） |
+| 静默错值 / 丢数据 | 4 | `--out "rows.jsonl "` 覆盖输入；`1e-400`→`+0`；`Decimal` scale 309→`+0`；`__nibbles` sign `B` 被丢 |
+| 声明被吞、字节错位 | 5 | 重复 `JUSTIFIED`；残缺 `BLANK`；`PIC Z(3) COMP-3`；`PIC A(2)P(3)` 的 `S/V/P`；ODO 目标名不存在 |
+| 合法输入被拒 | 3 | 自由格式行首 `-5.`；`--help` 在选项之后；41 位数字进 `PIC X(45)` |
+| 报告撒谎 | 5 | SYNC 标注、`affected_leaves`、TYPE 列宽、非 BMP 列宽、错误列号硬写 1 |
+| 文档撒谎 | 3 | `FIDELITY` 有符号 zoned 正号 `0xF`→`0xC`；`implementation` 的 `SIGN SEPARATE`；README 轮次号 |
+| 契约对齐 | 4 | `--format` 默认值、`--float-mode` 六拼写、wasm-gc 诊断落点、行数契约的 inert `WARNING` |
 
-这一类的共同点是：**任何一个量都有两个来源，而没有任何测试同时对拍这两个来源**。
-修法因此都不是「把某个数字改对」，而是把判据收到一处：SYNC 标注改成「起点前一字节
-是否被**非视图**字段覆盖」（与 `HOLES` 的算法同源 —— 视图不分配存储），
-`affected_leaves` 改成扫**摊平后的叶子**（正是被逐行标注的那些行），表格列宽取
-`max(16, 最长 TYPE 串)`，非 BMP 字符按 East_Asian_Width 记 2 列。
-
-第二个形状是 **`--out` 撞输入的第四次**。0.1.13 立判据、0.1.14 补大小写、
-0.1.16 补中段 `.` 与相对/绝对，这一轮补的是 Win32 语法层：分量尾随点、尾随空格、
-`\\?\` 前缀、盘符相对。四轮各自只补了「当时想到的那一种拼写」。这一轮把身份归一
-放到 `path_segments`（每个分量 rtrim）与 `strip_win32_prefix`，并让**判不出身份**
-的情况直接拒绝写 —— 与 0.1.16 把 usage/白名单同源生成是同一个思路：让「下次再漏一种
-拼写」变成结构上更难，而不是再赌枚举完整。
-
-第三个形状是 **「非零值塌成 0」在两条路上各写一遍**：JSONL 字面量 `1e-400` 与库层
-`Decimal::from_parts(1, 309)`。前者旧实现 `exit 0` 写 `00 00 00 00`，后者把**可表示的**
-denormal `10^-309` 写成 `+0`。0.1.16 修的是同一族的第三例（`>38` 位定点字面量经
-`Double` 舍入）。这一轮把判据收成一句：**非零值落到 0 / ±Inf 一律报错**，
-并把 `Decimal` 的 `scale > 308` 短路换成 300 一档的分块缩放（`|scale| <= 308` 的
-舍入一位不变，`309` 落成真 denormal）。
+最贵的一条是**丢文件**：`--out "rows.jsonl "`（尾随空格）与 `--json rows.jsonl` 是同一个文件，
+上游唯一的 JSONL 被原地覆盖成二进制、`exit 0`。这已是同一句话的第四次（0.1.13 撞输入、
+0.1.14 大小写、0.1.16 中段 `.`），所以这次补的是 Win32 语法层，而不是再枚举拼写。
 
 ---
 
-## 2. 这一轮修了什么（18 条代码缺陷）
+## 3. 深水第二轮修掉的 18 条
 
-按「错得多贵」排序。
+### 3.1 两条「exit 0 的产物另一方读不回来」
 
-### 2.1 一条丢文件、两条静默错值（全部 `exit 0`、零提示）
+**变址的 ODO 目标**：计数器跟在含 `ODO` 的项之后（或位于外层 `OCCURS` 之内）时，它自己的
+偏移随前一张表的实际长度浮动。IBM 的 `OCCURS DEPENDING ON clause` 明文禁止
+（object 不能 variably located）。旧实现接受，于是
 
-| # | 形态 | 后果 |
+```
+encode → encoded 1 record(s), 6 bytes   (exit 0)
+verify → field 'CNT2' out of bounds: offset 6, length 1
+```
+
+现在解析期拒绝，判据按**声明序**（目标之前同一条 01 内存在含 `ODO` 的项即拒），
+不按字符偏移 —— 偏移本身有歧义，声明序没有。
+
+**计数器不在表的同一父项下**：`collect_odo_pairs` 用「ODO 项的父前缀 + 对象名」拼路径，
+只在「计数器是表的同级兄弟」时成立。`05 G. / 10 T OCCURS … DEPENDING ON CNT.` 于是报
+`object 'R.G.CNT' … is not present in the layout`（真实路径 `R.CNT`），而 `layout` 还在
+承诺「运行期重算」。现在改成把 `occurs_depending_on` 交给 `RecordLayout::find`。
+
+### 3.2 一条静默丢字段、一条静默丢文件
+
+**`88` / `66` 条目缺句点**会吞掉下一个数据描述项：`LENGTH` 从 5 变 3、`B` 整条消失、
+`C` 的偏移从 4 挪到 2，`encode` 照写 3 字节 `exit 0`。同一个解析器对普通项的缺句点是硬拒，
+所以这是纯粹的路径不一致。现在 `skip_to_dot` 遇到下一个数据项就停并报错。
+
+**`--out` 用 8.3 短名**指向输入文件：`ROWS_F~1.JSO` 与 `rows_for_alias_repro.jsonl` 是同一个
+目录项，词法判据看不出来，输入 22 字节被覆盖成 6 字节。wasm/js 上没有 `GetLongPathName`，
+所以判据换成**内容同一性**：目标已存在且内容与输入逐字节相同 ⇒ `exit 2` 不写。
+副作用是「真要用相同内容覆盖另一个文件」也会被拦 —— 与「多拦一次只需换路径、漏拦是丢文件」
+的既有取舍一致。
+
+### 3.3 六条「声明被静默吞掉」
+
+- `88 F VALUES ARE 'Y' 'N'.` → 值列表为空（`nvals=0`），`exit 0`；`88 F.` 同样静默。
+- `88` 的 `parent` 指向「上一次的基本项」—— 跨组、跨 `01`，甚至空串；`88` 挂在组项上这个
+  标准用法完全走不通。现在指向紧邻前一项的完整路径。
+- `05 G VALUE 'ABC'.`（组项）被接受并保留：`value_literal` 是 `pub` 字段，消费者会把它读成
+  「这个组的默认值」，而组项没有承载它的位置。
+- 编辑型 PIC 上的 `SIGN IS TRAILING` 被接受且零效果（落盘与不写子句逐字节相同）；
+  `PIC Z9P9`（`P` 夹在数字位之间）、`PIC $$`（0 个数字位）、`PIC 9.99,99`（逗号在右）全接受。
+  同一份代码为纯数值 PIC 的同类问题立过判据（`99P9` 被拒、「没有数字位 9」），编辑型一条都没有。
+
+### 3.4 一条合法输入被拒
+
+限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES R.G.A`）被拒，报错还是
+`期望数据描述项（以级别号开头），得到 标识符 'G'` —— 名字里的点被当成条目终止句点。
+IBM 的 `REDEFINES` / `DEPENDING ON` / `RENAMES` 都接受限定名，而跨组引用**只能**靠限定名
+说清楚（`DEPENDING ON CNT` 在两组各有一个 `CNT` 时是歧义的）。现在支持点分名。
+
+### 3.5 五条「两条路径相反 / 报告撒谎」
+
+- `decode_record_ordered` 对 REDEFINES 记录整条报错，`decode_record` 却 `Ok`；项目自己的
+  `examples/redefines.cpy` 也解不动。现在两者逐值一致，严格语义只留在 `decode_record_strict`。
+- `decode` 用记录级错误替换文件级错误（与 `verify` 相反）。现在按错误构造子分流。
+- `RecordLayout::find` 的域与 `fields` 不一致，且叶级/组级 `OCCURS` 方向相反。现在四步规则。
+- SYNC 汇总 `NOTE` 在零 slack 的布局上仍说 `slack bytes are inserted`。`SyncSummary` 新增
+  `inserted_slack`，按实际值分两支措辞（CLI 的 stderr 同源）。
+- 浮点 `-0` 在表格 / `to_display` / `Show` 上塌成 `0`；TYPE 列的编辑型全印 `EDITED(n)`；
+  ODO 上 `--record-length` 用静态上界算警告与覆盖区间（`verify` 还报越界 offset）。
+
+### 3.6 三条库层幂等（fuzz 发现，手写样例很难想到）
+
+- `render_jsonl` 在 `parse` 之后丢掉 `__filler_hex` / `__tail_hex` —— 两次导出的产物不同，
+  而 `render_jsonl` 的注释与 `API.md` 都声称「同一份数据两次导出可逐字节比较」。
+- 无符号 zoned / COMP / COMP-5 经一次 `parse` 再 `render`，从 JSON **number** 变成字符串。
+- ODO 重编译失败时 `render_jsonl` 回落到静态上界布局，输出记录里**不存在**的 `ARR(2)/(3)`
+  且值为 `null`；把这一行喂回 `encode` 直接报错。
+
+### 3.7 收敛复核修掉的 7 条
+
+第二轮修完之后，又开了一轮**独立复核**（5500 组 fuzz 不变量、「反打本轮新代码」的
+边界矩阵、文档二次对拍）。这 7 条的共同点是：**都是上一轮修复自己的边上**。
+
+| # | 形态 | 为什么上一轮没看见 |
 |---|---|---|
-| 1 | `--out "rows.jsonl "` / `rows.jsonl.` / `\\?\…` | 与 `--json` 同一文件，上游唯一的 JSONL 被原地覆盖成二进制（21 → 4 字节） |
-| 2 | `{"R.F1":1e-400}`（含 `1e-324` / `1e-325` / 330 位小数） | 非零值写成 `00 00 00 00`，`stderr` 空；同一个 `1e-309` 却正确报下溢 |
-| 3 | `Decimal::from_parts(1, 309)` | 可表示的 denormal `10^-309` 塌成 `+0`；`scale < -308` 静默写 `+Inf` |
+| 1 | `find("R.G.F")` 在嵌套 `OCCURS` 上返回 `None`，而 `encode_record` 认同一个裸路径 | 上一轮只测了单层 `OCCURS`（`R.T.A` → `R.T.A(1)`），嵌套时下标是 `(k)(j)` |
+| 2 | 混合 SYNC 的 NOTE 仍说「each such item 前面都插了 slack」 | 上一轮把 NOTE 分成「全插 / 全不插」两支，中间态（0 < inserted < affected）没有措辞 |
+| 3 | `decode` 把记录级 `record too short` 判成文件级 | 上一轮修「文件级错误被记录级替换」时，判据里的 `expected == layout_len` 在 ODO 上恰好成立 |
+| 4 | `--record-length` 的「每条记录尾部 N 字节」取自第一条记录 | 上一轮把静态上界换成「实际长度」，但「实际长度」是从整份缓冲区读第一条得到的 |
+| 5 | `SIGN LEADING SEPARATE CHARACTER SEPARATE` 报「缺少 LEADING」 | 上一轮新加的裸 `SEPARATE` 分支抢在了 `reject_duplicate_clause` 前面 |
+| 6 | `{"__nibbles":{…},"__n\u0069bbles":{}}` 仍静默覆盖 | 上一轮的键去重扫描只比**源文本**，而 `core/json` 会归一化转义 |
+| 7 | ODO 目标是 level-77 stand-alone 项时被接受，`decode` 与 `verify` 给互斥结论 | 上一轮新加的「目标必须存在 + 不可变址」没有要求「落在本记录内」 |
 
-### 2.2 四条「声明被静默吞掉、字节因此错位」
+第 6 条尤其值得记：它就是**同一个缺陷的第二种拼写**（R1 修的正是「后一份声明静默覆盖前
+一份」），只是换了一个 JSON 转义写法。这和第一轮的 `--out` 撞输入（四次补拼写）是同一类
+教训：**判据落在「源文本」这一层时，等价写法永远比你想的多**。所以这一次改成按解码后的
+名字比较，而不是再补一条 `\u` 的枚举。
 
-- `JUSTIFIED RIGHT` 后接 `JUSTIFIED LEFT`：后者覆盖，落成左对齐，与**完全不写子句**
-  逐字节相同。0.1.10 已为六种子句立过「重复即拒」的判据，`JUSTIFIED` 漏在外面。
-- `BLANK.` / `BLANK WHEN.`：被当成完整的 `BLANK WHEN ZERO`，零值落盘从 `F0F0F0`
-  静默变成全空格 —— 方向与 0.1.16 修的「字符项上 BWZ 永不生效」正好相反
-  （那次是接受一个不生效的声明，这次是让没写全的声明生效）。
-- `PIC Z(3) COMP-3`：numeric-edited 项的 USAGE 被忽略，宽度按文本算，**报告 TYPE 列
-  却印 `COMP-3`**。同一判据在字符类 PIC 上已经生效（`PIC X(2) COMP-3` 被拒），
-  `Edited` 落进了 `_ => ()`。
-- `PIC A(2)P(3)` / `PIC X(3)V` / `PIC SX(2)`：`S`/`V`/`P` 被当空气，字段变窄、
-  其后每个字段偏移整体前移，`verify` 用同一份错布局照旧报 `byte-identical` ——
-  与 0.1.16 修的 `PIC 9(5)CRCR` 同形状。
-
-### 2.3 一条「承诺与实现相反」
-
-`OCCURS … DEPENDING ON CNTT`（目标名拼错）：解析期接受，`layout` 按上界展开并印
-`NOTE: … decode / encode / render_jsonl re-derive the actual element count`，
-而 `decode`/`encode` 一条都处理不了，报的是 `invalid numeric at offset 0`——
-偏移 0 上是一个完全合法的 `PIC 9(1)`。三处互相矛盾（解析接受 / 报告承诺 / 编解码失败），
-且错误类别与偏移都指错地方。现在解析期点名缺失目标，并附最接近的可用名字。
-
-### 2.4 三条合法输入被拒
-
-- 自由格式行首的负数 `VALUE`：`VALUE` 换行 `-5.` 被判成「续行符用在列 7 以外」，
-  而同一个 `-5` 写同行、写 `+5`、写成定长格式全通过 —— 词法器自己在行中任意位置
-  都按字面量读同一个 `-`。
-- `--help` 只在第一个 token 生效：`layout --copybook r.cpy --help` 报
-  `unknown option`，而 `layout --help --copybook=r.cpy` 又静默忽略后面的选项。
-  `API.md` 的表述本来没有位置限定。
-- `PIC X(45)` 收到 41 位 JSON 数字被拒，理由是「`Decimal` 装不下 38 位」——
-  该字段走纯文本路径、从不涉及 `Decimal`；同一串加引号就能过。
-
-### 2.5 五条报告撒谎
-
-§1 的六行里，`HOLES` 那两条（逐行标注）、汇总计数、TYPE 列宽、非 BMP 列宽，
-外加一条：三处解析期错误的列号被硬写成 1（缩进的 copybook 报 `2:1`、`1:1`，
-而项目在第 5 列；同一函数里其它错误都取 token 自己的行列）。
+第 3 条是另一种：**修过头**。上一轮为了不让文件级错误被记录级替换，把
+`expected == layout_len && actual == rec_len` 也当成了「整份文件都短」的证据 —— 而在 ODO
+上 `layout_len` 是静态上界，这个等式对「只有某一条短」同样成立。收敛判据的办法是只留
+一条充分条件（`actual == data_len`），而不是继续加子句。
 
 ---
 
-## 3. 四条文档契约对齐（外加三条撒谎）
 
-| 文档 | 漂移 | 处理 |
+| 记录项 | 裁决依据 | 结果 |
 |---|---|---|
-| `FIDELITY.md` §4 | 默认写法表把**有符号** zoned 正号写成 `0xF`（实现 `0xC`，IBM 题解 `PIC S9999 DISPLAY` +1234 = `F1 F2 F3 C4` 也是 `0xC`），而它自称「有测试锁定」—— 那条测试只测 packed | 表改 `0xC`；测试补上 zoned 三档（有符号正/负、无符号正），让「有测试锁定」这句话成立 |
-| `docs/implementation.md` §1 | `SIGN … SEPARATE` 写成「任意 PIC +1」；实际只有 zoned 数值项 +1，COMP 族 +0 | 限定到 zoned，并写明 COMP 族忽略该子句 |
-| `README.md` | 把 `0.1.16` 那次修复记作「第十三轮」，其余四份文档与 `git log` 都是第十二轮 | 改成第十二轮 |
-| `API.md` | `decode --format` 的默认值从未写出（实测 `jsonl`）；`--float-mode` 接受六种拼写而 usage/报错只写两种；wasm-gc 的 Advisory 说「一律丢弃」而实际只有 stdout 是机读正文时丢；行数契约没给组级 SYNC 空声明那一行留位置 | 全部补齐并逐条用 CLI 对拍 |
+| 重复 JSON 键 last-wins | RFC 8259 §4 允许实现选择拒绝；「后一份覆盖前一份、损坏的声明凭空消失」是仓内反复修过的形状 | 改为解析期拒绝，消息给两处字符位置 |
+| 组级 `OCCURS` 里 FILLER 只计一次 | 报告自己给出证据（3 行标注 / `HOLES: 3 segment(s)`），只有计数是 1 | 按祖先前缀展开倍数计，`NOTE` 口径写进文档 |
+| `SIGN` 的裸 `SEPARATE` | 解析器自己的报错文案已写出 IBM 语法 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`，而实现接受了缺位置词的写法并 `+1` 字节 | 收窄：裸 `SEPARATE` 与错序 `SEPARATE LEADING` 一律拒绝 |
+| `OCCURS 1 TO 5 TIMES` 无 `DEPENDING ON` | IBM 的变长表语法里 `TO` 与 `DEPENDING ON` 成对，GnuCOBOL / Micro Focus 接受定长上界；按上界展开不丢字节、不改偏移 | 维持接受，补测试把口径锁住并在代码里写明理由 |
 
-三条「读者会据此做错判断」的是前三条：`FIDELITY` 那行会让人把有符号 zoned 正数写成
-无符号形态；`implementation` 那张表会让人给 `S9(4) COMP SIGN IS SEPARATE` 记成 3 字节，
-其后每个字段偏移整体后移 1；README 的轮次号会让 `0.1.16` 的修复找不到出处。
-
----
-
-## 4. 方法论上的两点
-
-1. **六面并行 + 独立克隆**：每面不许看到别人的结论，于是**同一条链路的两端**被同时
-   看见（逐行标注 vs `HOLES`、汇总计数 vs 标注行数、报告面 TYPE 列 vs 数据面宽度、
-   `--out` 判据 vs 真正写盘的那个路径）。串行评审的盲区正是「上一轮修了一半，
-   下一轮只看修过的那一半」。
-2. **每条候选都要主评审复验**：24 条候选里，`--out D:rows.jsonl` 这一条在复验时被
-   降级 —— 实测它写的是 CWD 下一个字面文件名、并没有覆盖输入，于是只保留
-   「尾随点/尾随空格/`\\?\` 前缀」三条真覆盖，盘符相对则改成「判不出身份就拒绝写」。
-   「看起来可疑」不等于缺陷。
+四条里有三条的裁决依据**来自仓库自己**（内部矛盾 + 自己写出的 IBM 语法），不需要外部权威；
+只有第 4 条是两种生态读法之间选一个，所以选了「不丢信息」的那一边并显式记录。
 
 ---
 
-## 5. 回归
+## 4. 第一轮「记录不改」的四条，怎么裁决的
+
+| 记录项 | 裁决依据 | 结果 |
+|---|---|---|
+| 重复 JSON 键 last-wins | RFC 8259 §4 允许实现选择拒绝；「后一份覆盖前一份、损坏的声明凭空消失」是仓内反复修过的形状 | 改为解析期拒绝（收敛轮再补上转义拼写） |
+| 组级 `OCCURS` 里 FILLER 只计一次 | 报告自己给出证据（3 行标注 / `HOLES: 3 segment(s)`），只有计数是 1 | 按祖先前缀展开倍数计 |
+| `SIGN` 的裸 `SEPARATE` | 解析器自己的报错文案已写出 IBM 语法，而实现接受了缺位置词的写法并 `+1` 字节 | 收窄：裸 `SEPARATE` 与错序一律拒绝 |
+| `OCCURS 1 TO 5 TIMES` 无 `DEPENDING ON` | IBM 的变长表语法里 `TO` 与 `DEPENDING ON` 成对，GnuCOBOL / Micro Focus 接受定长上界 | **维持接受**，补测试锁口径并写明理由 |
+
+四条里有三条的裁决依据**来自仓库自己**（内部矛盾 + 自己写出的 IBM 语法），不需要外部
+权威；只有第 4 条是两种生态读法之间选一个，所以选了「不丢信息」的那一边并显式记录。
+
+---
+
+## 5. 方法论：三件事值得留档
+
+1. **并行 + 独立克隆**。每个面拿不到别人的结论，于是「同一条链路的两端」被同时看见。
+   第一轮的「标注 vs HOLES」、第二轮的「encode vs verify」「`find` 在两个方向上相反」
+   都是这么找出来的。
+2. **每条候选都由主评审复验，允许降级**。第一轮 24 条里降级 1 条（`--out D:name` 实测
+   没有覆盖输入）；第二轮 30 条里降级若干（见 §7）。「看起来可疑」不等于缺陷。
+3. **交叉验证会互相拆台，要认**。第二轮的 `O3`/`O4` 测试用的是「外层 `OCCURS` 里放 ODO」
+   的夹具 —— 而同一轮新加的「ODO 目标不可变址」判据正好把那种 copybook 判成非法。
+   这不是谁错：夹具要做的事（运行期几何与静态上界不同）与 IBM 的禁令撞了，
+   修法是把夹具换成合法形态（计数器提到 01 层），而不是放宽判据。
+
+---
+
+## 6. 回归
 
 | 门 | 结果 |
 |---|---|
-| `moon test`（默认 wasm） | 1187 / 1187 |
-| `moon test --target wasm-gc` | 1187 / 1187 |
-| `moon test --target js` | 1187 / 1187 |
+| `moon test`（默认 wasm） | 1332 / 1332 |
+| `moon test --target wasm-gc` | 1332 / 1332 |
+| `moon test --target js` | 1332 / 1332 |
 | `moon check`（wasm / wasm-gc / js） | 0 错误 |
 | `moon fmt --check` | 干净 |
 | `moon build --target wasm` | 通过 |
-| `moon info` 接口快照 | 无变化（本轮没有加/改公开类型与函数） |
+| `moon info` 接口快照 | 变更两处（见下） |
 
-新增 92 条测试，每条都实测过「改回旧行为即变红」（个别是对照条）：
+接口快照的变更（0.x 允许，已写进 `API.md`）：`SyncSummary` 新增 `inserted_slack : Int32`，
+新增 `pub fn layout_sync_warning_for(SyncSummary) -> String`。另有**值语义**变更（签名不变）：
+`FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 现在存唯一绝对路径。
 
-| 文件 | 条数 | 锁什么 |
+新增测试 237 条（1095 → 1332），分三批：
+
+| 批 | 文件 | 条数 |
 |---|---|---|
-| `src/review14_parser_clause_test.mbt` | 18 | 重复 JUSTIFIED / BWZ、残缺 BLANK、编辑型 + 数值 USAGE、A/X/N 上的 S/V/P |
-| `src/review14_parser_odo_test.mbt` | 5 | `DEPENDING ON` 目标必须存在、最接近名字提示、合法 ODO 不误伤 |
-| `src/review14_parser_negative_value_test.mbt` | 4 | 自由格式行首 `-5.` / `+5.` 通过，`- 5.` 仍拒 |
-| `src/review14_parser_column_test.mbt` | 6 | 三处错误的行列取 token 自己的列 |
-| `src/review14_layout_test.mbt` | 10 | SYNC 标注 ⇔ `HOLES` 同源、`affected_leaves` 按展开叶子、TYPE 列宽、非 BMP 列宽、doc anchor |
-| `src/review14_table_width_wbtest.mbt` | 5 | 非 BMP 宽字符 = 2 列、按码点算宽度、三行列数相等 |
-| `src/review14_c1_float_literal_collapse_test.mbt` | 7 | 非零字面量塌成 0 一律拒（hfp/ieee × COMP-1/COMP-2） |
-| `src/review14_c2_sign_nibble_b_test.mbt` | 8 | B/D 同为负号、无符号六格、B 写回 `F0 F0 B0` |
-| `src/review14_c3_decimal_literal_domain_test.mbt` | 5 | 38 位守卫只作用于定点字段，字符类原样落盘 |
-| `src/review14_c4_float_hex_invalid_cell_test.mbt` | 5 | 非法单元格不被旁路键放过；null/缺键仍物化 |
-| `src/decimal_float_scale_test.mbt`（改写） | +1 | 309 落成真 denormal；超值域报错；零系数不产生 NaN |
-| `cmd/copybook/review14_out_path_win32_wbtest.mbt` | 8 | 尾随点/空格、`\\?\`、盘符相对、`..` 折叠、正常写入不误拦 |
-| `cmd/copybook/review14_help_position_wbtest.mbt` | 6 | `--help` 在键位生效、值位与 `--` 之后仍错 |
-| `cmd/copybook/review14_float_mode_contract_wbtest.mbt` | 4 | usage / 报错 / 实际接受同源，六个别名语义正确 |
+| 第一轮 | `review14_*`（13 个）+ `cmd/copybook/review14_*`（3 个）+ 改写的 `decimal_float_scale_test` | 92 |
+| 第二轮 | `review15_pa1..pa9`（9 个）、`review15_o1..o6`（6 个）、`review15_d1..d3`（3 个）、`review15_r1..r4`（4 个）、`cmd/copybook/review15_c1..c4`（4 个） | 137 |
+| 收敛复核 | `review15_confirm_test.mbt`（5 条）、`cmd/copybook/review15_confirm_wbtest.mbt`（3 条） | 8 |
 
-`src/decimal_float_scale_test.mbt` 里被改写的那条测试值得单独记一句：它原来断言
-`Decimal(1, 309)` 编成 `+0`、`Decimal(1, -309)` 编成 `+Inf`，理由是「`pow10(309)` 已溢出，
-所以短路」—— 那是**实现理由**，不是语义裁定，而它锁住的正是错值（`10^-309` 在
-binary64 里可表示）。改写的版本断言「309 必须非零且量级正确」「超值域必须报错」，
-`|scale| <= 308` 的逐位结果一字未动。
+其中 12 条既有测试的**断言值**因契约变更而更新（`SIGN` 的合法拼写、`EDITED(n)` → 模式串、
+JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语义意图未变。
 
 ---
 
-## 6. 记录、不改（四条）
+## 7. 仍然无法裁决的（不是没看见）
 
-1. **重复 JSON 键 last-wins**：`{"__nibbles":{坏},"__nibbles":{}}` 后一份覆盖前一份、
-   `exit 0`。`core/json` 不报告重复键，要拒绝得自写键扫描；边界已写进 `API.md` §6。
-2. **组级 `OCCURS` 里的 FILLER** 在 `affected_leaves` 里只计一次（`all_fields` 对组级
-   `OCCURS` 不展开）。FILLER 从不被逐行标注，不产生新的报告矛盾；要彻底一致需把
-   FILLER 也按元素展开登记，属于布局层登记口径的改动。
-3. **`SIGN` 的裸 `SEPARATE` / 裸 `LEADING`**：`SIGN SEPARATE LEADING` 被拒而
-   `SIGN SEPARATE` 被接受。仓库内没有 IBM 的 `SIGN` 子句语法图，无法裁决「`SIGN`
-   本身是否必需词」。
-4. **`OCCURS 1 TO 5 TIMES`（不写 `DEPENDING ON`）**按定长上界展开：IBM 的变长表格式
-   里 `TO` 与 `DEPENDING ON` 成对，GnuCOBOL 则接受定长上界，两种读法都能自圆其说。
-
----
-
-## 7. 覆盖面（说清「没找到」才可信）
-
-六个面系统扫过、**判定不是缺陷**的形态（避免下一轮重复劳动）：
-
-- **parser/lexer**：`PIC` 的 `V`/`P`/`S` 边界、18 与 31 位分界、`A`/`X`/`9` 组合、
-  `N` 与 `X` 混用、`OCCURS 0 TO n`、上下界倒置、`SIGN` 三种语序 + `SEPARATE`、
-  `JUSTIFIED` 缺省与非法类别、CRLF/裸 CR/BOM/tab/无末尾句点/一行两语句、
-  空文件与纯注释文件、列 7 的 `*`/`-`/`D`、列 73-80 标识区、续行拼字面量、
-  `OCCURS_EXPANSION_LIMIT`、66/88 不产字段。
-- **layout/output**：400 例随机 copybook 的五条几何不变量 0 违例；README 的 SYNC 例题
-  `A@0/B@2/C@4/len5`；组级 `OCCURS` 尾部 slack；多 `01` 取 max；40KB 记录；
-  `compile_layout` 幂等；hole 合并；`find()` 行为。
-- **codec**：HFP 与 IEEE 各 3000 条随机记录往返、cp037 全 256 项、34 条
-  `COMP`/`COMP-5` 边界矩阵、31 位 `COMP-3`、带回绕的 scale/`P` 缩放、
-  `NATIONAL` 代理对与容量、负零矩阵、`BLANK WHEN ZERO` 三种零形态。
-- **jsonl 旁路**：`parse_jsonl_row` 与 `parse_jsonl_rows` 7/7 一致；四类旁路键的
-  几何/长度/严格性对拍；`__tail_gap` 的「比当前空洞短」容忍（已声明）。
-- **CLI**：五条入口对坏布局给同一 `FieldOutOfBounds`；`--record-length` 四分支；
-  空数据与空 JSONL 的退出码；错误 offset 与行号对齐；wasm-gc 的 stdout/stderr 分流。
-- **docs**：112 个可判定断言逐条转成命令（含 README 示例、`examples/*` 的输出逐字符、
-  字节宽度表的每一格、`--out` 五种已覆盖拼写、wasm-gc 三行表）。
+1. **编辑型里的 `0` 算不算「数字位」**：`PIC 9(31)0` 被按「32 位数字位」拒绝，而 IBM 符号表
+   把 `0` 归为插入字符。要改得先有《PICTURE clause》符号表原文；代码与
+   `docs/implementation.md` 的写法自洽，两种读法都能自圆其说。
+2. **`PIC 9(3)V`（尾随 `V`、无小数位）**被归一成 `9(3)`：若合法，这是又一处「报告丢失声明形状」；
+   若非法，应拒绝。仓内无判据。
+3. **`REDEFINES FILLER`** 被拒（`REDEFINES target 'FILLER' not found`）：IBM 各家在这处分歧，
+   仓内无权威例题。
+4. **`--format table` 的 `OCCURS` 列头**不带下标（三列都印 `A`）：列序即下标，字节与数值都对，
+   属可读性取舍。
+5. **cp037 的 `0xCA`（U+00AD 软连字符）**在文本字段里被 decode 拒收，encode 侧同样拒收
+   （同一判据的两处落点，不矛盾）；主机侧真实数据会不会出现无法验证。
+6. **`77` 夹在 `01` 下属项中间**、**空组静默零宽消失**、**`OCCURS 1 TO 5` 之外的 `TO` 变体**：
+   输入本身非法或零字节影响，正确行为（拒 vs 保留）无判据。
 
 ---
 
-## 8. 状态
+## 8. 覆盖面（说清「没找到」才可信）
 
-`0.1.17` 已发布到 mooncakes.io。文档同步：`CHANGELOG.md`（0.1.17 条目）、
-`API.md`（解析期新增拒绝、`Decimal` 的 scale 域、符号半字节合法集、`__float_hex` 三档、
-38 位守卫作用面、SYNC 标注判据与计数口径、TYPE 列宽、行数契约、`--out` 的 Win32 归一、
-帮助词位置、`--float-mode` 六拼写、`--format` 默认值、wasm-gc 诊断落点）、
-`FIDELITY.md`（默认写法表、`Decimal` 的 scale 档）、`SCOPE.md`（版本锚点、新增拒绝项）、
-`README.md`（版本、轮次号、支持子集、`--out` 注）、`docs/implementation.md`
-（`SIGN … SEPARATE` 的字节数行）、`INVARIANTS.md`（新增 P-8）、`PLAN.md` 与
-`docs/DEMO.md`（测试条数 1187）。
+- **第一轮**：parser/lexer 209 点、layout+output 38 点、codec 100 点、jsonl 85 点、CLI 48 点、
+  文档 112 点。
+- **第二轮**：parser 深水 52 点、PIC/编辑型 84 点、布局几何 38 点、decode 63 点、fuzz 74 点
+  （随机 copybook × 数据）、CLI 85 点、文档 39 点。
+- 系统扫过并**判定不是缺陷**的形态：400 例随机 copybook 的几何不变量 0 违例；HFP/IEEE 各
+  3000 条随机记录往返；cp037 全 256 项；34 条 `COMP`/`COMP-5` 边界矩阵；31 位 `COMP-3`；
+  1324 条 `moon test` 里的全部既有锁定；`--out` 五种已覆盖拼写；wasm-gc 三行诊断表；
+  报告行数契约的六种组合。
+
+---
+
+## 9. 状态
+
+`0.1.17` 与 `0.1.18` 均已发布到 mooncakes.io。文档同步：`CHANGELOG.md`（0.1.17 / 0.1.18 两条）、
+`API.md`（解析期拒绝、`Decimal` scale 域、符号半字节、`__float_hex` 三档、38 位守卫作用面、
+SYNC 标注判据与计数口径、`find` 四步、`SyncSummary.inserted_slack`、TYPE 列、
+`--out` 的 Win32 与内容同一性、帮助词位置、`--float-mode` 六拼写、`--format` 默认值、
+wasm-gc 诊断落点、**新增 §6.1「同一行再渲染一次」与 §6.2「保留键与解析错误面」**）、
+`FIDELITY.md`（默认写法表、`Decimal` scale 档、`-0` 在表格里）、`SCOPE.md`（版本锚点、
+新增拒绝项、`SIGN` 语法、`TO` 定长读法）、`README.md`（版本、轮次号、支持子集、编辑型位置判据）、
+`docs/implementation.md`（`SIGN … SEPARATE` 字节数、编辑型位置、§13/§14 两条新增）、
+`INVARIANTS.md`（P-12…P-18、C-10）、`PLAN.md` 与 `docs/DEMO.md`（测试条数 1324）。

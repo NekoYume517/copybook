@@ -49,11 +49,14 @@ fn soc_err(cb : String) -> String {
 
 ///|
 test "SIGN on a character item is rejected instead of inventing a sign byte" {
+  // review15 R3 之后，`SIGN SEPARATE`（缺 LEADING/TRAILING）与裸 `SEPARATE`
+  // 会在**语法**层被拒 —— 那会把这条测试的意图（字符项没有符号位置）遮住。
+  // 这里全部改用规范写法，让报文仍然落在「SIGN 只能用于数值项」上。
   for
     cb in [
-      "01 R.\n    05 A PIC X(5) SIGN IS SEPARATE.\n", "01 R.\n    05 A PIC X(5) SIGN IS LEADING SEPARATE.\n",
-      "01 R.\n    05 A PIC X(5) SIGN IS LEADING.\n", "01 R.\n    05 A PIC A(4) SIGN SEPARATE.\n",
-      "01 R.\n    05 A PIC N(3) SIGN SEPARATE.\n", "01 R.\n    05 A PIC X(5) SEPARATE.\n",
+      "01 R.\n    05 A PIC X(5) SIGN IS TRAILING SEPARATE.\n", "01 R.\n    05 A PIC X(5) SIGN IS LEADING SEPARATE.\n",
+      "01 R.\n    05 A PIC X(5) SIGN IS LEADING.\n", "01 R.\n    05 A PIC A(4) SIGN IS TRAILING SEPARATE.\n",
+      "01 R.\n    05 A PIC N(3) SIGN IS TRAILING SEPARATE.\n", "01 R.\n    05 A PIC X(5) SIGN IS TRAILING SEPARATE CHARACTER.\n",
     ] {
     let msg = soc_err(cb)
     assert_true(msg != "ok")
@@ -81,11 +84,15 @@ test "numeric SIGN ... SEPARATE still adds exactly one sign byte" {
   inspect(zoned.find("R.A").unwrap().byte_length, content="4")
   // COMP / COMP-3 / COMP-1 的符号在表示内部：SIGN 不产生额外字节（照 IBM 忽略）
   let packed = compile_layout(
-    parse_copybook("01 R.\n    05 A PIC S9(3) COMP-3 SIGN IS SEPARATE.\n"),
+    parse_copybook(
+      "01 R.\n    05 A PIC S9(3) COMP-3 SIGN IS TRAILING SEPARATE.\n",
+    ),
   )
   inspect(packed.find("R.A").unwrap().byte_length, content="2")
   let float = compile_layout(
-    parse_copybook("01 R.\n    05 A PIC S9(4) COMP-1 SIGN IS SEPARATE.\n"),
+    parse_copybook(
+      "01 R.\n    05 A PIC S9(4) COMP-1 SIGN IS TRAILING SEPARATE.\n",
+    ),
   )
   inspect(float.find("R.A").unwrap().byte_length, content="4")
 }

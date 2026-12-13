@@ -147,7 +147,10 @@ pub(all) struct RecordLayout {
 /// 权威口径 = 「**被 SYNC 影响的基本项数**」：`fields` 里 `is_synced` 的叶子
 /// **加** `all_fields` 里的 FILLER（FILLER 占字节但不是可解码叶子，不进
 /// `fields` 是既有契约），两者都要求 `sync_alignment_boundary > 0` 且不是
-/// REDEFINES 视图。
+/// REDEFINES 视图。FILLER 那半边要按**它所属组级 `OCCURS` 的展开倍数**计
+/// （`all_fields` 里一条声明只有一份条目，而记录里有 n 个，见
+/// `filler_occurs_multiple`）—— 否则组级 `OCCURS` 里的一个 FILLER 会报 1，
+/// 而同一份报告的 `HOLES` 报 n 段。
 ///
 /// 用 `fields` 而不是 `all_fields` 的理由（2026-12-13 第十四轮评审，L3）：
 /// `fields` 是**摊平后的叶子**——组级 `OCCURS` 的每一次出现都在里面，也正是
@@ -169,6 +172,11 @@ pub(all) struct SyncSummary {
   /// 不产生 slack，不计入（2026-12-10 修正：此前把所有继承 SYNC 的叶子都
   /// 数进来，NOTE 因此谎称「slack bytes are inserted」）。
   affected_leaves : Int32
+  /// review15 O5：**真的插了 slack 字节**的基本项数（判据与 `render_layout`
+  /// 的逐行标注同源：起点前一字节有没有被非视图字段覆盖）。`affected_leaves`
+  /// 是「受 SYNC 影响、偏移按 IBM 规则算」的项数，两者的差就是「本来就落在
+  /// 边界上、一个字节都没挪」的那些。
+  inserted_slack : Int32
   /// 声明了 SYNC 却**没有**影响任何基本项的组项路径（源文件里的「空声明」）
   inert_groups : Array[String]
 }
@@ -222,12 +230,55 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
       lit.push(f)
     }
   }
+  // **组项在 `all_fields` 里保留 `occurs`**（组级摊平只重写 `fields`），所以
+  // 「某个组级 OCCURS 展开了几次」可以从这张表直接读到。键是小写路径。
+  let group_occurs : Map[String, Int32] = Map([])
+  for g in self.all_fields {
+    if g.is_group && g.occurs > 1 {
+      let key = g.path.to_lower()
+      match group_occurs.get(key) {
+        Some(_) => ()
+        None => group_occurs[key] = g.occurs
+      }
+    }
+  }
   for f in self.all_fields {
     if f.name == "FILLER" && qualifies(f) {
-      lit.push(f)
+      // **FILLER 要按所属组级 OCCURS 的展开倍数计**（2026-12-13 第十五轮
+      // 评审，R2）：`all_fields` 里一条声明只有一份 FILLER 条目，而
+      //   `05 T OCCURS 3 TIMES. 10 FILLER PIC S9(4) COMP SYNC. 10 A X(2).`
+      // 的记录里有 **3 个**被对齐的 FILLER 区（`HOLES: 3 segment(s)`）。
+      // 不乘倍数的后果就是本函数自己的两个数字打架：汇总说 1、报告标 3 段。
+      //
+      // 倍数沿 FILLER 路径的**祖先前缀**累乘：`R.T.U.FILLER` 查 `R`、
+      // `R.T`、`R.T.U`，于是嵌套组级 OCCURS（2 × 3）自然得到 6。乘数是
+      // 1 的情形（无 OCCURS / `OCCURS 1`）行为不变。
+      //
+      // 注意叶子级 FILLER 的 OCCURS：那种形态在**叶子分支**就已经摊平进
+      // `all_fields`（`R.FILLER(1)..(n)`，各自 occurs=1），祖先前缀上没有
+      // 组级 OCCURS，乘数恒为 1 —— 不会被乘两次。
+      let times = filler_occurs_multiple(f.path, group_occurs)
+      for _k = 0; _k < times; _k = _k + 1 {
+        lit.push(f)
+      }
     }
   }
   let affected = lit.length().to_int()
+  // **真的插了 slack 的项数**（2026-12-13 第十五轮评审，O5）：`affected` 只说
+  // 「这些项的偏移按 IBM 规则算」，其中相当一部分本来就落在边界上、一个字节
+  // 都没挪（`05 X PIC S9(4) COMP. 05 T OCCURS 3 TIMES. 10 Y X(2). 10 B S9(4)
+  // COMP SYNC.` 里的三个 B 分别在 4/8/12，全是 already aligned、报告零 HOLES）。
+  // 汇总 NOTE 若只看 `affected` 就会对它们谎称「slack bytes are inserted」。
+  //
+  // 判据**必须与逐行标注同源**：`sync_slack_precedes`（`output.mbt`，报告里
+  // 决定 `slack bytes precede` / `already aligned` 的同一个函数）。两处各写
+  // 一份判据就又是「一处按声明数、一处按叶子数」的半改形态。
+  let mut inserted : Int32 = 0
+  for f in lit {
+    if sync_slack_precedes(self, f) {
+      inserted = inserted + 1
+    }
+  }
   // 「空声明」：组项带 is_synced，但它的跨度内没有任何被点亮的**基本项**。
   // 只判组项 —— 叶子自己带标志的情形已经在 `affected` 里数过了。用
   // `is_group` 而不是「path 不在 fields 里」判组，FILLER 才不会被误判。
@@ -255,7 +306,35 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
       inert.push(g.path)
     }
   }
-  { affected_leaves: affected, inert_groups: inert, }
+  { affected_leaves: affected, inserted_slack: inserted, inert_groups: inert, }
+}
+
+///|
+/// 一个 FILLER 条目（`all_fields` 里的那条声明）实际在记录里出现几次：
+/// 沿它的路径祖先前缀累乘组级 `OCCURS`。
+///
+/// `R.T.U.FILLER` 查 `R`、`R.T`、`R.T.U` 三层的组项；最后一段（FILLER 自己
+/// 的名字）后面没有 `.`，所以它自己的 `occurs` 不进来 —— 叶子级 `OCCURS`
+/// 的 FILLER 是在布局层就摊平成 `FILLER(1)..(n)` 多条条目的，再乘一次
+/// 就会重复计数（见 `sync_summary` 的注释）。
+///
+/// 查不到（普通叶子、没有组级 OCCURS、`OCCURS 1`）都返回 1。
+fn filler_occurs_multiple(
+  path : String,
+  group_occurs : Map[String, Int32],
+) -> Int32 {
+  let cs = path.to_array()
+  let n = cs.length()
+  let mut m : Int32 = 1
+  for j = 0; j < n; j = j + 1 {
+    if cs[j] == '.' {
+      match group_occurs.get(path[0:j].to_owned().to_lower()) {
+        Some(k) => m = m * k
+        None => ()
+      }
+    }
+  }
+  m
 }
 
 ///|
@@ -453,7 +532,8 @@ fn group_pic(byte_length : Int32) -> PicClause {
 /// layout with InvalidNumeric」—— 数据面放行、报告面断言拒绝，同一份布局两
 /// 个结论。现在两边用同一条推导，越域判据只剩「真的会让渲染循环炸掉」的那些。
 ///
-/// 非 `Numeric` 类别不展开 scale（`Edited` 打的是 `EDITED(digits)`），所以
+/// 非 `Numeric` 类别不展开 scale（`Edited` 回放源模式串 `pic_text`，见
+/// `pic_type_name` 的编辑型分支），所以
 /// 手建的荒谬 scale 在那里不会造成任何循环 —— 与数据面「不产出 `Decimal`
 /// 就跳过守卫」保持同一口径。
 fn pic_is_reportable(pic : PicClause) -> Bool {
@@ -511,11 +591,30 @@ pub fn pic_type_name(pic : PicClause) -> String {
       sb.write_string(pic.digits.to_string())
       sb.write_string(")")
     }
-    Edited => {
-      sb.write_string("EDITED(")
-      sb.write_string(pic.digits.to_string())
-      sb.write_string(")")
-    }
+    Edited =>
+      // **编辑型的 TYPE 必须能区分形状**（2026-12-13 第十五轮评审，O6）。
+      // 旧实现印 `EDITED(digits)`，而 `digits` 只是整数位数：
+      //
+      //     PIC ZZ9        (3 字节)  → EDITED(3)
+      //     PIC ZZ9.99-    (7 字节)  → EDITED(3)
+      //     PIC 9(3)CR     (5 字节)  → EDITED(3)
+      //     PIC $$,$$9.99  (9 字节)  → EDITED(1)
+      //
+      // 两个宽度、模式都不同的字段印出同一串，报告就没法回答「这条记录的
+      // 那几个字节到底是什么形状」。编辑型的宽度由**模式串的每个字符位置**
+      // 决定（数字位 + 小数点 + 货币符 + 逗号 + 符号 CR/DB），没有「位数」
+      // 这个中间量可用，所以直接回放源模式串（`pic_text`，解析层按大写保存，
+      // 含 `9(3)` 这种重复写法）。
+      //
+      // `pic_text` 为空只可能来自手建的 `PicClause`（`pic_type_name` 是 pub，
+      // 手建是本项目承认的用法）：那种情况没有形状可回放，保持旧串。
+      if pic.pic_text != "" {
+        sb.write_string(pic.pic_text)
+      } else {
+        sb.write_string("EDITED(")
+        sb.write_string(pic.digits.to_string())
+        sb.write_string(")")
+      }
     Numeric => {
       // P 的形态由 digits / scale / storage_digits 三者反推（CB-B9）：
       //   - 前导 P：digits == 0，scale > storage_digits（多出来的是 P 位）
@@ -1590,25 +1689,93 @@ pub fn compile_layout_with_float_mode(
 ///|
 /// 按名字查字段，大小写不敏感，支持 `RECORD.FIELD.SUB` 点分路径。
 ///
-/// 查找顺序：
-///   1. 完全匹配 path（大小写不敏感）
-///   2. 完全匹配 name（大小写不敏感）
-///   3. 后缀匹配：`NAME` 能命中 `RECORD.GROUP.NAME`
+/// ## 查找规则（2026-12-13 第十五轮评审，O4：四个有序步骤）
 ///
-/// 后缀匹配是为了让 CLI 的 `--field CUST-ID` 这类简写可用，同时不牺牲精确性：
-/// 若后缀命中多个，返回**第一个**（按 offset 排序），不做歧义报错 —— 这是
-/// 查询辅助函数，不是数据入口。
+/// 1. **精确命中 `fields`** —— 摊平展开后的**叶子**（组级 `OCCURS` 的每一次
+///    出现都在里面，带下标：`R.T.A(1)`、`R.T.N(2)`）→ 返回它；
+/// 2. **不带下标的路径**：若 `fields` 里存在 `name(1)` → 返回**第一个元素**
+///    （`R.T.A` → `R.T.A(1)`、`R.A` → `R.A(1)`）。裸路径的后备语义是「第一项」
+///    （与 `field_value` / API §5 一致），不是「所有元素都命中」；
+/// 3. **精确命中 `all_fields`** —— 未展开的声明路径、FILLER、组项（`R.T`、
+///    `R.FILLER`、`R.G`）→ 返回它。它们不是可解码叶子，但仍是合法查询目标
+///    （`--field` 是查询辅助，不是数据入口）；
+/// 4. **名字 / 后缀匹配**：`NAME` 能命中 `RECORD.GROUP.NAME`。多条命中时返回
+///    **第一个**（按偏移排序），不做歧义报错。
+///
+/// ## 为什么这四条要写死
+///
+/// 旧实现**只扫 `all_fields`**，于是同一个 `OCCURS` 在两个方向各错一次：
+///
+/// ```text
+/// 05 T OCCURS 3 TIMES. 10 A PIC X(1).
+///   find("R.T.A(1)") → None        （展开的叶子只进 fields）
+///   find("R.T.A")    → Some        （未展开的声明路径）
+/// 05 A PIC X(1) OCCURS 3 TIMES.
+///   find("R.A(1)")   → Some
+///   find("R.A")      → None        （摊平后 fields / all_fields 都只有 A(1..3)）
+/// ```
+///
+/// 反向的组级 OCCURS 与正向的叶级 OCCURS 各说各话，调用方无法预测
+/// `find("X")` 会不会命中。第 2 步不只是对称性：**decode / encode 侧的 ODO
+/// 目标解析依赖它** —— 源文件写 `DEPENDING ON N`（未展开路径 `R.T.N`），而
+/// 记录里的键是 `R.T.N(1)`；返回未展开条目会让按值求次数直接报
+/// `OCCURS DEPENDING ON object 'R.T.N' is missing from the row`。
 pub fn RecordLayout::find(
   self : RecordLayout,
   name : StringView,
 ) -> FieldLayout? {
   let needle = name.to_owned().to_lower()
-  for f in self.all_fields {
+  // 1) 展开后的叶子：精确路径（含下标）
+  for f in self.fields {
     if f.path.to_lower() == needle {
       return Some(f)
     }
   }
+  // 2) 不带下标的路径 → 第一个元素（裸路径 = 第一项）
+  //
+  // **嵌套 OCCURS 要把每层的下标都剥掉再比**（第十五轮复核 fuzz2-F1）：
+  // `05 G OCCURS 3. 10 F OCCURS 2. 15 X PIC X(1).` 的叶子路径是
+  // `R.G.F(k)(j)`，只补一个 `(1)` 会让 `find("R.G.F")` 返回 None，而
+  // `encode_record` 对同一个裸路径是认的（写到第一个元素）—— 同一条路径
+  // 两个入口一个认一个不认。
+  if !has_open_paren(needle) {
+    let mut best : FieldLayout? = None
+    for f in self.fields {
+      let p = f.path.to_lower()
+      if strip_all_subscripts(p) == needle {
+        match best {
+          None => best = Some(f)
+          Some(cur) => if f.offset < cur.offset { best = Some(f) }
+        }
+      }
+    }
+    match best {
+      Some(_) as hit => return hit
+      None => ()
+    }
+  }
+  // 3) 未展开的声明路径 / FILLER / 组项
+  //
+  // **但「部分下标链」的残片不算**（同上）：叶级 OCCURS 摊平时会在
+  // `all_fields` 留下 `R.G.F(1)` 这种既不是记录键、也不是声明路径的中间形态，
+  // 把它当命中会让调用方拿到一个 `encode_record` 根本不认的路径。
   for f in self.all_fields {
+    if f.path.to_lower() == needle {
+      // 摊平留下的「部分下标链」（`R.G.F(1)` 之于 `R.G.F(1)(1)`）不是记录键，
+      // 也不在声明里 —— 只有当同一条路径真的出现在 `fields` 里才算命中。
+      if has_open_paren(f.path) && !fields_have_path(self, f.path) {
+        continue
+      }
+      return Some(f)
+    }
+  }
+  // 4) 裸名与后缀匹配
+  for f in self.all_fields {
+    if f.name.to_lower() == needle {
+      return Some(f)
+    }
+  }
+  for f in self.fields {
     if f.name.to_lower() == needle {
       return Some(f)
     }
@@ -1619,7 +1786,71 @@ pub fn RecordLayout::find(
       return Some(f)
     }
   }
+  for f in self.fields {
+    if f.path.to_lower().has_suffix(suffix) {
+      return Some(f)
+    }
+  }
   None
+}
+
+///|
+/// 把路径尾部的**全部**下标组剥掉：`R.G.F(2)(3)` → `R.G.F`，`R.T.A(1)` → `R.T.A`。
+///
+/// 只服务 `RecordLayout::find` 的第 2 步：嵌套 `OCCURS` 把每层下标都堆在尾部
+/// （`R.G.F(k)(j)`），只剥一层会让裸路径查不到。
+fn strip_all_subscripts(s : StringView) -> String {
+  let mut out = s.to_owned()
+  while out.has_suffix(")") {
+    let n = out.length()
+    let mut depth = 0
+    let mut cut = -1
+    let mut i = n - 1
+    while i >= 0 {
+      let c = out[i].to_int()
+      if c == 0x29 {
+        depth = depth + 1
+      } else if c == 0x28 {
+        depth = depth - 1
+        if depth == 0 {
+          cut = i
+          break
+        }
+      }
+      i = i - 1
+    }
+    if cut <= 0 {
+      break
+    }
+    out = out[0:cut].to_owned()
+  }
+  out
+}
+
+///|
+/// `fields` 里有没有这条精确路径（大小写不敏感）。
+fn fields_have_path(layout : RecordLayout, path : StringView) -> Bool {
+  let needle : String = path.to_lower().to_owned()
+  for f in layout.fields {
+    if f.path.to_lower() == needle {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// 路径里有没有下标括号（`R.T.N(1)` → true，`R.T.N` → false）。
+///
+/// 只服务 `RecordLayout::find` 的第 2 步：带下标的查询一律走精确匹配，
+/// 不给它补一个 `(1)`。
+fn has_open_paren(s : StringView) -> Bool {
+  for i = 0; i < s.length(); i = i + 1 {
+    if s[i] == '(' {
+      return true
+    }
+  }
+  false
 }
 
 ///|

@@ -332,15 +332,14 @@ SYNC 同一形状：错得很稳定。
 ### P-11 非零浮点值不得塌成 0 / ±Inf
 
 **陈述**：`Decimal`（含 `from_parts` 造的极端 scale）与 JSONL 浮点字面量在转成
-HFP / IEEE binary64 时，若幅值非零而结果为 0 或 ±Inf，一律报错。`|scale| <= 308`
+HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非零而结果为 0 或 ±Inf，一律报错。`|scale| <= 308`
 的舍入结果不变；`scale = 309` 落成真 denormal（10^-309 在 binary64 里可表示）。
 
 **为什么需要**：`00 00 00 00` 是**合法**的 +0，所以「非零值塌成 0」产出的记录在
 字节层面完全正常，`verify` 也发现不了（这一行根本没进过 decode）。与 CB-20-3
 「静默补 `0x40`」同一形状：静默修正产出的是合法字节。
 
-**判据**：IEEE 754 binary64 的值域（最小非零 denormal 约 `4.94e-324`）与 IBM HFP
-的下界 `2^-260`。
+**判据**：IEEE 754 的值域 —— `COMP-1`（binary32）最小非零 `2^-149`、`COMP-2`（binary64）最小非零 `2^-1074`（denormal 下界约 `4.94e-324`）—— 与 IBM HFP 的下界 `2^-260`。
 
 **锁**：`src/review14_c1_float_literal_collapse_test.mbt`（7 条）、
 `src/decimal_float_scale_test.mbt`。
@@ -355,3 +354,130 @@ HFP / IEEE binary64 时，若幅值非零而结果为 0 或 ±Inf，一律报错
 **教训**：文档内部的矛盾不会被任何测试发现。「默认值表」这种浓缩表述必须与紧邻
 的字节示例交叉核对，且核对方式是**跑**而不是读 —— 与 C-7 的「判据被自己的文档
 污染」是同一类失败的另一半：那次是文档骗过了审计，这次是文档骗过了自己。
+
+## 2026-12-13 第六轮（第十五轮评审）：语法边界与「同一份数据的两个入口」
+
+这一轮的缺陷形状分成两族，判据都不是自洽检查：
+
+- **族 A：数据描述项的边界由句法决定，不由「看得下去」决定。** 少一个句点就少
+  一整条数据项；`SIGN` 少一个位置词就没有字节布局；`DEPENDING ON` 的目标名同名
+  时「猜一个」等于让 decode 读错计数器。这三种都**不会**让 `decode ∘ encode`
+  变红 —— 错得稳定，与 C-7 / P-4 同形。
+- **族 B：同一个库的中心两条入口说法不同。** `decode_record` / `decode_record_ordered`、
+  `render(decode(x))` / `render(parse(render(decode(x))))`、JSONL 里的 `-0` 与表格里的
+  `-0`、`find` 对组级与叶级 `OCCURS` 的两个方向。判据是**把两条路径的输出对撞**，
+  而不是各自跑一遍。
+
+### P-12 `SIGN` 子句的位置词必需（0.1.18）
+
+**陈述**：`SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]` —— 位置词
+（`LEADING` / `TRAILING`）必需，`SEPARATE` 只能跟在它后面。裸 `SIGN SEPARATE`
+/ `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING`
+解析期报错。
+
+**为什么需要**：`SEPARATE` 只说明「符号独占一个字节」，不说明它在数字之前还是
+之后 —— 两种布局的字节序完全不同（`4E F1 F2 F3` vs `F1 F2 F3 4E`），而宽度相同。
+接受它等于让编码器替调用方选一个，`verify` 两头用同一种选法所以永远绿。
+
+**判据（外部）**：IBM《SIGN clause》的语法图。
+
+**锁**：`src/review15_r3_sign_separate_test.mbt`（5 条）——含「旧实现恰好拒了
+错序那一种、接受了裸写法」的反向对照。
+
+### P-13 数据描述项的边界只由句点决定（0.1.18）
+
+**陈述**：`88` / `66` 条目缺句点时解析期报错并点名级别号；一条 `88` 缺句点
+**不会**被解释成「下一条是这个条件名的残留」。
+
+**为什么需要**：旧实现把下一条吞掉，`layout` 报 3 字节而真实记录 5 字节，
+`encode` 照这个短布局写 —— 保真判据（`decode ∘ encode`）在这个错法下是绿的。
+
+**判据**：COBOL 用句点终止数据描述项；`88` / `66` 也是数据描述项。
+
+**锁**：`src/review15_pa1_88_dot_test.mbt`（5 条）。
+
+### P-14 `DEPENDING ON` 的目标必须唯一解析且不可变址（0.1.18）
+
+**陈述**：目标（a）上溯路径里没有 `OCCURS n>1` 的祖先，（b）在声明序上不位于同一
+条 `01` 内「含 ODO 的项」之后，且（c）在整份 copybook 里唯一（否则要求限定名）。
+违反任一条解析期报错，消息点名对象与原因。
+
+**为什么需要**：三种形态各自都「能跑出一条结果」，但结果与记录字节不符 ——
+(a) 外层每个元素各有一份计数器，而 decode 只有一条记录级计数表；(b) 目标自己的
+偏移随前一张表的实际长度浮动，`encode` 写出的字节 `decode` 读不回（实测
+`field 'CNT2' out of bounds`）；(c) 拼出来的「ODO 项的父前缀 + 对象名」是布局里
+根本不存在的路径（实测报 `R.G.CNT … not present`，而真实路径是 `R.CNT`）。
+
+**判据（外部）**：IBM《OCCURS DEPENDING ON clause》—— object 不能变址。
+
+**锁**：`src/review15_pa6_odo_target_test.mbt`（11 条）、`src/review15_pa4_qualname_test.mbt`
+（4 条，含「限定名解析成唯一完整路径」）、`src/review15_d1_odo_object_path_test.mbt`
+（8 条，`occurs_depending_on` 存绝对路径后 decode/verify 真的能跑）。
+
+### P-15 `RecordLayout::find` 的查询域与 `fields` 一致（0.1.18）
+
+**陈述**：四步规则（`fields` 精确命中 → 裸路径取 `name(1)` → `all_fields` 精确命中
+→ 名字/后缀匹配）；组级与叶级 `OCCURS` 上两个方向都对称。
+
+**为什么需要**：decode / encode 侧解析 ODO 目标依赖它 —— `DEPENDING ON` 记的是
+未展开路径（`R.T.N`），记录里的键是 `R.T.N(1)`。旧实现只扫 `all_fields`，于是
+组级 `OCCURS` 上 `find("R.T.A(1)")` 是 `None`（元素键查不到）、叶级上是
+`find("R.T.A")` 是 `None`（裸路径查不到），两个方向各错一次。
+
+**锁**：`src/review15_o4_find_domain_test.mbt`（5 条）。
+
+### P-16 JSONL 行是幂等文本（0.1.18）
+
+**陈述**：`render_jsonl(layout, [parse_jsonl_row(layout, line)])` 与 `line` 逐字节相同，
+且旁路键（`__*_hex` / `__*_gap` / `__nibbles` / `__float_hex`）在再渲染后仍能
+`encode_record` 回原记录；数值类字段再渲染后仍是 JSON number。
+
+**为什么需要**：`render_jsonl` 的 docstring 与 API §6 承诺了这件事，且
+`decode > a.jsonl; decode` 之外的「导出两次」工作流依赖它。旧实现让旁路键整块
+消失，第二次输出喂回 `encode` 被 CB-20-3 判成数据缺失。
+
+**锁**：`src/review15_o1_jsonl_reexport_test.mbt`（4 条）、`o2_number_reexport_test.mbt`
+（5 条）、`o3_odo_reexport_test.mbt`（3 条，含「不编造 `null` 键」）。
+
+### P-17 同一个 JSON 对象里重复的键不可能是有效信息（0.1.18）
+
+**陈述**：重复键在 `parse_jsonl_row` 阶段拒绝（`InvalidJson`），消息给出两个
+字符位置；键按原文比较；嵌套对象同样查；数组里不同对象的同名键不算重复。
+
+**为什么需要**：`core/json` 取后者，于是 `{"R.B":1,"R.B":2}` 会静默编码成 2 ——
+写这一行的人以为自己表达了 `1` 和 `2` 两件事。与「缺键 = 数据缺失」同族：
+编码器不替调用方猜。
+
+**判据**：RFC 8259 的「object 名字应当唯一」（写成 MUST/SHOULD 的分歧在这里不
+重要 —— 静默取一个值已经足够构成拒收理由）。
+
+**锁**：`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）。
+
+### P-18 `--out` 与输入的内容同一性（0.1.18）
+
+**陈述**：`--out` 已存在、且内容与 `--json` / `--copybook` 逐字节相同时拒写
+（`exit 2`、零字节写出、输入哈希不变）。
+
+**为什么需要**：路径拼写比较有一个能证明的上限 —— 8.3 短名、硬链接、符号链接
+都是同一个文件的不同名字，词法归一一个也看不见。此前文档把「符号链接拦不住」
+写成已知边界，而这一条正好把它补上（实测三条 `exit 2`）。
+
+**判据**：内容相同 ⇒ 可能是同一份数据；覆盖输入是丢文件，代价单向。
+
+**锁**：`cmd/copybook/review15_c1_out_alias_wbtest.mbt`（5 条）。
+
+### C-10 三份文档都指向一个不存在的段落，而没有任何判据发现它
+
+**事实**：`README.md`（「见 API.md 的保留键小节」、`jsonl.mbt` 那段「第 6 节保留键
+契约」）、`FIDELITY.md`（「按 API.md §6『视图不写』处理」）、`CHANGELOG.md` /
+`REVIEW.md`（「边界已在 `API.md` §6」）都引用了 §6 里的一个**小节**，而 `API.md`
+第 6 节此前只有散段落、没有那个小节标题 —— 引用成立与否从来没有判据，于是也没人
+发现。本轮把 §6.1 / §6.2 两个小节标题补出来（再渲染幂等、保留键与解析错误面，
+后者含重复键判据），引用才落到实处。
+
+**教训**：与 C-9 同形但更弱 —— 那次是内容自相矛盾，这次是**引用悬空**。
+文档之间互相指向时，被指向的那一节要有一个**能被 grep 到的标题**；「见第 N 节
+某小节」这种自然语言指路，最好像代码符号一样有唯一落点。
+
+**处置**：`API.md` 第 6 节加 `### 6.1` / `### 6.2` 两个标题；三处引用改为指向小节名。
+没有加测试 —— 文档引用的完整性不在测试可达范围内，这一点如实记在这里。

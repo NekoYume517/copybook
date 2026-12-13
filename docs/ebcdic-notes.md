@@ -78,8 +78,21 @@ them.
 Measured (0.1.17): encoding `{"R.A":123}` into `PIC S9(3)` writes `F1 F2 C3`;
 the same value into `PIC 9(3)` writes `F1 F2 F3`.
 
-There is no extra sign byte. A decoder that expects a separate sign position
-will be off by one byte for the rest of the record.
+There is no extra sign byte **by default**. The one exception is
+`SIGN IS TRAILING SEPARATE` / `SIGN IS LEADING SEPARATE`, which moves the sign
+into a byte of its own (`0x4E` = `+`, `0x60` = `-`) and costs one byte:
+
+```
+F1 F2 F3        +123, signed zoned, trailing overpunch
+F1 F2 F3 4E     +123, SIGN IS TRAILING SEPARATE
+4E F1 F2 F3     +123, SIGN IS LEADING SEPARATE
+```
+
+The position word is mandatory (IBM: `SIGN [IS] {LEADING|TRAILING}
+[SEPARATE [CHARACTER]]`): a bare `SIGN SEPARATE` / `SIGN IS SEPARATE` is a parse
+error since it does not say which end the sign byte sits on. A decoder that
+expects a separate sign position on a non-separate item will be off by one byte
+for the rest of the record.
 
 ## Verification
 

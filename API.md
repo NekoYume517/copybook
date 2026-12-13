@@ -141,12 +141,36 @@ pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
 > `src/review14_parser_odo_test.mbt`、`src/review14_parser_negative_value_test.mbt`。
 
 
+> **0.1.18（第十五轮）再收一批解析期拒绝**。判据与上面同一条：旧行为都是
+> 「静默取一个值」，坏掉的是**布局**或**字节**，`verify` 看不出。全部 `exit 1`，
+> 消息带行列号：
+>
+> | 输入 | 报错（实测，节选） | 旧行为 |
+> |---|---|---|
+> | `05 A PIC S9(3) SIGN SEPARATE.` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` | `SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]] … 请写成 SIGN IS LEADING SEPARATE … 或 SIGN IS TRAILING SEPARATE …` | 裸 `SEPARATE` 被接受（符号字节位置无定义），错序的 `SIGN SEPARATE LEADING` 反而被拒 —— 判据与语法图不符 |
+> | `05 A PIC 9(3) SIGN SEPARATE LEADING.` | `'SEPARATE' 写在 LEADING/TRAILING 之前：SIGN 子句的词序是 …` | 同上 |
+> | `05 A PIC 9(3)- SIGN IS TRAILING.` / `PIC ZZ9.99 SIGN IS LEADING` | `编辑型 PIC '9(3)-' 不允许 SIGN 子句：edited item 的符号位置由模式串自身表达 …` | 只拒了带 `SEPARATE` 的那一种；`LEADING` / `TRAILING` 照收后原地丢弃，`verify` 仍报 byte-identical |
+> | `88 FLAG VALUE 'Y'` 后直接跟 `05 B PIC X(2).` | `88 级条件名 'FLAG' 的条目缺少句点：这里出现了级别号 5 …`（66 同一条判据） | 静默吞掉 `B` 整条，记录从 5 字节变 3 字节，`encode` 照写 |
+> | `88 F.`（完全不写 `VALUE`） | `88 级条件名 'F' 缺少 VALUE 子句：IBM 规定 level-88 必须用 VALUE / VALUES 列举至少一个取值 …` | 接受成「没有取值」的条件名 |
+> | `05 G VALUE 'ABC'.`（组项上的 VALUE） | `VALUE 只能用于基本项，不能用在组项 'G' 上（IBM 规则）…` | 静默忽略（与组项上的 `JUSTIFIED` / `BLANK WHEN ZERO` 同族） |
+> | `05 A PIC Z9P9.` / `PIC $$` / `PIC V` / `PIC 9.99,99` / `PIC ++-9` | `缩放位 P 夹在其它字符之间` / `里没有任何数字位` / `逗号出现在小数点右侧` / `符号位 + / - 只能是一段、同一种字符 …` | 位置判据只拦了 `P` 夹在中间，其余静默通过 |
+> | `OCCURS … DEPENDING ON CNT` 的目标：祖先含 `OCCURS 2 TIMES`、或声明序在含 ODO 的项之后、或同名无法唯一解析 | `目标 'T.CNT' 位于组项 'R.T' 之内，而该组声明了 OCCURS 2 TIMES：IBM 规定 DEPENDING ON 的对象不能变址 …` / `在声明序上位于含 OCCURS DEPENDING ON 的项 'T' 之后 …` / `在 copybook 里有 2 个同名数据项（R.G1.CNT、R.G2.CNT）：无法唯一确定 … 请写限定名` | 只校验「名字存在」；前两种会写出 decode 读不回的字节，同名时 decode 读错计数器 |
+>
+> **反向的一条（合法面变宽）：限定名现在可用**。`REDEFINES R.LIM`、
+> `DEPENDING ON R.G.CNT`、`66 C RENAMES R.G.A` 都按点分名解析（旧实现报
+> 「期望数据描述项」并把列号指到名字中间）。`88` 的取值语法三种形态等价：
+> `VALUE 'Y'` / `VALUE IS 'Y'` / `VALUES ARE 'Y' 'N'`。
+> 回归：`src/review15_pa*.mbt`（`pa1`..`pa9`）、`src/review15_r3_sign_separate_test.mbt`。
+
 > **记录模型**：`compile_layout` 把整份 copybook 编译为**单条**记录布局。
 > 多个 `01` 层级按 IBM 的**隐式重定义**处理：所有 01 都从同一存储起点 0
 > 开始，记录长度取各 01 的最大值（`REDEFINES clause`：
 > "the second level-01 entry implicitly redefines the storage allotted for the
 > first entry"）。
-> `FieldSpec.occurs_depending_on` 记录 ODO 依赖名；静态 `compile_layout`
+> `FieldSpec.occurs_depending_on` 记录 ODO 依赖项（**0.1.18 起是唯一的完整路径**，
+> 如 `R.CNT`；parser 把目标名解析成唯一绝对路径后写回，同名无法唯一解析时在
+> 解析期报歧义）。`FieldSpec.redefines` 存**同级兄弟名**（尾段）—— `REDEFINES`
+> 的目标必须与视图同层同父，限定前缀只用于消歧，因此不写回完整路径。静态 `compile_layout`
 > 按声明上界给出最大布局，`decode` / `encode` / `render_jsonl` 会按运行时的
 > 对象字段值重新编译，实际元素数与后续字段偏移按当前 count 走。
 >
@@ -156,6 +180,37 @@ pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
 > `duplicate field path '<path>'`（`InvalidLayout`），而不是运行期去重。
 > 不同组下的同名字段（`G1.A` / `G2.A`）与 `OCCURS` 展开出的
 > `A(1)` / `A(2)` 路径互不相同，不受影响。
+
+### 条件名（`88`）与 `RENAMES`（`66`）
+
+```moonbit
+pub(all) struct ConditionName {
+  name : String     // 条件名本身（88 F VALUE 'Y'. → "F"）
+  parent : String   // 所属数据项的**完整路径**（0.1.18）：R.G / R / R2.B
+  values : Array[String]
+  line : Int
+}
+
+pub(all) struct RenamesEntry {
+  name : String     // 66 C RENAMES G.A → "C"
+  from : String
+  thru : String?
+  line : Int32
+}
+
+pub fn parse_copybook_conditions(source : StringView) -> Array[ConditionName] raise ParseError
+pub fn parse_copybook_renames(source : StringView) -> Array[RenamesEntry] raise ParseError
+pub fn parse_copybook_with_extras(source : StringView) -> (Array[FieldSpec], Array[ConditionName], Array[RenamesEntry]) raise ParseError
+```
+
+> **`parent` 是值语义变更（0.1.18）**：它从「上一次出现的基本项名」改成
+> 「紧邻前一项的完整路径」，且**可以是组项**（IBM：条件名从属于紧邻的前一个
+> 数据描述项）。旧实现只在一个基本项出现时更新它，于是 `88` 紧跟组项时
+> `parent` 停在别组的字段上、紧跟 `01` 时是空串、跨 `01` 时指到另一条记录。
+> 实测：`01 R. / 05 A PIC X(1). / 05 G. / 88 GF VALUE 'Y'. / 10 B PIC X(1).`
+> → `parent = "R.G"`；`01 R. / 88 RF VALUE 'X'.` → `parent = "R"`。
+> 手写读取 `ConditionName` 的调用方需要按新语义更新。回归：
+> `src/review15_pa3_88_parent_test.mbt`。
 
 ## 3. 布局计算 `src/layout.mbt`
 
@@ -181,13 +236,40 @@ pub(all) struct RecordLayout {
 
 pub fn compile_layout(specs : Array[FieldSpec]) -> RecordLayout raise ParseError
 
-/// 按名字查字段（大小写不敏感，支持点分路径）
+/// 按名字查字段（大小写不敏感，支持点分路径）。查询域是**四步规则**（0.1.18）：
+///   1. 精确命中 `fields`（展开后的叶子，含下标）→ 返回它；
+///   2. 不带下标的路径、且 `fields` 里有 `name(1)` → 返回第一个元素；
+///   3. 精确命中 `all_fields`（未展开路径 / FILLER / 组项）→ 返回它；
+///   4. 名字与后缀匹配（`CUST-ID`、`G.A` 这类简写，保持原有宽容度）。
 pub fn RecordLayout::find(self : RecordLayout, name : StringView) -> FieldLayout?
 
 /// 可解码叶子的偏移区间并集字节数（测试与 verify 自检用；REDEFINES
 /// 会重复计数共享字节，故按并集而不是逐字段求和）
 pub fn RecordLayout::covered_bytes(self : RecordLayout) -> Int
+
+/// SYNC 汇总（0.1.18 起多一个 inserted_slack）
+pub(all) struct SyncSummary {
+  affected_leaves : Int32   // 受 SYNC 影响的基本项数（含 FILLER，按展开次数计）
+  inserted_slack : Int32    // 其中**真的插入了 slack 字节**的项数
+  inert_groups : Array[String]  // 声明了 SYNC 但组内无基本项受影响的组项路径
+}
+
+pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary
+
+/// NOTE 措辞（0.1.18）：按 summary.inserted_slack 分两支
+pub fn layout_sync_warning_for(summary : SyncSummary) -> String
+
+/// 兼容入口，语义不变：参数是被对齐的项数
+pub fn layout_sync_warning(count : Int32) -> String
 ```
+
+> **`find` 此前两处不对称**（0.1.18 修）：旧实现只扫 `all_fields`，于是组级
+> `OCCURS 3` 上 `find("R.T.A(1)")` 返回 `None` 而 `find("R.T.A")` 有值，叶级
+> `OCCURS 3` 上正好相反。四步规则里的第 2 步是 decode / encode 侧 ODO 目标解析
+> 的依赖：`DEPENDING ON` 记的是未展开路径 `R.T.N`，而记录里的键是 `R.T.N(1)`。
+> 实测（`05 T OCCURS 3 TIMES. 10 A PIC X(1).`）：`R.T.A(1)` / `R.T.A` 都命中
+> `R.T.A(1)` 这一条，`R.T` 命中组项本身（`is_group == true`）。回归：
+> `src/review15_o4_find_domain_test.mbt`。
 
 字节数计算规则（**必须精确，这是全项目最容易错的地方**）：
 
@@ -209,15 +291,35 @@ pub fn RecordLayout::covered_bytes(self : RecordLayout) -> Int
 > `SIGN` 子句的适用范围（2026-11-13 审计）：IBM 的 SIGN 子句只用于**数值项**。
 > 只有 zoned（DISPLAY 数值）会因此多出一个独立符号字节；`COMP` 族把符号
 > 编在表示内部，子句不产生字节。字符项（`X` / `A` / `N`）上写 SIGN 在解析期
-> 报 `SyntaxError` —— 旧实现给 `PIC X(5) SIGN IS SEPARATE` 白加了一个字节
+> 报 `SyntaxError` —— 旧实现给 `PIC X(5) SIGN IS TRAILING SEPARATE` 白加了一个字节
 > （报成 6 字节、其后的字段整体错位、exit 0），这是**凭空发明存储**。
-> 回归：`src/sign_on_char_item_test.mbt`。编辑型的 `SIGN ... SEPARATE` 同样
-> 拒绝（CB-B12）。
+> 回归：`src/sign_on_char_item_test.mbt`。编辑型上**任何** `SIGN` 写法都拒绝
+> （0.1.18 从「只拒 `SEPARATE`」扩成「写了就拒」，CB-B12 + PA7）。
+>
+> **`SIGN` 的语法按 IBM 收窄（0.1.18）**：`SIGN [IS] {LEADING|TRAILING}
+> [SEPARATE [CHARACTER]]`。`LEADING` / `TRAILING` 是必需词，裸 `SIGN SEPARATE`
+> / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的
+> `SIGN SEPARATE LEADING` 全部解析期拒绝。实测两条合法写法的字节布局：
+> `PIC S9(3) SIGN IS LEADING SEPARATE` ← `{"R.A":123}` → `4E F1 F2 F3`（符号字节在
+> 数字之前）、`SIGN IS TRAILING SEPARATE` → `F1 F2 F3 4E`（在之后），
+> 都是 4 字节。
 
 > 编辑型的两个解析期约束（2026-11-11 审计）：numeric-edited 的符号集
 > 是 `B P V Z 9 0 / , . + - CR DB * cs`，**没有 `S`**（`S` 只用于 numeric
 > 项，且不占字符位置）；`P` 必须是数字位最左或最右端的连续一段
 > （`9PP9` / `9(3)PPV99` 报 `SyntaxError`）。
+>
+> **位置判据在 0.1.18 补齐**（此前只拦了 `P` 夹在中间那一种，其余静默通过）：
+>
+> | 写法 | 判定 | 判据 |
+> |---|---|---|
+> | `Z9P9` | 拒绝 | `P` 必须是最左或最右的**连续一段** |
+> | `PIC $$` / `PIC V` | 拒绝 | 至少 1 个数字位（`9` / `Z` / `*` / `0`） |
+> | `9.99,99` | 拒绝 | `,` 只能在小数点（`.` 或隐含 `V`）**左侧** |
+> | `++-9` / `9++9` | 拒绝 | `+` / `-` 只能是一段**同字符**且在最左或最右端 |
+>
+> 合法浮动插入串不变：`$$$9.99`（7 字节）、`***9`、`+++9`、`---9`、`ZZZ-`
+> （各 4 字节）。回归：`src/review15_pa8_edited_position_test.mbt`。
 >
 > **数值 PIC 的位数上限按最终 USAGE 判**（2026-12-04 验收修复）：
 > 普通数值项（zoned DISPLAY / COMP / COMP-4 / BINARY / COMP-5）最多 18 位；
@@ -365,7 +467,9 @@ pub impl Show for DecodeError
 /// 解码一条记录为 Map[字段路径, 值]
 pub fn decode_record(layout : RecordLayout, record : BytesView) -> Result[Map[String, CellValue], DecodeError]
 
-/// 解码为有序数组（顺序同 layout.fields）
+/// 解码为有序数组（顺序同 layout.fields）。语义与 decode_record **相同**（0.1.18）：
+/// 主视图失败 → 整条报错；REDEFINES 视图失败 → 该列置 Null（不是把整条记录
+/// 报成 invalid EBCDIC byte）。严格语义只在 decode_record_strict。
 pub fn decode_record_ordered(layout : RecordLayout, record : BytesView) -> Result[Array[CellValue], DecodeError]
 
 /// 批量解码
@@ -379,6 +483,13 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
 ```
 
 规则：
+- **`decode_record` / `decode_record_ordered` 对同一条记录逐值一致**（0.1.18）：两条
+  路径对 REDEFINES 视图解不出的处理相同（置 `Null`、键/列保留）。旧实现让 ordered
+  走严格字节校验，于是同一份数据 `decode_record` 报 `Ok`、`decode_record_ordered`
+  报 `invalid EBCDIC byte 0x01 at offset 0` —— 连项目自己的 `examples/redefines.cpy`
+  都解不动（`RAW-BYTE` 视图撞上 packed 数字节）。严格语义只留在 `decode_record_strict`。
+  列数不变（仍是 `layout.fields` 的列），表格不会因某列是 `Null` 而错位。回归：
+  `src/review15_d2_ordered_redefines_test.mbt`。
 - zoned decimal：每个字节低 4 位是数字；**最后一个字节的高 4 位是符号**
   （`0xA`/`0xC`/`0xE`/`0xF` 正、`0xB`/`0xD` 负；无符号字段（`PIC 9`）只接受
   A/C/E/F，读到 B/D 报 `unsigned zoned decimal has negative sign`，偏移指向那个
@@ -481,6 +592,23 @@ JSON 字面量**，按 IEEE 754 文本约定输出带引号字符串 `"Infinity"
 `"-Infinity"` / `"NaN"`；`parse_jsonl_row` 能把这三个串解回
 `CellValue::Float`。
 
+**浮点 `-0` 在三处显示面上保真（0.1.18）**：`render_table` / `CellValue::to_display`
+/ `Show` 此前把 `-0` 塌成 `0`，而 JSONL 一直是 `-0` —— 同一份数据 `--format jsonl`
+与 `--format table` 对同一格给出两种文本，`FloatRaw` 的旁路字节又证明符号位本来
+就在。现在三处都印 `-0`。实测（`05 F1 PIC X(1). 05 F2 COMP-1.`，记录
+`C1 80 00 00 00`）：
+
+```text
+$ copybook decode --copybook fneg.cpy --data fneg.dat
+{"R.F1":"A","R.F2":-0}
+$ copybook decode --copybook fneg.cpy --data fneg.dat --format table
+F1  F2
+--  --
+A   -0
+```
+
+回归：`src/review15_d3_neg_zero_display_test.mbt`。
+
 `render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计；0.1.16 与数据面
 同源）：`digits` / `storage_digits` 非负，且 `Numeric` 的 `|scale|` 不超过
 **该类别推导出来的上界** —— 普通数值 18（`MAX_DECIMAL_SCALE`）、
@@ -491,10 +619,42 @@ JSON 字面量**，按 IEEE 754 文本约定输出带引号字符串 `"Infinity"
 末尾汇总 WARNING（不再按 scale 逐位展开；`scale=2e9` 曾把报告命令跑到
 进程崩溃，`Int32::MIN` 曾把尾随 P 静默吞掉）。解析器产出的 PIC 恒在域内。
 
+**编辑型字段的 TYPE 列印源模式串（0.1.18）**：`pic_type_name` 对 `Edited` 不再印
+`EDITED(digits)`（`digits` 只是整数位数，`ZZ9` 与 `ZZ9.99-` 都是 3，两个宽度不同
+的字段印出同一串），改为回放 `pic_text`，于是 `ZZ9` / `ZZ9.99-` / `9(3)CR` /
+`$$,$$9.99` 四者两两不同（`$$,$$9.99` 更不会印成 `EDITED(1)`）。手建的
+`PicClause`（没有 `pic_text`）仍回落到 `EDITED(digits)`。实测（`layout`）：
+
+```
+OFFSET  LENGTH  OCCURS  TYPE               NAME
+     0       3       1  ZZ9 DISPLAY        R.A
+     3       7       1  ZZ9.99- DISPLAY    R.B
+    10       5       1  9(3)CR DISPLAY     R.C
+    15       9       1  $$,$$9.99 DISPLAY  R.D
+```
+
+回归：`src/review15_o6_edited_type_test.mbt`。
+
 > **0.1.16 之前这里写死 `|scale| <= 18`**，于是第十二轮把数据面抬到 31 位
 > COMP-3 之后，`PIC S9(10)V9(21) COMP-3`（parser 可达、能解码、能编码）在报告
 > 里仍被印成 `<PIC out of range>` 并附「decode/encode reject such a layout」——
 > 同一份布局两个结论。回归：`src/review13_report_domain_wbtest.mbt`。
+
+### 6.1 同一行再渲染一次：幂等、数值类型、ODO 不编造键
+
+`render_jsonl(layout, [parse_jsonl_row(layout, line)])` 必须与 `line` 相同（0.1.18；
+三处都是「`decode` 的输出喂回 `decode` 的入口出不来原样」）：
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| 旁路键幂等 | 行里已带 `__filler_hex` / `__filler_gap` / `__tail_hex` / `__tail_gap` / `__nibbles` / `__float_hex` 时，再渲染**继续写出**（`render(decode(x))` 与 `render(parse(render(decode(x))))` 逐字节相同，且第二次的输出仍能 `encode_record` 回原记录） | `layout_filler_gap_bytes` 只从 `__record_bytes` 派生字节，而 `parse_jsonl_row` 只还原 `__*_hex`，于是旁路键整块消失；再喂 `encode` 会被 CB-20-3 直接拒绝 |
+| 数值类型稳定 | 数值类字段（zoned / COMP / COMP-3 / COMP-5 与 COMP-1/2）经一次 `parse` 再 `render` 仍是 JSON **number**（`{"R.N":123,"R.C":10}`）；字符类与编辑型仍是字符串 | `parse_jsonl_row` 把 `Json::Number` 一律存成 `Text`，`render_jsonl` 按单元格类型决定 JSON 类型，于是无符号 zoned / COMP / COMP-5 变成 `"123"` |
+| ODO 重编译失败 | 不编造 `null` 键：布局重编译失败时按记录里**实际存在**的元素渲染（`ARR` 只有 1 个元素就只出 `R.ARR.V(1)`） | 用静态上界布局渲染，写出记录里不存在的 `ARR(2)` / `ARR(3)`（值为 `null`），这一行再喂 `encode` 报 `OCCURS DEPENDING ON object '…' is missing from the row` |
+
+回归：`src/review15_o1_jsonl_reexport_test.mbt`、`src/review15_o2_number_reexport_test.mbt`、
+`src/review15_o3_odo_reexport_test.mbt`。
+
+### 6.2 保留键（`__` 前缀）与解析错误面
 
 **保留键（`__` 前缀）**：JSONL 行里的这些键不是字段，而是字节保真的旁路
 信息；`parse_jsonl_row` 还原它们，`encode_record` 消费它们。
@@ -526,6 +686,26 @@ pub fn parse_jsonl_rows(layout : RecordLayout, lines : Array[String]) -> Array[R
 > `decode > out.jsonl && encode --json out.jsonl` 在 FILLER 区填空格的记录上
 > `exit 1`（同一份数据 `verify` 却报 byte-identical）。现在空洞字节一律写出，
 > 「缺键」才真正只可能来自删键/手写/过滤。
+
+**重复的 JSON 键是解析期拒绝（0.1.18）**。上一版文档把它写成 last-wins（后者
+覆盖前者），实际行为已经是硬拒：
+
+```text
+$ copybook encode --copybook r.cpy --json dup.jsonl --out out.dat     # {"R.B":1,"R.B":2}
+encode: line 1: invalid JSONL row: duplicate key 'R.B' at character 10: the same key already appears at character 2 of this JSON object (a JSONL row must not declare a key twice — the later value would silently replace the earlier one)
+exit 1
+```
+
+- **嵌套对象同样拒**（`{"R.B":1,"X":{"__a":1,"__a":2}}` → 报 `'__a'` 的两个字符位置）。
+- **键按原文比较，不做转义归一化**：`{"R.\u0042":1,"R.B":2}` 不算重复（两个键的原文
+  不同），照常编码。
+- **数组里两个对象各写同一键不算重复**：`{"R.B":1,"ARR":[{"k":1},{"k":1}]}` 不会被
+  这条判据拦下（它随后按未知字段键报错），重复检测只在同一个 JSON 对象内生效。
+- 跨行同名键当然不算重复：每行是独立的 JSON 对象。
+
+理由与「缺键 = 数据缺失」同族：`core/json` 取后者，于是 `{"R.B":1,"R.B":2}` 会
+静默编码成 2，而写这一行的人以为自己表达了 `1` 和 `2` 两件事。回归：
+`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）。
 
 **兼容性（B1，2026-11-12）**：`__tail_gap` / `__filler_gap` 是输出格式的
 扩展。旧 JSONL 没有这两个键时，`encode_record` 的行为与扩展前**逐字一致**
@@ -616,7 +796,7 @@ JSONL 端从不产出空数组），本轮放行，否则「未赋值 `0x40`」�
 （`_ => ()` 不动单元格）。回归：`src/review14_c4_float_hex_invalid_cell_test.mbt`。
 
 **非零浮点字面量塌成 0 一律报错（C1，0.1.17）**：`{"R.F1":1e-400}` 这类字面量在
-HFP（最小可表示 `2^-260`）与 IEEE binary64（最小非零 `2^-1074`）下都舍入成 0。
+HFP（最小可表示 `2^-260`）与 IEEE（`COMP-1` 为 binary32、最小非零 `2^-149`；`COMP-2` 为 binary64、最小非零 `2^-1074`）下都舍入成 0。
 现在两侧都在编码前拦下、不写输出文件：
 
 ```
@@ -729,7 +909,24 @@ already aligned、第二个说 slack precedes」。回归：`src/review14_layout
 
 报告写 `NOTE: 3 field(s) declare SYNC/SYNCHRONIZED.`，与三行逐行标注、
 `HOLES: 3 segment(s), 3 byte(s)` 一致（不是 1：旧实现数的是「声明了几处 SYNC」，
-组级 `OCCURS` 只算一次）。`FILLER` 仍计入。
+组级 `OCCURS` 只算一次）。
+
+**`FILLER` 按祖先前缀的展开倍数计（0.1.18）**：`all_fields` 里 FILLER 永远是一条
+声明一条条目（组级摊平只重写 `fields`），所以这一半此前仍按声明数一次：
+
+```cobol
+05  T   OCCURS 3 TIMES.
+    10  FILLER PIC S9(4) COMP SYNC.
+    10  A      PIC X(2).
+```
+
+`layout` 实测 `NOTE: 3 field(s) declare SYNC/SYNCHRONIZED.` + `HOLES: 3 segment(s),
+9 byte(s)`（旧实现报 1）。两层 `OCCURS 2 × 3` 报 **6**。所以这个数**可以大于表里
+可见的 SYNC 标注行数**：FILLER 不进 `fields`，一行标注都没有，但它确实被对齐了
+三次。登记契约不变（FILLER 仍不进 `fields`、`all_fields` 里仍是一份条目、
+`is_synced` / `!is_group` / `!declares_redefines` / `sync_alignment_boundary > 0`
+的判据一个字不动），改的只是**计数**。实测口径与 `HOLES:` 的段数对拍：两者必须
+说的是同一批字节。回归：`src/review15_r2_occurs_filler_count_test.mbt`。
 
 **`HOLES:` 是新增的对外输出**（不是「补上一直缺的」）——它回答一个此前
 四个子命令都没有回答的问题：「这份布局有几段没有字段承载、只能靠旁路键
@@ -835,6 +1032,7 @@ copybook verify --copybook <file.cpy> --data <file.dat> [--record-length N] [--f
 | `copybook layout -h` / `copybook decode help` | 同上（该子命令那一行），`exit 0` |
 | `copybook layout --copybook --help` | `error: option --copybook requires a value, but the next token '--help' looks like another option …`，`exit 2` |
 | `copybook layout --copybook r.cpy -- --help` | `error: unexpected argument '--help' after '--' (this command takes no positional arguments)`，`exit 2` |
+| `copybook frobnicate --help` | `error: unknown subcommand 'frobnicate'` + 四行总用法，`exit 2`（0.1.18：此前报 `error: unknown option '--help'`，把「子命令不存在」诬称为「选项不存在」，排查方向正好反了） |
 
 usage 的选项集合由 `allowed_options` 派生，有回归逐行对拍「usage 写出来的 ==
 真正接受的」，不允许再手写漂移（0.1.16：此前 `verify` 的 `--record-length` 被
@@ -865,15 +1063,48 @@ usage 的选项集合由 `allowed_options` 派生，有回归逐行对拍「usag
 `.` / `..` 分量**不**参与 rtrim（否则父目录语义会被抹掉）。回归：
 `cmd/copybook/review14_out_path_win32_wbtest.mbt`。
 
-符号链接**仍不**解析（已知边界：`--out <指向 --json 的符号链接>` 拦不住，
-这与「多拦一次只是改个路径、漏拦是丢文件」的取舍一致；要精确就得 realpath，
-那会让判定依赖文件系统状态，同一个命令行在不同机器上结论不同）。
+符号链接**仍不**做 realpath 解析（那会让判定依赖文件系统状态，同一个命令行在
+不同机器上结论不同）。但 0.1.18 的**内容同一性**判据把「`--out` 是指向 `--json`
+的符号链接」这一类补上了：读到的字节与输入逐字节相同就拒写（实测 `exit 2`）。
+残余边界只剩「内容不同的别名」—— 那既不是同一份数据，也不构成覆盖输入的风险。
 回归：`cmd/copybook/out_path_conflict_wbtest.mbt`、`cmd/copybook/review13_out_path_identity_wbtest.mbt`。
+
+**再补一层「内容同一性」（0.1.18）**：目标已存在、且内容与 `--json` / `--copybook`
+**逐字节相同**时同样拒写（`exit 2`、一个字节不写、输入文件哈希不变）。理由是
+路径拼写比较有一个能证明的上限：8.3 短名（`ROWS_F~1.JSO`）、硬链接、符号链接
+都是**同一个文件的不同名字**，词法归一一个也看不见。实测三条：
+
+```text
+$ copybook encode --copybook r.cpy --json rows.jsonl --out ROWS_F~1.JSO
+encode: --out '…\ROWS_F~1.JSO' already exists and its content is byte-identical to --json '…\rows.jsonl': that makes it very likely the same file under another name (an 8.3 short name, a hard link, or a symlink), which no comparison of path spellings can detect — refusing to overwrite an input file with the encoded record stream (pass a different --out path)
+# exit 2；硬链接、符号链接给出同一条消息
+```
+
+代价是**误拦**：一个内容恰好与输入相同的独立文件也会被拦。这条取舍是单向的
+（多拦一次只需换个路径，漏拦是丢文件），且消息点名了「换个 `--out` 路径」这一
+唯一动作。回归：`cmd/copybook/review15_c1_out_alias_wbtest.mbt`。
 
 `--record-length N` 语义：按 N 字节切分数据文件，每条记录按布局解码
 前 `布局长度` 字节；`N > 布局长度` 时每条记录**超出布局的尾部字节被跳过**
 （适合自定义尾部填充；RDW/BDW 头仍需先剥离），`encode` 不会还原这些字节——
 decode 会在 stderr 打一条 warning 说明每条跳过多少字节，退出码仍为 0。
+
+**这里的「布局长度」是这条记录实际的布局长度，不是静态上界（0.1.18）**：带
+`OCCURS DEPENDING ON` 的布局按对象值重编译后可能远短于 `layout` 报告的上界。
+实测（`CNT PIC 9(1)` + `T OCCURS 1 TO 4 TIMES DEPENDING ON CNT` + `Z PIC 9(4)`，
+静态上界 9、记录里 `CNT=1` 时实际 6 字节，数据是 9 字节/条）：
+
+```text
+$ copybook decode --copybook odo9.cpy --data odo9pad.dat --record-length 9
+{"R.CNT":1,"R.T.X(1)":"A","R.Z":0}
+warning: --record-length 9 exceeds the layout length 6; the trailing 3 byte(s) of each record are outside the copybook and are skipped on decode (they are NOT restored by encode)   # exit 0
+$ copybook verify --copybook odo9.cpy --data odo9pad.dat --record-length 9
+verify: 1 record(s) OK, first 6 byte(s) of each record roundtrip byte-identical; the trailing 3 byte(s) per record are outside the copybook and are NOT part of the roundtrip   # exit 0
+```
+
+旧实现按静态上界 9 算，于是 decode 一个字都不警告（那 3 字节看起来在布局内），
+`verify` 反而报越界的 `byte mismatch at offset 9` —— 同一份数据两条命令互相矛盾。
+回归：`cmd/copybook/review15_c2_odo_record_length_wbtest.mbt`。
 
 **`--record-length` 是权威，不给才自动推导**（2026-12-10 评审）：
 - 不给时，非 ODO 布局取 `layout.byte_length`；带 `OCCURS DEPENDING ON` 的
@@ -897,6 +1128,22 @@ this_length)`、CLI exit 1、**不写输出文件**。此前它照拼不误：�
 
 空数据文件对 decode / verify 都 exit 1（"data file ... is empty"），
 不是「成功处理了 0 条记录」。
+
+**文件级错误不再被记录级错误替换（0.1.18）**：`--record-length 5` 而数据是
+18 字节时，`decode` 与 `verify` 现在报同一句话：
+
+```text
+$ copybook decode --copybook len5.cpy --data d18.dat --record-length 5
+decode: data length 18 is not a multiple of record length 5: 3 complete record(s) plus 3 trailing byte(s)   # exit 1
+$ copybook verify --copybook len5.cpy --data d18.dat --record-length 5
+verify: data length 18 is not a multiple of record length 5   # exit 1
+```
+
+旧实现里 `decode` 会先切出前 15 字节、再去解码那 3 条完整记录，于是真正的
+原因（文件长度不是整数倍）被一条记录级错误盖住 —— 同一份数据两条命令指向
+两个不同的排查方向。现在 `decode` 先把 `RecordRemainder` 这一级（文件级）报
+出来，两段文案本来就来自同一处，decode 只是把后半句也印出来。回归：
+`cmd/copybook/review15_c3_decode_filelevel_wbtest.mbt`。
 
 ## 8. 测试要求
 

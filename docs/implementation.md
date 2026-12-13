@@ -28,13 +28,21 @@
 PIC +1」，那是错的 —— COMP 族把符号编在表示内部，子句不产生字节。实测一份
 
 ```cobol
-05  A   PIC S9(3) SIGN IS SEPARATE.
-05  B   PIC S9(3) COMP SIGN IS SEPARATE.
-05  C   PIC S9(3) COMP-3 SIGN IS SEPARATE.
+05  A   PIC S9(3) SIGN IS TRAILING SEPARATE.
+05  B   PIC S9(3) COMP SIGN IS TRAILING SEPARATE.
+05  C   PIC S9(3) COMP-3 SIGN IS TRAILING SEPARATE.
 ```
 
 的布局是 **8 字节 = 4 + 2 + 2**（`layout` 逐行：`A` 4、`B` 2、`C` 2）。按旧表算
 会得到 10。
+
+**`SIGN` 的写法必须带位置词**（0.1.18）：IBM 的语法是 `SIGN [IS]
+{LEADING|TRAILING} [SEPARATE [CHARACTER]]`，所以上面每一处都写 `IS TRAILING
+SEPARATE` 而不是 `IS SEPARATE` —— 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` /
+`SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 现在都在解析期拒绝
+（旧实现只拒错序那一种、接受裸写法，恰好与语法图相反）。符号字节落在数字
+之前还是之后由位置词决定：`SIGN IS LEADING SEPARATE` 的 `123` 是 `4E F1 F2 F3`、
+`SIGN IS TRAILING SEPARATE` 是 `F1 F2 F3 4E`，两者都是 4 字节。
 
 ## 2. REDEFINES 不能用「父组求和」
 
@@ -86,6 +94,16 @@ cursor = 0
 
 - `decode_record`（宽容）：主视图（`group == 0`）失败 → 整条报错；重定义视图失败 → 该键置 `Null`，键保留
 - `decode_record_strict`（严格）：所有视图任一失败即报错。**`verify` 不用它**——`verify` 的 `roundtrip_check` 走的是 `decode_record_with(..., strict=false)`（宽容版），因为 `verify` 的判据是「bytes 能否逐字节回来」，不是「每个重定义视图都自洽」。需要严格语义的调用方自己显式调 `decode_record_strict`。
+
+**有序入口曾经是第三条语义（0.1.18 修正）**：`decode_record_ordered` 复刻了严格
+版的分支（`Err(e) => return Err(e)`），于是同一条记录（`05 A PIC S9(4) COMP-3.
+05 B REDEFINES A PIC X(3). 05 C PIC X(1).`，字节 `01 23 4F C1`）在 `decode_record`
+里是 `Ok` + `R.B = Null`，在 ordered 里报 `invalid EBCDIC byte 0x01 at offset 0`
+—— 连仓库自己的 `examples/redefines.cpy` 都解不动（`RAW-BYTE` 视图撞上 packed
+数的 `0x12`）。现在 ordered 与宽容版逐值一致（列数、列序不变），严格语义只留在
+名字就写明了的 `decode_record_strict`。教训与 §4 开头那句同形：**同一份数据、
+同一个库，两个入口给出相反结论时，错的是判据分裂的那一侧**。回归：
+`src/review15_d2_ordered_redefines_test.mbt`。
 
 ## 5. COMP 没有负零
 
@@ -212,6 +230,20 @@ in the PICTURE clause」逐符号给出 Size：
 （`src/edited_sign_symbol_test.mbt`）与夹在数字位之间的 `P`
 （`9PP9` / `9(3)PPV99`，`src/pic_pscale_placement_test.mbt`）。
 
+**0.1.18 把位置判据补齐**（此前只拦了「`P` 夹在中间」这一种，其余三种静默通过，
+宽度照算、值永远装不进去）：`P` 必须是最左/最右的**连续一段**（`Z9P9` 拒）；
+模式串至少要有 1 个数字位（`PIC $$`、`PIC V` 拒 —— 只有插入字符或符号的模式串
+宽度有意义而值是空的）；`,` 只能在小数点（`.` 或隐含 `V`）**左侧**（`9.99,99` 拒）；
+`+` / `-` 只能是一段**同字符**且在最左或最右端（`++-9` / `9++9` 拒）。合法浮动
+插入串 `$$$9.99`、`***9`、`+++9`、`---9`、`ZZZ-` 的宽度不变（7 / 4 / 4 / 4 / 4）。
+回归：`src/review15_pa8_edited_position_test.mbt`（13 条）。
+
+**编辑型上的 `SIGN` 子句一律拒绝**（0.1.18，`src/review15_pa7_edited_sign_test.mbt`）：
+此前只拒了带 `SEPARATE` 的那一种（CB-B12），`SIGN IS TRAILING` / `SIGN IS LEADING`
+照收后原地丢弃 —— 声明了一个编码器完全不理会、也不告诉调用者的属性，而 `verify`
+因两侧用同一份被忽略的布局仍报 `byte-identical`。编辑型的符号位置由模式串自身
+表达（`+` / `-` 浮动插入、`CR` / `DB` 后缀），独立 `SIGN` 没有落点。
+
 ## 11. 旁路键的「字段类型对账」
 
 `__nibbles` 只服务 zoned（Numeric+Display）与 packed（Numeric+Comp3），
@@ -253,4 +285,62 @@ moon run cmd/copybook -- layout --copybook probe.cpy
 
 回归：`src/review14_parser_clause_test.mbt`（17 条）、`src/review14_parser_odo_test.mbt`
 （5 条）、`src/review14_parser_negative_value_test.mbt`（6 条）。
+
+## 13. 第十五轮：语法收窄、限定名、ODO 的目标判据
+
+0.1.18（2026-12-13，第十五轮评审）这一批的共同点还是「静默取一个值」，但错法
+换了一处：**坏掉的是数据描述项的边界**（少一个句点就少一整条）、**子句的词序**
+（缺位置词就没有字节布局）、或**目标名解析**（同名时猜一个）。判据依旧是句法层
+硬拒 —— `verify` 在这一类输入上恒绿。
+
+| 输入 | 现在（实测，节选） | 旧行为 |
+|---|---|---|
+| `05 A PIC S9(3) SIGN SEPARATE.` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` | `2:18: SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]] …`，exit 1 | 接受（`SEPARATE` 不说位置，字节布局无从确定） |
+| `05 A PIC S9(3) SIGN SEPARATE LEADING.` | `'SEPARATE' 写在 LEADING/TRAILING 之前 …`，exit 1 | 拒绝（唯一拒的一种，恰好与语法图相反） |
+| `05 A PIC 9(3)- SIGN IS TRAILING.` | `2:12: 编辑型 PIC '9(3)-' 不允许 SIGN 子句 …`，exit 1 | 接受后原地丢弃，`verify` 仍报 byte-identical |
+| `88 FLAG VALUE 'Y'` 后直接跟 `05 B PIC X(2).` | `4:3: 88 级条件名 'FLAG' 的条目缺少句点：这里出现了级别号 5 …`，exit 1 | 静默吞掉 `B` 整条：记录从 5 字节变 3 字节，`encode` 照写（`66` 同一条判据） |
+| `88 F.`（不写 `VALUE`） | `3:6: 88 级条件名 'F' 缺少 VALUE 子句 …`，exit 1 | 接受成「没有取值」的条件名 |
+| `05 G VALUE 'ABC'.` | `2:8: VALUE 只能用于基本项，不能用在组项 'G' 上（IBM 规则）…`，exit 1 | 静默忽略（与 `JUSTIFIED` / `BLANK WHEN ZERO` 同族） |
+| `OCCURS … DEPENDING ON T.CNT`（`T` 带 `OCCURS 2 TIMES`） | `目标 'T.CNT' 位于组项 'R.T' 之内，而该组声明了 OCCURS 2 TIMES：… 不能变址 …`，exit 1 | layout 按上界展开，decode 只有一条记录级计数表，元素个数无从确定 |
+| `DEPENDING ON CNT`，而 `CNT` 在声明序上位于含 ODO 的项之后 | `目标 'CNT' 在声明序上位于含 OCCURS DEPENDING ON 的项 'T' 之后 …`，exit 1 | `encode` 写得进、`decode` 报 `field 'CNT2' out of bounds` —— 同一份 copybook 上「写得进」与「读不出」并存 |
+| `DEPENDING ON CNT`，而两个组下各有一个 `CNT` | `在 copybook 里有 2 个同名数据项（R.G1.CNT、R.G2.CNT）：无法唯一确定 … 请写限定名`，exit 1 | 拼一个「ODO 项的父前缀 + 对象名」的假路径，decode 读错计数器或报不存在的路径 |
+
+**反方向一条：限定名现在可用**。`REDEFINES R.LIM`、`DEPENDING ON R.G.CNT`、
+`66 C RENAMES R.G.A` 都按点分名解析。词法判据是「只有**紧贴名字**的 `.` 才续接成
+限定名」—— 那个 `.` 与语句终止句点是两个东西，终止句点仍必须后跟空白或行尾，
+所以 `R.G.CNT.` 里只有最后一个点是终止符。写回约定分两种：
+`FieldSpec.occurs_depending_on` 存**唯一完整路径**（`R.CNT`），而
+`FieldSpec.redefines` 存**同级兄弟名**（尾段）—— 重定义的目标必须同层同父，限定
+前缀只用于消歧，存完整路径会让布局层找不到兄弟。
+
+实跑方式（仓库根目录，非法输入 `exit 1` 并打印上面那条 parse error）：
+
+```bash
+moon run cmd/copybook -- layout --copybook probe.cpy
+```
+
+回归：`src/review15_pa1_88_dot_test.mbt`（5 条）、`pa2_88_values`（7）、
+`pa3_88_parent`（7）、`pa4_qualname`（4）、`pa5_group_value`（4）、
+`pa6_odo_target`（11）、`pa7_edited_sign`（4）、`pa8_edited_position`（13）、
+`r3_sign_separate`（5）。
+
+## 14. 同一份数据的第二条路径：再渲染、显示、`find`
+
+第十五轮还有四条缺陷不属于解析期，共同点是**同一个库的中心两个入口说法不同**
+（与 §4 的 `decode_record` / `decode_record_ordered` 同形）。都写在这里，因为
+它们都靠「拿两条路径的输出对撞」才发现：
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| `decode_record_ordered` | 与 `decode_record` 逐值一致：重定义视图解不出置 `Null` | 走严格字节校验，`examples/redefines.cpy` 报 `invalid EBCDIC byte` |
+| 浮点 `-0` 的显示 | `render_table` / `CellValue::to_display` / `Show` 都印 `-0`（表格实测 `A   -0`） | 三处都塌成 `0`，而 JSONL 一直是 `-0` |
+| `render_jsonl` 的再渲染 | `render(parse(render(decode(x))))` 与第一次逐字节相同，旁路键继续写出、数值类仍是 JSON number | 旁路键整块消失（`layout_filler_gap_bytes` 只认 `__record_bytes`），无符号 zoned / COMP / COMP-5 变成字符串 |
+| `render_jsonl` 对 ODO | 按记录里实际存在的元素渲染 | 用静态上界布局渲染出 `ARR(2)` / `ARR(3)` 这类不存在的 `null` 键 |
+| `RecordLayout::find` | 四步规则：`fields` 精确命中 → 裸路径取 `name(1)` → `all_fields` 精确命中 → 名字/后缀匹配 | 只扫 `all_fields`，组级与叶级 `OCCURS` 两个方向各错一次 |
+| SYNC 的 `NOTE:` | 按 `SyncSummary.inserted_slack` 分两支（真插了 slack 才说插入） | 零 slack 的布局也说插入，而逐行标注全是 `already aligned` |
+| SYNC 的计数 | 组级 `OCCURS` 里 FILLER 按祖先前缀的展开倍数计（`OCCURS 3` → 3、两层 2×3 → 6） | 只按声明算一次（报 1），与 `HOLES:` 的段数矛盾 |
+
+回归：`src/review15_d2`（6）、`d3_neg_zero_display`（5）、`o1_jsonl_reexport`（4）、
+`o2_number_reexport`（5）、`o3_odo_reexport`（3）、`o4_find_domain`（5）、
+`o5_sync_note`（3）、`o6_edited_type`（4）、`r2_occurs_filler_count`（5）。
 

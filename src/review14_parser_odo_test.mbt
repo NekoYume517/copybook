@@ -72,7 +72,8 @@ test "P2 回归：合法的简单名目标照常解析" {
   let specs = parse_copybook(
     "01 R.\n  05 CNT PIC 9(1).\n  05 ITEMS PIC X(2) OCCURS 1 TO 5 TIMES DEPENDING ON CNT.\n",
   )
-  assert_eq(specs[0].children[1].occurs_depending_on, Some("CNT"))
+  // PA6（第十五轮评审）：目标名解析成唯一完整路径写回（原为裸名 "CNT"）
+  assert_eq(specs[0].children[1].occurs_depending_on, Some("R.CNT"))
 }
 
 ///|
@@ -80,7 +81,8 @@ test "P2 回归：目标在另一层组里（名字仍存在）照常解析" {
   let specs = parse_copybook(
     "01 R.\n  05 HDR.\n    10 CNT PIC 9(1).\n  05 ITEMS PIC X(2) OCCURS 1 TO 5 TIMES DEPENDING ON CNT.\n",
   )
-  assert_eq(specs[0].children[1].occurs_depending_on, Some("CNT"))
+  // PA6：跨组的计数项同样写回完整路径
+  assert_eq(specs[0].children[1].occurs_depending_on, Some("R.HDR.CNT"))
 }
 
 ///|

@@ -6,6 +6,161 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.18] — 2026-12-13（第十四轮评审 · 深水第二轮）
+
+第一轮修完 21 条之后，同一天又开了一轮**深水**：七个面（parser 深水、PIC/编辑型全符号面、
+布局几何组合、decode 侧、fuzz 不变量、CLI 深水、文档全量对拍）重新侦察，本轮把
+**上一轮「记录不改」的四条里三条修掉、第四条维持并补测试锁住**（见 §Records），另外修了 18 条新缺陷。测试 1187 → 1332。
+
+这一轮的形状和上一轮不同：上一轮是「报告自己跟自己矛盾」，这一轮是**同一份布局
+在两个入口、或两条路径上给出相反结论**：
+
+| 一处 | 另一处 |
+|---|---|
+| `encode` 写出 6 字节、`exit 0` | `decode`/`verify` 读不回同一串（`field 'CNT2' out of bounds`） |
+| `layout` 印 `NOTE: … re-derive the actual element count` | `decode` 报 `object 'R.G.CNT' … is not present in the layout`（真实路径 `R.CNT`） |
+| `decode_record` → `Ok`（视图 `Null`） | `decode_record_ordered` → `Err invalid EBCDIC byte`（连 `examples/redefines.cpy` 都解不动） |
+| `decode` 报 `record 0: record too short` | `verify` 同一命令行报 `data length 18 is not a multiple of record length 5` |
+| SYNC 逐行全 `already aligned`、零 `HOLES` | 汇总 NOTE 说 `slack bytes are inserted … they surface as hole segment(s)` |
+| `--format table` 印 `0` | 同一条记录的 JSONL 是 `-0` |
+
+### Fixed — 静默错值 / 静默丢数据
+
+**`--out` 用 8.3 短名指向输入文件时静默覆盖**（丢文件级的第五次）：
+
+```
+encode --copybook r.cpy --json rows_for_alias_repro.jsonl --out ROWS_F~1.JSO
+→ exit 0，rows_for_alias_repro.jsonl 22 字节被覆盖成 6 字节
+```
+
+词法判据只能比字符串，短名与长名是两个不同的字符串；wasm/js 上没有 `GetLongPathName`。
+判据补的是**内容同一性**：目标已存在、且内容与 `--json`/`--copybook` 逐字节相同 ⇒ `exit 2`
+不写（覆盖 8.3 短名、硬链接、符号链接）。这是三个后端都成立的唯一判据；代价是「真要用
+相同内容覆盖另一个文件」也会被拦，属既定取舍（多拦一次只需换路径，漏拦是丢文件）。
+
+**`88` / `66` 条目缺句点时静默吞掉下一个数据描述项**：
+
+```cobol
+01  R.
+    05  A PIC X(2).
+    88  FLAG VALUE 'Y'          ← 少了句点
+    05  B PIC X(2).
+    05  C PIC X(1).
+```
+
+`layout` → `exit 0`、`LENGTH: 3`（正确 5）、字段表只有 `R.A` 与 `R.C` —— **B 整条消失、
+C 的偏移从 4 挪到 2**，`encode` 照写 3 字节。同一个解析器对普通数据项的缺句点是硬拒。
+现在报「条目缺少句点」并点名级别号。
+
+**`OCCURS … DEPENDING ON` 的目标不在表的同一父项下时，`decode`/`encode`/`verify` 全拒**：
+
+```cobol
+01 R.
+    05 CNT PIC 9(1).
+    05 G.
+        10 T OCCURS 0 TO 3 TIMES DEPENDING ON CNT.
+            15 A PIC X(1).
+    05 TAIL PIC X(1).
+```
+
+`layout` 成功并承诺运行期重算；`decode` 报 `object 'R.G.CNT' … is not present in the layout`
+—— 那个路径在布局里不存在（真实是 `R.CNT`）。根因：运行期用「ODO 项的父前缀 + 对象名」
+拼路径，只在「计数器是表的同级兄弟」时成立。现在交给 `RecordLayout::find` 解析。
+
+**变址的 ODO 目标被接受，`encode` 写出 `decode` 读不回的字节**：计数器跟在含 ODO 的项之后
+（或位于外层 `OCCURS` 之内）时，它的偏移随前一张表的实际长度浮动。IBM 明确禁止
+（`OCCURS DEPENDING ON clause`：object 不能 variably located）。现在解析期拒绝并点名原因。
+
+### Fixed — 声明被静默吞掉
+
+| 输入 | 旧行为 | 现在 |
+|---|---|---|
+| `88 F VALUES ARE 'Y' 'N'.` | 值列表为空（`nvals=0`），`exit 0` | 与 `VALUE IS` 等价解析；`88 F.`（无 VALUE）报错 |
+| `88` 的 parent | 指向「上一次的基本项」——跨组、跨 `01`，甚至空串 | 指向紧邻前一项的**完整路径**（可以是组项） |
+| `05 G VALUE 'ABC'.`（组项） | 接受并保留，消费者读到一个没有语义的默认值 | 解析期拒绝（与组项上的 `JUSTIFIED`/`BLANK WHEN ZERO` 同口径） |
+| `05 A PIC 9(3)- SIGN IS TRAILING.` | 接受、零效果（落盘与不写 `SIGN` 逐字节相同） | 解析期拒绝：编辑型的符号位置由模式串表达 |
+| `PIC Z9P9` / `PIC $$` / `PIC V` / `PIC 9.99,99` | 全部接受（`Z9P9` 的 `P` 夹在数字位之间、`$$` 印成 `EDITED(0)`） | 位置判据补齐：`P` 在最左/最右、数字位 ≥1、逗号在小数点左、`+`/`-` 一段且在最外端 |
+
+### Fixed — 合法输入被拒
+
+**限定名**（`REDEFINES R.G.A`、`DEPENDING ON R.G.CNT`、`66 … RENAMES R.G.A`）以前被拒，
+报错还是 `期望数据描述项（以级别号开头），得到 标识符 'G'` —— 名字里的点被当成条目终止
+句点。现在接受点分名，并把「名字里的点」与「终止句点」分开。
+
+### Fixed — 两个入口 / 两条路径互相矛盾
+
+- **`decode_record_ordered` 对 REDEFINES 记录整条报错**，而 `decode_record` 返回 `Ok`
+  （视图 `Null`）：项目自己的 `examples/redefines.cpy` 也解不动。现在两者逐值一致，
+  严格语义只留在 `decode_record_strict`。
+- **`decode` 用记录级错误替换文件级错误**：`--record-length 5` + 18 字节数据时
+  `decode` 报「第 0 条记录太短」、`verify` 报「长度不整除」。现在按错误构造子分流。
+- **`RecordLayout::find` 的查询域与 `fields` 不一致**，而且叶级/组级 `OCCURS` 方向相反
+  （组级 `find("R.T.A(1)")` → `None`、叶级 `find("R.A")` → `None`）。现在写成四步规则：
+  精确 `fields` → 不带下标时取第一个元素 → 精确 `all_fields` → 名字/后缀匹配。
+- **SYNC 汇总 NOTE 谎称插入了 slack**：逐行全是 `already aligned`、报告零 `HOLES` 时，
+  NOTE 仍说 `slack bytes are inserted … they surface as hole segment(s)`。`SyncSummary`
+  新增 `inserted_slack`，NOTE 按实际值分两支措辞（CLI 的 stderr 也改用它）。
+
+### Fixed — 报告撒谎
+
+- **浮点 `-0`** 在 `--format table` / `to_display` / `Show` 上塌成 `0`（JSONL 一直是 `-0`）。
+- **TYPE 列的编辑型**：`ZZ9`、`ZZ9.99-`、`9(3)CR`、`$$,$$9.99` 全印 `EDITED(n)`
+  （`$$,$$9.99` 还印成 `EDITED(1)`）。现在回放源模式串，四个字段两两不同。
+- **ODO 上的 `--record-length` = 静态上界**：`decode` 零提示丢字节、`verify` 报越界的
+  `byte mismatch at offset 9`。现在警告与覆盖区间都用「该记录实际的布局长度」。
+
+### Fixed — 库层幂等（fuzz 发现）
+
+- **`render_jsonl` 在 parse 之后丢掉 `__filler_hex` / `__tail_hex`**：`decode → render →
+  parse → render` 第二次输出少两个键，再喂回 `encode` 会静默改字节或被拒。
+- **数值类型翻转**：无符号 zoned / COMP / COMP-5 经一次 parse 再 render，从 JSON number
+  变成字符串。现在按 PIC 类别分派，字符类与编辑型仍是字符串。
+- **ODO 重编译失败时编造 `null` 键**：`render_jsonl` 回落到静态上界布局，输出记录里
+  不存在的 `ARR(2)`/`ARR(3)`，把这一行喂回 `encode` 直接报错。
+
+### Records — 上一轮「记录不改」的四条：三条收口、一条维持
+
+1. **重复 JSON 键**：`{"a":1,"a":2}` 从 last-wins 改为**解析期拒绝**（消息给两处字符位置）；
+   嵌套对象同样拒绝，数组内各对象独立一份键表，键按原文比较。
+2. **组级 `OCCURS` 里的 FILLER**：`affected_leaves` 按祖先前缀的展开倍数计（`OCCURS 3` + FILLER
+   → 3，两层 `2×3` → 6；叶级 `OCCURS` 不重乘）。NOTE 口径写进文档：数的是「被对齐的基本项
+   （含不进数据面的 FILLER）」，可以大于表里可见的标注行数。
+3. **`SIGN` 的裸 `SEPARATE`**：按 IBM 的 `SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]`
+   收窄 —— 裸 `SEPARATE` 与错序 `SEPARATE LEADING` 一律拒绝（以前前者被接受并 `+1` 字节）。
+4. **`OCCURS 1 TO 5 TIMES`（不写 `DEPENDING ON`）**：维持「按上界展开」的兼容读法
+   （GnuCOBOL / Micro Focus 接受定长上界），本轮补测试把这条口径锁住并在代码里写明理由。
+
+### Fixed — 收敛复核（同一天第三次侦察，7 条）
+
+第二轮修完之后又跑了一轮独立复核（大样本 fuzz + 「反打本轮新代码」+ 文档二次对拍），
+找出来的都是**修复自己的边上**留下的洞：
+
+- **`find` 的裸路径只补一层 `(1)`**：`05 G OCCURS 3. 10 F OCCURS 2. 15 X PIC X(1).` 上
+  `find("R.G.F")` 返回 `None`，而 `encode_record` 对同一个裸路径是认的（写到第一个元素）——
+  同一路径两个入口一个认一个不认。现在剥掉**全部**尾随下标再比，并且不再把
+  `R.G.F(1)` 这种「部分下标链」的摊平残片当成记录键。
+- **SYNC NOTE 只做了「全插 / 全不插」两支**：混合布局（B 前插了 1 字节、C 本来就对齐）
+  仍对「each such item」宣称插入，被同一份报告的逐行标注当众反驳。现在有第三支，
+  按 `inserted_slack` 与 `affected_leaves` 两个真实计数写。
+- **`decode` 把记录级 `record too short` 判成文件级**（上一轮 C3 修过头）：ODO 上
+  `layout_len` 是静态上界，一条记录按自己 count 需要 6 字节时判据恰好成立，于是
+  `decode` 报「没有记录号」、`verify` 报 `record 1`。现在只有「数据连一条记录都不满」
+  才是文件级。
+- **`--record-length` 的「每条记录尾部 N 字节」取自第一条记录**：混合长度数据上，
+  那句「the trailing 4 byte(s) of each record … are skipped on decode」被紧跟的
+  `V(2)…V(5)` 直接否定。现在按逐条实际长度给区间（全相等时与旧文案逐字相同）。
+- **`SIGN LEADING SEPARATE CHARACTER SEPARATE` 的第二个 `SEPARATE`** 被报成「缺少
+  LEADING 或 TRAILING」—— 用户第 13 列就写着 `LEADING`。现在走 `reject_duplicate_clause`。
+- **重复 JSON 键只比源文本**：`{"__nibbles":{…},"__n\u0069bbles":{}}` 既不算重复也不报错，
+  后一份空对象把 `sign` 声明整体替换掉、`exit 0`（与「整行没写 `__nibbles`」逐字节相同）。
+  现在按 JSON 语义**解码后**比较名字（`\u0042` ≡ `B`），消息印解码后的名字。
+- **ODO 目标可以是 level-77 stand-alone 项**：`77 CNT` 的字节既不被 decode 读也不被
+  encode 写，`layout` 自己的两条 NOTE 互相拆台，`decode` 与 `verify` 对「decode 成功
+  没成功」给互斥结论。现在解析期拒绝。
+
+三轮合计：**39 条代码缺陷 + 3 条记录项收口 + 7 条收敛修复 + 7 条文档契约**，
+测试 1095 → 1332。
+
 ## [0.1.17] — 2026-12-13（第十四轮评审）
 
 这一轮**六个面并行打**（lexer/parser、layout+output、decode/encode/hfp、jsonl 旁路、

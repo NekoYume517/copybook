@@ -22,7 +22,9 @@ test "manual PIC width arithmetic rejects Int32 wraparound" {
       ("NATIONAL", mplo_compile("01 R.\n  05 A PIC N(4).\n", 1200000000)),
       (
         "SIGN SEPARATE",
-        mplo_compile("01 R.\n  05 A PIC S9(4) SIGN SEPARATE.\n", 2147483647),
+        mplo_compile(
+          "01 R.\n  05 A PIC S9(4) SIGN IS TRAILING SEPARATE.\n", 2147483647,
+        ),
       ),
     ] {
     match result {
@@ -53,7 +55,8 @@ test "ordinary PIC width formulas are unchanged" {
     Ok(layout) => assert_eq(layout.byte_length, 3)
     Err(e) => fail("legal COMP-3 width regressed: \{e.to_display()}")
   }
-  match mplo_compile("01 R.\n  05 A PIC S9(4) SIGN SEPARATE.\n", 4) {
+  match
+    mplo_compile("01 R.\n  05 A PIC S9(4) SIGN IS TRAILING SEPARATE.\n", 4) {
     Ok(layout) => assert_eq(layout.byte_length, 5)
     Err(e) => fail("legal separate-sign width regressed: \{e.to_display()}")
   }

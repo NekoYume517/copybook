@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.17`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.17`；本轮收窄的行为随下一次发布生效，发布前以本仓工作区为准）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -110,7 +110,9 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 > 错误（exit 2），一个字节都不写。这不是洁癖 —— 旧实现 exit 0 并把那份 JSONL
 > 原地覆盖成定长记录流，而它通常是上游唯一的产物（`0.1.13` 修）。判定是词法的，
 > 0.1.17 起连 Win32 的尾随空格 / 尾随点 / `\\?\` 前缀与「盘符相对路径跨盘」都算
-> （明细见 [API.md](API.md) 第 7 节）。
+> （明细见 [API.md](API.md) 第 7 节）。0.1.18 再补一层**内容同一性**：`--out`
+> 已存在、且内容与 `--json` / `--copybook` 逐字节相同也拒写（exit 2）—— 8.3 短名
+> `ROWS_F~1.JSO`、硬链接、符号链接这些别名，任何路径拼写比较都看不出来。
 
 > 注意 `decode --format jsonl` 把定点小数写成 JSON 数字，并**保留 PIC 声明的
 > scale**：`PIC S9(7)V99` 的 5 分导出成 `5.00`（不是 `5`，也不是 `0.05`）。
@@ -206,7 +208,7 @@ $ copybook encode --copybook app.cpy --json rows.jsonl --out out.dat      # {"R.
 encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP magnitude (2^-260): the literal is nonzero but rounds to zero before IBM HFP encoding   # exit 1
 ```
 
-`--float-mode ieee` 上文案换成 `...smallest IEEE binary64 magnitude (2^-1074)...`。
+`--float-mode ieee` 上文案按字段宽度分两档：`COMP-1` 是 `...smallest IEEE binary32 magnitude (2^-149)...`、`COMP-2` 是 `...smallest IEEE binary64 magnitude (2^-1074)...`。
 判据同样覆盖库层的 `Decimal`：`Decimal::from_parts(coef, scale, neg)` 在
 `|scale| <= 308` 上舍入结果不变，`scale = 309` 落成 binary64 的**真 denormal**
 （10^-309 本来就是可表示的数，旧实现按 `scale > 308` 短路成 +0），`|scale|`
@@ -245,12 +247,13 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
-| `SIGN ... SEPARATE` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项） |
+| `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节（`SIGN IS LEADING SEPARATE` 的符号字节在数字之前、`IS TRAILING SEPARATE` 在之后）；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项）。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE`、`SIGN IS SEPARATE`、`SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出 `SIGN IS LEADING SEPARATE` / `SIGN IS TRAILING SEPARATE` 两种正确写法 |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错。**行首的负数 `VALUE` 字面量是合法的**（0.1.17：`-5.` / `-0.01` / `+5.` 不再被当成续行符），只有 `-` 后面跟空格或行尾才是续行标记错误 |
 | 列 1-6 序号区 / 列 7 `/` | ✅ 序号区内容一律忽略（5 位、右对齐序号都合法，0.1.16）；列 7 `/` 按注释处理；这两类与「无序号 + 有标识区」一样走失败兜底，成功路径不受影响 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
-| `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
-| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度 |
+| `66 RENAMES` / `88` 条件名 | 解析并保留在 AST，不参与布局。`88` 的取值写 `{VALUE\|VALUES} [IS\|ARE]`，三种形态等价；**完全不写 `VALUE`**（`88 F.`）是解析期拒绝（0.1.18）。**条目必须用句点收尾**：`88 FLAG VALUE 'Y'` 后面直接跟 `05 B PIC X(2).` 现在报「条目缺少句点」并点名级别号 —— 旧实现静默吞掉 `B` 整条，记录从 5 字节变 3 字节而 `encode` 照写 |
+| 限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`） | ✅ 接受点分名（0.1.18）；旧实现报「期望数据描述项」并把列号指到名的中间 |
+| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**目标必须唯一解析且不可变址（0.1.18）**：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名 |
 | 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
@@ -324,10 +327,28 @@ IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
 数字位之间（`9PP9` / `9(3)PPV99`；IBM 要求 P 是数字位最左或最右端的
 连续一段）。
 
+**位置判据在 0.1.18 补齐**（此前只拦了 `P` 夹在中间这一种，其余几种静默通过）：
+
+| 写法 | 判定 | 理由 |
+|---|---|---|
+| `PIC Z9P9` | 拒绝 | `P` 必须是最左或最右的**连续一段** |
+| `PIC $$` / `PIC V` | 拒绝 | 模式串至少要有 1 个数字位（`9` / `Z` / `*` / `0`），否则宽度有意义而值永远是空的 |
+| `PIC 9.99,99` | 拒绝 | `,` 只能出现在小数点**左侧**（`V` 也算小数点） |
+| `PIC ++-9` / `PIC 9++9` | 拒绝 | `+` / `-` 只能是一段**同字符**且在最左或最右端 |
+
+合法浮动插入串不变：`$$$9.99`、`***9`、`+++9`、`---9`、`ZZZ-`（`layout` 实测
+宽度 7 / 4 / 4 / 4 / 4）。**编辑型上写任何 `SIGN` 子句都拒绝**（0.1.18，不只是
+`SEPARATE`）：`05 A PIC 9(3)- SIGN IS TRAILING.` 的符号位置由模式串自身表达，
+独立 `SIGN` 没有落点 —— 旧实现只拒了带 `SEPARATE` 的那一种，`LEADING` /
+`TRAILING` 照收后原地丢弃、`verify` 因两侧用同一份被忽略的布局仍报
+`byte-identical`。
+
 **基本项专属子句**（2026-11-11 审计）：`JUSTIFIED` 与 `BLANK WHEN ZERO`
 写在**组项**上会在解析期报错（IBM 只允许 JUSTIFIED 用于基本字符项、
 BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、声明不生效。
-组级 `USAGE` / `SIGN` 是合法继承，行为不变。
+组级 `USAGE` / `SIGN` 是合法继承，行为不变。`VALUE` / `VALUES` 同理只允许
+出现在基本项上（0.1.18：`05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项」——
+组项不占存储，没有位置承载这个值，编解码路径也都不会读它）。
 **字符项（`X`/`A`/`N`）上写 `BLANK WHEN ZERO` 同样解析期报错**（0.1.16）：
 字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受之后
 一个字节都不改 —— 正是上面那句「接受了一个永远不会生效的声明」。
@@ -351,7 +372,7 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 05  EMOJI    PIC N(2).   * 4 字节，emoji 写成 D8 3D DE 00（U+1F600）
 ```
 
-放不下时返回带偏移的 `InvalidNumeric`（`text exceeds NATIONAL code-unit capacity`），
+放不下时返回带偏移的 `InvalidNational`（`text exceeds NATIONAL code-unit capacity`），
 绝不截断成半个代理对。回归测试：`src/national_capacity_test.mbt`。
 
 ### 已声明的简化
@@ -374,7 +395,7 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 补出来的记录在字节层面看着完全正常，下游发现不了丢数据。要「未赋值存储」
 就得**显式**给空几何（`"__tail_gap":[]` + `"__tail_hex":""`）：缺键是「数据
 缺失」，空数组是「这里确实没有原始字节」，两者在输出上同形，判定权交给
-调用方。细节与为什么这么切见 [API.md](API.md) 的保留键小节。
+调用方。细节与为什么这么切见 [API.md](API.md) 的 §6.2「保留键与解析错误面」。
 
 **空洞字节一律带出，全 `0x40` 也不例外（CB-27）**：`__tail_hex` /
 `__filler_hex` 以前对「全空格」的空洞不写（当作未赋值存储区惯例）。那条规则
@@ -445,11 +466,27 @@ IBM 上 SYNC 是**对齐要求**：带 SYNC 的二进制项必须落在其自然
 > 这正是上面那句「verify 抓不到」的完整形态：工具给出的确定性与它实际
 > 覆盖的范围不符。文案现在只有一个实现（`@lib.layout_sync_warning`），
 > CLI 与报告同源。
+>
+> **0.1.18：那条 NOTE 按「到底有没有真的插入 slack」分两支**。`SyncSummary`
+> 新增 `inserted_slack : Int32`，新增 `layout_sync_warning_for(SyncSummary)`
+> 按它选措辞：真的插了 slack 才说 `slack bytes are inserted immediately before
+> each such item …`，零 slack 的布局改说「每一项本来就在 IBM 要求的边界上、
+> 没有插入 slack」（`layout_sync_warning(Int32)` 保留原语义）。此前零 slack 的
+> 布局也说插入，而逐行标注全是 `already aligned` —— 同一份报告两处对同一件事
+> 给了相反结论。实测：`05 X PIC S9(4) COMP. 05 T OCCURS 3 TIMES. 10 Y PIC X(2).
+> 10 B PIC S9(4) COMP SYNC.` → `affected_leaves = 3`、`inserted_slack = 0`。
 
 `SYNC` 写在**组项**上等价于写在组内每个基本项上（IBM 的组级
 `SYNCHRONIZED` 语义），因此组内每个基本项都会各自被标注、汇总数按基本项
 计（2026-11-13 审计：旧实现只把标志留在组项上，而组项不进 `layout.fields`，
 组级 `SYNC` 因此一个字都不提）。回归测试：`src/group_sync_inherit_test.mbt`。
+
+**NOTE 的计数口径（0.1.18 补齐）**：它数的是「被对齐的基本项」，**含不进数据面
+的 FILLER**，且组级 `OCCURS` 里的 FILLER 按**祖先前缀的展开倍数**计 ——
+`05 T OCCURS 3 TIMES.` 里一个 `10 FILLER PIC S9(4) COMP SYNC.` 让 NOTE 报 **3**，
+两层 `2×3` 报 **6**。所以这个数**可以大于表里可见的 SYNC 标注行数**：FILLER
+不在 `fields` 里，一行标注都没有，但它确实被对齐了三次。旧实现只按声明数
+一次（报 1），汇总数、逐行标注与 `HOLES:` 三个数字互相矛盾。
 
 ## 设计要点
 
@@ -478,7 +515,7 @@ cmd/copybook/
   main.mbt         CLI
 ```
 
-`jsonl.mbt` 是 `API.md` 第 6 节保留键契约的全部实现依托（`output.mbt` 只负责
+`jsonl.mbt` 是 `API.md` 第 6.2 节保留键契约的全部实现依托（`output.mbt` 只负责
 把行渲染成文本），此前结构图漏了它。
 
 详细 API 见 [API.md](API.md)，字节保真的完整说明见 [FIDELITY.md](FIDELITY.md)，

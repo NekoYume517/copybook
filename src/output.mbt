@@ -70,6 +70,108 @@ fn cell_to_json(v : CellValue) -> Json {
 }
 
 ///|
+/// **数值类 PIC 上的 `Text` 单元格怎么写回 JSON number**（review15 O2）。
+///
+/// `parse_jsonl_row` 把 `Json::Number` 一律存成 `Text`（原文优先，见 CB-44），
+/// 于是「`render` → `parse` → `render`」的第二次导出会把数值字段写成
+/// JSON **字符串**：
+///
+/// ```text
+/// render(decode(x))         → {"R.N":123,"R.C":10}
+/// render(parse(那一行))      → {"R.N":"123","R.C":"10"}
+/// ```
+///
+/// 与 `cell_to_json` 的契约（Int / Decimal / 有限 Float 输出 JSON number、
+/// API §6）直接冲突，也让「同一份数据两次导出可逐字节比较」失效。
+///
+/// 判据分三支：
+///
+///   · **字符 / 编辑型**（`X` `A` `N` / numeric-edited）：值本来就是文本，
+///     一个字符串 `"123"` 不是数字 —— 保持字符串；
+///   · **COMP-1 / COMP-2**：值是 double，按 `format_json_number` 写回
+///     （指数记法 `1e-7` 与 `-0` 都按同一套规则，与 decode 侧逐字节一致）；
+///   · **定点数值**（zoned / COMP / COMP-3 / COMP-5）：原文就是精确十进制
+///     （`Decimal::to_string` 的形态），用 `repr` 原样写回，**不经过 Double**
+///     （19 位金额过一遍浮点就变 17 位）。
+///
+/// `repr` 原样写出的前提是它本身是合法 JSON number 字面量：手写的
+/// `{"R.A":"007"}` 里那个前导零不是合法字面量，照抄会产出一行谁都读不了的
+/// JSON —— 这时退回字符串，宁可少一次 type 收敛，也不写出坏 JSON。
+fn numeric_text_json(pic : PicClause, s : String) -> Json {
+  let is_numeric = match pic.category {
+    Numeric => true
+    _ => false
+  }
+  if !is_numeric {
+    return Json::string(s)
+  }
+  let is_float = match pic.usage {
+    Comp1 => true
+    Comp2 => true
+    _ => false
+  }
+  if is_float {
+    // 浮点字段的值本来就是 double：与 decode 侧同一个格式化函数，
+    // 两次导出因此逐字节相同（含 `-0` 的符号位）。
+    let d = try @string.parse_double(s) catch {
+      _ => return Json::string(s)
+    } noraise {
+      v => v
+    }
+    return Json::number(d, repr=format_json_number(d))
+  }
+  if json_number_literal(s) {
+    return Json::number(0.0, repr=s)
+  }
+  Json::string(s)
+}
+
+///|
+/// `s` 是不是一个**合法 JSON number 字面量**（RFC 8259 的定点形态：可选
+/// `-`、无前导零、可选小数部分；不含指数 —— 指数由 `parse_jsonl_row` 展开
+/// 成定点串，不会出现在这里）。
+///
+/// 只服务 `numeric_text_json` 的 `repr` 直写：`Json::number(repr=…)` 会把
+/// 这段文本原样拼进 JSON，任何偏差（`+1`、`007`、`.5`、空串）都会产出一行
+/// 解析不回来的 JSON。
+fn json_number_literal(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  if s[0] == '-' {
+    i = 1
+    if i == n {
+      return false
+    }
+  }
+  // 整数部分：单个 0，或非 0 开头的数字串
+  let int_start = i
+  while i < n && s[i] >= '0' && s[i] <= '9' {
+    i = i + 1
+  }
+  if i == int_start {
+    return false
+  }
+  if i - int_start > 1 && s[int_start] == '0' {
+    return false
+  }
+  if i == n {
+    return true
+  }
+  if s[i] != '.' {
+    return false
+  }
+  i = i + 1
+  let frac_start = i
+  while i < n && s[i] >= '0' && s[i] <= '9' {
+    i = i + 1
+  }
+  i > frac_start && i == n
+}
+
+///|
 /// 字节串 → 小写十六进制（`__float_hex` / `__filler_hex` / `__tail_hex`
 /// 三个旁路键共用同一表示，避免同一格式三处实现）。
 fn bytes_to_hex_lower(bs : Bytes) -> String {
@@ -160,30 +262,7 @@ fn layout_tail_gap_bytes(
   if gaps.length() == 0 {
     return None
   }
-  // 原始记录字节：宽容解码在布局有尾部空洞时把整个 BytesView 挂在保留键上
-  let record : BytesView = match row.get("__record_bytes") {
-    Some(Bytes(bs)) => bs
-    _ => return None
-  }
-  // 空洞必须完整落在原始记录内
-  for (s, e) in gaps {
-    if e > record.length() {
-      return None
-    }
-    ignore(s)
-  }
-  let sb = StringBuilder()
-  let mut any = false
-  for (s, e) in gaps {
-    for i = s; i < e; i = i + 1 {
-      any = true
-      write_hex_byte(sb, record[i].to_int())
-    }
-  }
-  if !any {
-    return None
-  }
-  Some((sb.to_string(), gaps))
+  gap_bytes_from_row(row, "__tail_hex", gaps)
 }
 
 ///|
@@ -203,28 +282,77 @@ fn layout_filler_gap_bytes(
   if gaps.length() == 0 {
     return None
   }
-  let record : BytesView = match row.get("__record_bytes") {
-    Some(Bytes(bs)) => bs
-    _ => return None
-  }
-  for (s, e) in gaps {
-    if e > record.length() {
-      return None
+  gap_bytes_from_row(row, "__filler_hex", gaps)
+}
+
+///|
+/// 从一行里取**空洞字节**（`gaps` 按偏移升序，字节按同一顺序拼成十六进制）。
+///
+/// 两个来源，优先第一个：
+///
+/// 1. `__record_bytes` —— 内存路径（decode / verify）挂的原始记录字节，是
+///    字节的**真值**；
+/// 2. 行自身的旁路单元格 `__filler_hex` / `__tail_hex`（`parse_jsonl_row`
+///    把它们还原成 `Bytes`）。
+///
+/// 第 2 条是 review15 O1 的修复点：`parse_jsonl_row` **不产生**
+/// `__record_bytes`（它只还原 JSONL 里存在的键），于是旧实现在
+/// 「`render` → `parse` → `render`」这条链上第二个 `render` 拿不到任何字节、
+/// 整套旁路键静默消失：
+///
+/// ```text
+/// decode → render:  {"R.A":"AB","R.B":"CD","__filler_hex":"f1f2f3","__filler_gap":[[2,5]]}
+/// parse  → render:  {"R.A":"AB","R.B":"CD"}      ← 空洞字节没有载体了
+/// ```
+///
+/// 同一份数据连续导出两次不再逐字节相同（`render_jsonl` 的 docstring 与
+/// API §6 都承诺过），第二次的输出喂回 `encode` 还会被 CB-20-3 拒绝。
+///
+/// **长度必须与几何一致**：字节序列只证明「有几个字节」，位置由 `gaps` 决定；
+/// 长度对不上就退回「没有载体」（`None`），让 encode 显式拒绝，而不是写一段
+/// 错位的十六进制。
+fn gap_bytes_from_row(
+  row : Map[String, CellValue],
+  key : String,
+  gaps : Array[(Int32, Int32)],
+) -> (String, Array[(Int32, Int32)])? {
+  match row.get("__record_bytes") {
+    Some(Bytes(record)) => {
+      // 空洞必须完整落在原始记录内
+      for (_, e) in gaps {
+        if e > record.length() {
+          return None
+        }
+      }
+      let sb = StringBuilder()
+      let mut any = false
+      for (s, e) in gaps {
+        for i = s; i < e; i = i + 1 {
+          any = true
+          write_hex_byte(sb, record[i].to_int())
+        }
+      }
+      if !any {
+        return None
+      }
+      Some((sb.to_string(), gaps))
     }
-    ignore(s)
-  }
-  let sb = StringBuilder()
-  let mut any = false
-  for (s, e) in gaps {
-    for i = s; i < e; i = i + 1 {
-      any = true
-      write_hex_byte(sb, record[i].to_int())
+    _ => {
+      let mut want : Int32 = 0
+      for (s, e) in gaps {
+        want = want + (e - s)
+      }
+      match row.get(key) {
+        Some(Bytes(bs)) =>
+          if bs.length() == want {
+            Some((bytes_to_hex_lower(bs), gaps))
+          } else {
+            None
+          }
+        _ => None
+      }
     }
   }
-  if !any {
-    return None
-  }
-  Some((sb.to_string(), gaps))
 }
 
 ///|
@@ -250,17 +378,24 @@ pub fn render_jsonl(
   for row in rows {
     // **ODO：每条行按对象值重编译布局**（D3，2026-12-04 验收修复）：
     // 静态 layout 按上界展开，会把不存在的 X(3..5) 也渲染成 null、并把
-    // TAIL 的偏移算错。这里按行值里的 CNT 得到实际布局；失败时回落到
-    // 静态布局（render 是展示层，不在这里新增错误通道）。
-    let actual_layout = if static_has_odo {
+    // TAIL 的偏移算错。这里按行值里的 CNT 得到实际布局。
+    //
+    // **重编译失败时不能拿静态布局照常渲染**（review15 O3）：静态布局含
+    // 记录里根本不存在的元素（上界展开），渲染出来就是
+    // `"R.T.ARR.V(1)(2)":null` 这类凭空键；把这一行喂回 encode 会报
+    // `OCCURS DEPENDING ON object 'R.T.N' is missing from the row`。于是
+    // 失败时只写**这一行真有的键**（见下面 `odo_resolved` 分支），不编造 null，
+    // 也不发空洞旁路（几何本身就没定下来）。
+    let (actual_layout, odo_resolved) = if static_has_odo {
       match layout_with_odo_counts_from_values(layout, row) {
-        Ok(l) => l
-        Err(_) => layout
+        Ok(l) => (l, true)
+        Err(_) => (layout, false)
       }
     } else {
-      layout
+      (layout, true)
     }
-    let has_gaps = layout_static_gaps(actual_layout).length() > 0
+    let has_gaps = odo_resolved &&
+      layout_static_gaps(actual_layout).length() > 0
     let obj : Map[String, Json] = Map([])
     let nib : Map[String, Json] = Map([])
     let floats : Map[String, Json] = Map([])
@@ -275,9 +410,25 @@ pub fn render_jsonl(
       // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
       let v = match field_value(field, row) {
         Some(x) => x
-        None => Null
+        None => {
+          // **不编造 null**（review15 O3）：ODO 重编译失败时 `actual_layout`
+          // 是静态上界布局，它多出来的元素在这一行里根本不存在。写成 null
+          // 会让「记录里没有的键」出现在导出结果里，并且把这一行喂回
+          // `encode` 时直接报错（`OCCURS DEPENDING ON … missing from the row`）。
+          // 只写这一行真有的键，其余跳过。
+          if !odo_resolved {
+            continue
+          }
+          Null
+        }
       }
-      obj[field.path] = cell_to_json(v)
+      // **数值字段写回 JSON number**（review15 O2）：`parse_jsonl_row` 把
+      // JSON number 存成 `Text`，若这里一律按单元格类型输出，第二次导出会把
+      // `123` 变成 `"123"`。判据在 `numeric_text_json`。
+      obj[field.path] = match v {
+        Text(s) => numeric_text_json(field.pic, s)
+        _ => cell_to_json(v)
+      }
       match v {
         Decimal(d) =>
           match (d.sign_nibble, d.pad_nibble) {
@@ -662,8 +813,13 @@ fn display_width(s : StringView) -> Int32 {
 /// 带 SYNC 的布局时一个字都不提。2026-12-04 验收修复后，布局层已按 IBM
 /// 规则补 slack；这条汇总仍然必要，因为 slack 是**没有字段覆盖的空洞**，
 /// 离开 `__filler_hex` / `__record_bytes` 旁路就写不回去。
-/// 判据只有一个实现：CLI 的其余三个子命令都从 `render_layout` 这里取同一句，
-/// 免得「文案在 A、判定在 B」再分裂一次。
+///
+/// ## 这个入口只知道「有多少项受影响」（review15 O5）
+///
+/// 它拿不到「其中几项**真的**插了 slack」，因此按最坏情况（有插入）措辞 ——
+/// 保留它是为了**不改变既有调用点的行为**（CLI 的 `warn_sync_layout` 传的
+/// 就是 `sync.affected_leaves`）。要按真实情况分流用
+/// `layout_sync_warning_for(summary)`：`render_layout` 已经改用它。
 ///
 /// 返回**不带**结尾换行的单行文本；`count == 0` 时返回空串（调用方据此
 /// 决定是否打印）。
@@ -672,6 +828,47 @@ pub fn layout_sync_warning(count : Int32) -> String {
     return ""
   }
   "NOTE: \{count} field(s) declare SYNC/SYNCHRONIZED. IBM half-word/full-word/double-word alignment is applied: slack bytes are inserted immediately before each such item and are included in the containing group length; a group with OCCURS that contains a SYNC item also carries trailing slack at the end of every occurrence. Record lengths and offsets therefore match a real z/OS compiler for these clauses. The slack bytes themselves are uncovered storage: they surface as hole segment(s) in the warning below, and their content on the host is undefined. Pin them with __filler_hex if you need to write records back."
+}
+
+///|
+/// 按 `SyncSummary` 的真实计数分流的两支 NOTE（review15 O5）。
+///
+/// `SyncSummary.affected_leaves` 只说「这些基本项的偏移按 IBM 规则算」，
+/// 其中可以**一项都没挪过**：
+///
+/// ```text
+/// 01 R.
+///    05 X PIC S9(4) COMP.          X@0..2
+///    05 T OCCURS 3 TIMES.
+///       10 Y PIC X(2).             Y@2..4 / 6..8 / 10..12
+///       10 B PIC S9(4) COMP SYNC.   B@4..6 / 8..10 / 12..14
+/// ```
+///
+/// 三个 `B` 本来就在半字边界上：逐行标注全是 `already aligned … no slack
+/// bytes needed`，报告零个 HOLES。而旧 NOTE 是**每份报告都印**的固定句，
+/// 对它照样宣称 `slack bytes are inserted …`、`they surface as hole
+/// segment(s) in the warning below` 并让用户 `Pin them with __filler_hex` ——
+/// 同一份报告的两半互相打脸。
+///
+/// 判据用 `SyncSummary.inserted_slack`（与逐行标注同一个
+/// `sync_slack_precedes`）：大于 0 走插入措辞，等于 0 走「本来就在边界上」
+/// 措辞。`affected_leaves == 0` 时返回空串，理由同旧入口。
+pub fn layout_sync_warning_for(summary : SyncSummary) -> String {
+  if summary.affected_leaves <= 0 {
+    return ""
+  }
+  if summary.inserted_slack <= 0 {
+    return "NOTE: \{summary.affected_leaves} field(s) declare SYNC/SYNCHRONIZED. Each of them was already on the boundary IBM alignment requires, so no slack bytes were inserted immediately before them (see each field's annotation above). Record lengths and offsets still match a real z/OS compiler for these clauses."
+  }
+  if summary.inserted_slack >= summary.affected_leaves {
+    return layout_sync_warning(summary.affected_leaves)
+  }
+  // **中间态**：一部分项真的要插 slack、另一部分本来就落在 IBM 要求的边界上。
+  // 走「each such item」那支会让同一份报告的逐行标注当众反驳它
+  // （`R.B … slack bytes precede` / `R.C … already aligned`，而 NOTE 说
+  // 「每个这样的项前面都插了 slack」；第十五轮复核 F4 / fuzz2-f2）。
+  let aligned = summary.affected_leaves - summary.inserted_slack
+  "NOTE: \{summary.affected_leaves} field(s) declare SYNC/SYNCHRONIZED. IBM half-word/full-word/double-word alignment is applied: \{summary.inserted_slack} of them needed slack bytes inserted immediately before the item (included in the containing group length; see the per-field annotations above), while the remaining \{aligned} item(s) were already on the boundary IBM requires and were not moved. The inserted slack bytes are uncovered storage: they surface as hole segment(s) in the warning below, and their content on the host is undefined. Pin them with __filler_hex if you need to write records back."
 }
 
 ///|
@@ -1001,7 +1198,9 @@ pub fn render_layout(layout : RecordLayout) -> String {
   if sync.affected_leaves > 0 || sync.inert_groups.length() > 0 {
     sb.write_char('\n')
     if sync.affected_leaves > 0 {
-      sb.write_string(layout_sync_warning(sync.affected_leaves))
+      // review15 O5：按「真的插了 slack 的项数」分流措辞 —— 逐行标注说
+      // `already aligned`、报告零 HOLES 时，NOTE 不许再说 slack 被插入。
+      sb.write_string(layout_sync_warning_for(sync))
       sb.write_char('\n')
     }
     // 组级 SYNC 没有作用对象（CB-21-2）：源文件里写了，但一个基本项都没被

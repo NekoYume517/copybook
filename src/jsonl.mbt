@@ -113,6 +113,378 @@ fn sign_nibble_is_negative(nib : Int32) -> Bool {
 }
 
 ///|
+/// RFC 8259 §2 的四个空白字符（按码点比较）。
+fn jsonl_json_ws(ch : Int32) -> Bool {
+  ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+///|
+/// JSON 语法里的关键码点。
+///
+/// **为什么用 Int 码点而不是 `Char`**：`String::op_get` 返回 `UInt16`，热路径
+/// （70 字段 × 5000 行的 JSONL）上每次转 `Char`、或先把整行复制成
+/// `Array[Char]`，都会把这一趟 O(n) 扫描变成一次可观的额外分配。本模块只做
+/// 结构识别，不关心字符的显示形态，码点比较足够。
+let jsonl_c_quote : Int32 = 34 // '"'
+
+///|
+let jsonl_c_backslash : Int32 = 92 // '\'
+
+///|
+let jsonl_c_lbrace : Int32 = 123 // '{'
+
+///|
+let jsonl_c_rbrace : Int32 = 125 // '}'
+
+///|
+let jsonl_c_lbracket : Int32 = 91 // '['
+
+///|
+let jsonl_c_rbracket : Int32 = 93 // ']'
+
+///|
+let jsonl_c_colon : Int32 = 58 // ':'
+
+///|
+let jsonl_c_comma : Int32 = 44 // ','
+
+///|
+let jsonl_c_minus : Int32 = 45 // '-'
+
+///|
+/// 从 `start`（指向开引号）扫到闭引号，返回闭引号**之后**的位置。
+///
+/// `\` 之后的一个字符一律跳过：这让 `\"` 不再被当成键的结尾、`\\` 也被
+/// 一次吃掉（`"a\\"` 的内容是 `a\`，闭引号是第 4 个字符）。
+/// 未闭合返回 `None`（坏 JSON 交给 `@json.parse` 报）。
+fn jsonl_json_string_end(line : String, start : Int32) -> Int32? {
+  let n = line.length()
+  let mut i = start + 1
+  while i < n {
+    let ch = line[i].to_int()
+    if ch == jsonl_c_backslash {
+      i = i + 2
+    } else if ch == jsonl_c_quote {
+      return Some(i + 1)
+    } else {
+      i = i + 1
+    }
+  }
+  None
+}
+
+///|
+/// 一行 JSONL 里**同一个对象内**重复的键 —— 返回可定位的错误详情，否则
+/// `None`（silent-wrong 修复，2026-12-13 第十五轮评审，R1）。
+///
+/// ## 为什么要自己扫
+///
+/// `core/json` 把重复键解析成「后写覆盖先写」。于是
+///
+///     {"__nibbles":{"R.A":{"sign":99}},"__nibbles":{}}
+///
+/// 的第一份 `__nibbles` 整体消失：符号声明既不生效、也不报错，`encode` 按
+/// 默认写法落字节，`exit 0`。这与「绝不静默修正」相反 —— 而本工具是这份
+/// JSONL 的生产者与消费者，重复键只可能是输入损坏（RFC 8259 §4 明确说这类
+/// 输入行为不可移植，实现可以任选一种或拒绝）。选择拒绝。
+///
+/// ## 判据
+///
+/// - **同一个对象内**同一个键出现两次即重复；嵌套对象/数组各自一张键表，
+///   所以 `[{"k":1},{"k":2}]` 里两个 `k` 不算重复；
+/// - 键按**原文**比较（`"a\"b"` 与 `"a\"b"` 相同 ⇒ 重复；`"\u0061"` 与
+///   `"a"` 视为不同键，不做转义归一化）—— 归一化不在本条要求内，而原文
+///   比较不会把两个真正相同的转义串漏掉；
+/// - 顶层不是对象时**直接返回 `None`，一个字符都不扫**：数组 / 标量 / 坏
+///   JSON 一律照旧走既有错误路径（`invalid JSON` / `JSONL line must be an
+///   object`），扫描器不许抢在它们前面报一个别的错；
+/// - 遇到任何它不认识的结构（截断、坏字面量）同样返回 `None`，把裁决权交回
+///   `@json.parse`。
+///
+/// ## 复杂度与分配
+///
+/// 单指针前移的状态机：每个字符最多被看一次，无回溯、无二次复杂度，每行
+/// 一次 O(n)。键表用 `Map[StringView, Int32]`，键直接切片自入参、不复制
+/// （只在报错那一行才 `to_owned()`），因此正常行上除每个对象的键表本身之外
+/// 没有额外分配。`parse_jsonl_rows` 走同一个入口，多行路径同样生效。
+
+///|
+/// 把 JSON 字符串里的转义按 RFC 8259 解开，供**键去重**用（第十五轮复核 D1）。
+///
+/// `core/json` 解析时会把 `\u0042` 归一成 `B`，而键扫描器原先只比源文本，
+/// 于是 `{"__nibbles":{…},"__n\u0069bbles":{}}` 既不算重复、也不报错 ——
+/// 后一份空对象把前一份的 `sign` 声明整体替换掉，`exit 0`、产物与「调用方
+/// 根本没写 `__nibbles`」逐字节相同。
+///
+/// 遇到非法转义时原样返回（真正的语法错误由 `@json.parse` 报，这里不抢）。
+fn jsonl_unescape_key(raw : StringView) -> String {
+  let sb = StringBuilder()
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    let c = raw[i].to_int()
+    if c != 0x5C {
+      sb.write_string(raw[i:i + 1].to_owned())
+      i = i + 1
+      continue
+    }
+    if i + 1 >= n {
+      return raw.to_owned()
+    }
+    let e = Char::from_int(raw[i + 1].to_int())
+    match e {
+      '"' => {
+        sb.write_char('"')
+        i = i + 2
+      }
+      '\\' => {
+        sb.write_char('\\')
+        i = i + 2
+      }
+      '/' => {
+        sb.write_char('/')
+        i = i + 2
+      }
+      'b' => {
+        sb.write_char(Char::from_int(8))
+        i = i + 2
+      }
+      'f' => {
+        sb.write_char(Char::from_int(12))
+        i = i + 2
+      }
+      'n' => {
+        sb.write_char('\n')
+        i = i + 2
+      }
+      'r' => {
+        sb.write_char('\r')
+        i = i + 2
+      }
+      't' => {
+        sb.write_char('\t')
+        i = i + 2
+      }
+      'u' => {
+        if i + 6 > n {
+          return raw.to_owned()
+        }
+        let hi = jsonl_hex4(raw, i + 2)
+        if hi < 0 {
+          return raw.to_owned()
+        }
+        let mut unit = hi
+        i = i + 6
+        // 代理对：高代理后面紧跟 `\uDC00..\uDFFF` 时合成一个码点
+        if unit >= 0xD800 &&
+          unit <= 0xDBFF &&
+          i + 6 <= n &&
+          raw[i].to_int() == 0x5C &&
+          raw[i + 1].to_int() == 0x75 {
+          let lo = jsonl_hex4(raw, i + 2)
+          if lo >= 0xDC00 && lo <= 0xDFFF {
+            unit = 0x10000 + (unit - 0xD800) * 0x400 + (lo - 0xDC00)
+            i = i + 6
+          }
+        }
+        sb.write_char(Char::from_int(unit))
+      }
+      _ => return raw.to_owned()
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// `raw[at..at+4]` 的十六进制值；不是 4 位十六进制时返回 -1。
+fn jsonl_hex4(raw : StringView, at : Int32) -> Int32 {
+  let mut v = 0
+  for k = 0; k < 4; k = k + 1 {
+    let c = raw[at + k].to_int()
+    let d = if c >= 0x30 && c <= 0x39 {
+      c - 0x30
+    } else if c >= 0x61 && c <= 0x66 {
+      c - 0x61 + 10
+    } else if c >= 0x41 && c <= 0x46 {
+      c - 0x41 + 10
+    } else {
+      return -1
+    }
+    v = v * 16 + d
+  }
+  v
+}
+
+///|
+fn jsonl_duplicate_key_error(line : String) -> String? {
+  let n = line.length()
+  // 顶层必须是对象
+  let mut i = 0
+  while i < n && jsonl_json_ws(line[i].to_int()) {
+    i = i + 1
+  }
+  if i >= n || line[i].to_int() != jsonl_c_lbrace {
+    return None
+  }
+  // 容器栈（码点：`{` 或 `[`）与每个容器的键表。数组也给一张空表，这样
+  // 栈与表按下标对齐，出栈时不必分情况。
+  let kinds : Array[Int32] = []
+  let keysets : Array[Map[String, Int32]] = []
+  let after_value = fn() -> Int32 {
+    // 值的下一个期待态由**栈顶容器**决定
+    if kinds.length() == 0 {
+      -1 // 顶层对象已闭合
+    } else if kinds[kinds.length() - 1] == jsonl_c_lbrace {
+      3 // 对象里期待 ',' 或 '}'
+    } else {
+      5 // 数组里期待 ',' 或 ']'
+    }
+  }
+  // 顶层对象入栈
+  kinds.push(jsonl_c_lbrace)
+  keysets.push(Map([]))
+  i = i + 1
+  // 状态：0 = 期待键或 '}'，1 = 期待 ':'，2 = 期待值，
+  //       3 = 对象里期待 ',' 或 '}'，4 = 数组里期待值或 ']'，
+  //       5 = 数组里期待 ',' 或 ']'
+  let mut state = 0
+  while i < n {
+    while i < n && jsonl_json_ws(line[i].to_int()) {
+      i = i + 1
+    }
+    if i >= n {
+      return None
+    }
+    let c = line[i].to_int()
+    if state == 0 {
+      if c == jsonl_c_rbrace {
+        let _ = kinds.remove(kinds.length() - 1)
+        let _ = keysets.remove(keysets.length() - 1)
+        i = i + 1
+        state = after_value()
+      } else if c == jsonl_c_quote {
+        match jsonl_json_string_end(line, i) {
+          None => return None
+          Some(next) => {
+            let raw = line[i + 1:next - 1]
+            // **按解码后的名字比较**（第十五轮复核 D1）：JSON 的 member name 是
+            // 字符串，`\u0042` 与 `B` 是同一个名字 —— `core/json` 会归一化，
+            // 而只比源文本的扫描器判「不同键」，于是
+            // `{"__nibbles":{…},"__n\u0069bbles":{}}` 静默丢掉声明（exit 0、
+            // 与「整行没写 __nibbles」逐字节相同）。无转义时直接用源切片，
+            // 不必复制。
+            let key = if raw.contains("\\") {
+              jsonl_unescape_key(raw)
+            } else {
+              raw.to_owned()
+            }
+            let set = keysets[keysets.length() - 1]
+            match set.get(key) {
+              Some(first) =>
+                return Some(
+                  "duplicate key '\{key}' at character \{i + 1}: the same key already appears at character \{first} of this JSON object (a JSONL row must not declare a key twice — the later value would silently replace the earlier one); JSON member names are compared after unescaping, so '\\u0042' and 'B' are the same key",
+                )
+              None => ()
+            }
+            set[key] = i + 1
+            i = next
+            state = 1
+          }
+        }
+      } else {
+        return None
+      }
+    } else if state == 1 {
+      if c != jsonl_c_colon {
+        return None
+      }
+      i = i + 1
+      state = 2
+    } else if state == 2 {
+      if c == jsonl_c_lbrace {
+        kinds.push(jsonl_c_lbrace)
+        keysets.push(Map([]))
+        i = i + 1
+        state = 0
+      } else if c == jsonl_c_lbracket {
+        kinds.push(jsonl_c_lbracket)
+        keysets.push(Map([]))
+        i = i + 1
+        state = 4
+      } else if c == jsonl_c_quote {
+        match jsonl_json_string_end(line, i) {
+          None => return None
+          Some(next) => {
+            i = next
+            state = after_value()
+          }
+        }
+      } else if c == jsonl_c_minus ||
+        (c >= 48 && c <= 57) ||
+        c == 116 ||
+        c == 102 ||
+        c == 110 {
+        // 数字 / true / false / null（'t' / 'f' / 'n'）：吃到分隔符为止
+        // （坏字面量不管，`@json.parse` 会拒）
+        let mut j = i
+        while j < n &&
+              line[j].to_int() != jsonl_c_comma &&
+              line[j].to_int() != jsonl_c_rbracket &&
+              line[j].to_int() != jsonl_c_rbrace &&
+              !jsonl_json_ws(line[j].to_int()) {
+          j = j + 1
+        }
+        i = j
+        state = after_value()
+      } else {
+        return None
+      }
+    } else if state == 3 {
+      if c == jsonl_c_comma {
+        i = i + 1
+        state = 0
+      } else if c == jsonl_c_rbrace {
+        let _ = kinds.remove(kinds.length() - 1)
+        let _ = keysets.remove(keysets.length() - 1)
+        i = i + 1
+        state = after_value()
+      } else {
+        return None
+      }
+    } else if state == 4 {
+      if c == jsonl_c_rbracket {
+        let _ = kinds.remove(kinds.length() - 1)
+        let _ = keysets.remove(keysets.length() - 1)
+        i = i + 1
+        state = after_value()
+      } else {
+        // 回到「期待值」，本次一个字符都不消费
+        state = 2
+      }
+    } else if state == 5 {
+      if c == jsonl_c_comma {
+        i = i + 1
+        state = 4
+      } else if c == jsonl_c_rbracket {
+        let _ = kinds.remove(kinds.length() - 1)
+        let _ = keysets.remove(keysets.length() - 1)
+        i = i + 1
+        state = after_value()
+      } else {
+        return None
+      }
+    } else {
+      // 顶层对象已闭合：后面的尾巴交给 `@json.parse`
+      return None
+    }
+    if state < 0 {
+      return None
+    }
+  }
+  None
+}
+
+///|
 /// 从 JSONL 行解析出一个记录的值映射。
 ///
 /// 接受两种数值形态：
@@ -231,6 +603,14 @@ fn parse_jsonl_row_indexed(
   index : RowKeyIndex,
   line : String,
 ) -> Result[Map[String, CellValue], String] {
+  // **重复键在解析前就拒绝**（2026-12-13 第十五轮评审，R1）：`@json.parse`
+  // 对同一对象里的重复键取「后写覆盖先写」，损坏的声明会凭空消失、exit 0。
+  // 扫描器只看原文（见 `jsonl_duplicate_key_error`），因此放在这里对单行
+  // 入口与批量入口**同时**生效，且与键白名单/字段校验的先后无关。
+  match jsonl_duplicate_key_error(line) {
+    Some(detail) => return Err(detail)
+    None => ()
+  }
   let parsed = try @json.parse(line, preserve_number_repr=true) catch {
     _ => return Err("invalid JSON")
   } noraise {

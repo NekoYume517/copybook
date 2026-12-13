@@ -234,8 +234,8 @@ fn fz_run_case(
 test "fuzz: deterministic random-byte decode → encode roundtrip" {
   let cases : Array[String] = [
     "01 R.\n  05 A PIC S9(3).\n", "01 R.\n  05 A PIC 9(3).\n", "01 R.\n  05 A PIC S9(3) SIGN LEADING.\n",
-    "01 R.\n  05 A PIC S9(3) SIGN SEPARATE.\n", "01 R.\n  05 A PIC S9(3) SIGN LEADING SEPARATE.\n",
-    "01 R.\n  05 A PIC S9(3) BLANK WHEN ZERO.\n", "01 R.\n  05 A PIC S9(3) SIGN SEPARATE BLANK WHEN ZERO.\n",
+    "01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE.\n", "01 R.\n  05 A PIC S9(3) SIGN LEADING SEPARATE.\n",
+    "01 R.\n  05 A PIC S9(3) BLANK WHEN ZERO.\n", "01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE BLANK WHEN ZERO.\n",
     "01 R.\n  05 A PIC 9(3)PP.\n", "01 R.\n  05 A PIC PP9(3)V99.\n", "01 R.\n  05 A PIC S9(4) COMP.\n",
     "01 R.\n  05 A PIC S9(9) COMP.\n", "01 R.\n  05 A PIC S9(18) COMP.\n", "01 R.\n  05 A PIC S9(4) COMP-3.\n",
     "01 R.\n  05 A PIC 9(5) COMP-3.\n", "01 R.\n  05 A PIC S9(9)V99 COMP-3.\n", "01 R.\n  05 A PIC S9(4) COMP-1.\n",

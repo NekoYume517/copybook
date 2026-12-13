@@ -47,7 +47,7 @@ test "C2: SIGN SEPARATE must not make an unsigned COMP field signed" {
   // 子句被声明为「照 IBM 忽略」：宽度仍是 2，且 FF FF 仍是「超出 2 位声明容量」。
   match
     c2_decode(
-      "01 R.\n  05 A PIC 9(2) COMP SIGN IS SEPARATE.\n",
+      "01 R.\n  05 A PIC 9(2) COMP SIGN IS TRAILING SEPARATE.\n",
       bs([0xFF, 0xFF]),
     ) {
     Err(e) => assert_true(e.contains("decimal digits"))
@@ -60,7 +60,7 @@ test "C2: SIGN SEPARATE must not make an unsigned COMP field signed" {
 test "C2: SIGN SEPARATE must not make an unsigned COMP-3 field signed" {
   match
     c2_decode(
-      "01 R.\n  05 A PIC 9(3) COMP-3 SIGN IS SEPARATE.\n",
+      "01 R.\n  05 A PIC 9(3) COMP-3 SIGN IS TRAILING SEPARATE.\n",
       bs([0x12, 0x3D]),
     ) {
     Err(e) =>
@@ -75,7 +75,7 @@ test "C2: an explicit S still makes COMP / COMP-3 signed" {
   // 显式 S 的有符号字段不受这条修复影响：FF FF 是 -1，12 3D 是 -123。
   match
     c2_decode(
-      "01 R.\n  05 A PIC S9(2) COMP SIGN IS SEPARATE.\n",
+      "01 R.\n  05 A PIC S9(2) COMP SIGN IS TRAILING SEPARATE.\n",
       bs([0xFF, 0xFF]),
     ) {
     Ok(Decimal(d)) => {
@@ -87,7 +87,7 @@ test "C2: an explicit S still makes COMP / COMP-3 signed" {
   }
   match
     c2_decode(
-      "01 R.\n  05 A PIC S9(3) COMP-3 SIGN IS SEPARATE.\n",
+      "01 R.\n  05 A PIC S9(3) COMP-3 SIGN IS TRAILING SEPARATE.\n",
       bs([0x12, 0x3D]),
     ) {
     Ok(Decimal(d)) => {
@@ -104,7 +104,7 @@ test "C2: SIGN SEPARATE stays inert on COMP-1 / COMP-2" {
   // 浮点项没有符号字节也没有十进制容量，「忽略」的字面结果就是解析结果不变。
   let plain = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   let sep = compile_layout(
-    parse_copybook("01 R.\n  05 A COMP-1 SIGN IS SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A COMP-1 SIGN IS TRAILING SEPARATE.\n"),
   )
   inspect(plain.byte_length, content="4")
   inspect(sep.byte_length, content="4")
@@ -132,7 +132,7 @@ test "C2: zoned SIGN SEPARATE keeps making a SIGNED field signed" {
   // 无符号（`PIC 9(3)`）写 SIGN 已改为解析期拒绝（见 review2 回归），所以
   // 这里改用合法的 `PIC S9(3)` —— 断言逐字不变（4 字节、有符号、-0 往返）。
   let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS SEPARATE.\n"),
+    parse_copybook("01 R.\n  05 A PIC S9(3) SIGN IS TRAILING SEPARATE.\n"),
   )
   inspect(layout.fields[0].byte_length, content="4")
   assert_true(layout.fields[0].pic.signed)

@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 1187 个测试，全绿
+moon test      # 1332 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 1187, passed: 1187, failed: 0.
+Total tests: 1332, passed: 1332, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -248,10 +248,16 @@ moon test
 | `src/wide_decimal_test.mbt` | 任意精度系数：`PIC S9(31) COMP-3` 的 20..31 位值精确解出、JSONL 路径逐字节恒等、32 位值仍拒收；`COMP-5` 8 字节满量程（0..2^64−1） |
 | `src/duplicate_path_test.mbt` | 重复字段路径是编译错误；`G1.A`/`G2.A` 与 OCCURS 展开键不误杀（CB-20） |
 | `src/sync_alignment_class_test.mbt` | SYNC 对齐族（13 条 / 39 用例）：m 边界表 `S9(1/4/5/9/10/18) COMP`（10-18 位存储 8 但边界 4）、小数位参与判位（总位数 vs 整数位）、前置 0..8 逐格扫 m=2/4、COMP-1(4)/COMP-2(8)、COMP-3 与 DISPLAY 上 SYNC 无效、组级 SYNC 向下继承（平铺+嵌套）、组 OCCURS 最大 m + 尾部 slack + 相位、REDEFINES 视图不对齐、无 SYNC 布局逐字节不变、**IBM WORK-RECORD 161 字节例题** |
+| `src/review15_pa*.mbt` | 第十五轮解析期收窄（本轮 137 条里的 58 条）：`SIGN` 语法（位置词必需）、编辑型上的 `SIGN`、`88`/`66` 缺句点、`88` 的 `VALUE` 形态、组项上的 `VALUE`、编辑型 PIC 的位置判据、限定名 |
+| `src/review15_pa6_odo_target_test.mbt` | `DEPENDING ON` 的目标必须唯一解析且不可变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后、同名歧义） |
+| `src/review15_o1/o2/o3_*.mbt` | JSONL 再渲染：旁路键幂等、数值类字段仍是 JSON number、ODO 重编译失败不编造 `null` 键 |
+| `src/review15_d2/d3_*.mbt` | `decode_record_ordered` 与 `decode_record` 同语义、浮点 `-0` 在表格与 `Show` 上保真 |
+| `src/review15_o4_find_domain_test.mbt` | `RecordLayout::find` 的四步查询域（组级/叶级 `OCCURS` 两个方向对称） |
+| `cmd/copybook/review15_c{1,2,3,4}_*.mbt` | `--out` 的内容同一性（8.3 短名/硬链接/符号链接）、ODO 上 `--record-length` 用实际布局长度、`decode` 不再用记录级错误替换文件级错误、未知子命令带 `--help` |
 
 ## 十、看到这里还没被说服？
 
-`docs/implementation.md` 记录了 12 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）；第 12 节是本轮改成解析期报错的五类「静默取一个值」的输入。这些不是假设性问题，是实际发生并被测试锁住的。
+`docs/implementation.md` 记录了 14 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）；第 12、13 节是解析期报错的两批「静默取一个值」的输入（第十四轮五类 + 第十五轮九类），第 14 节是「同一个库的两个入口说法不同」的四条。这些不是假设性问题，是实际发生并被测试锁住的。
 
 
 

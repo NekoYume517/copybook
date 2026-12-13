@@ -40,7 +40,9 @@ fn edsep_err(cb : String) -> String {
 
 ///|
 test "CB-B12: 编辑型 PIC + SIGN IS SEPARATE 被拒绝（p05）" {
-  let msg = edsep_err("01 R.\n    05 A PIC ZZ9.99 SIGN IS SEPARATE.\n")
+  // review15 R3：`SIGN IS SEPARATE`（缺 LEADING/TRAILING）现在是**语法**错，
+  // 会在编辑型判据之前被拒 —— 这里要测的是编辑型那条规则，所以写规范形态。
+  let msg = edsep_err("01 R.\n    05 A PIC ZZ9.99 SIGN IS TRAILING SEPARATE.\n")
   assert_true(msg != "ok")
   // 点名被违反的规则：编辑型不允许 SIGN SEPARATE
   assert_true(msg.contains("SEPARATE"))
@@ -52,8 +54,14 @@ test "CB-B12: 编辑型的其他 SIGN 写法同样被拒绝（LEADING/TRAILING S
   assert_true(
     edsep_err("01 R.\n    05 A PIC ZZ9.99 SIGN IS LEADING SEPARATE.\n") != "ok",
   )
-  // 省略 SIGN IS 的裸 SEPARATE 也是同一子句
-  assert_true(edsep_err("01 R.\n    05 A PIC ZZ9.99 SEPARATE.\n") != "ok")
+  // `SEPARATE CHARACTER` 后缀形态同样是同一子句（review15 R3 之后，
+  // 「省略 SIGN IS 的裸 SEPARATE」已按语法拒绝，改用规范写法覆盖同样的面）
+  assert_true(
+    edsep_err(
+      "01 R.\n    05 A PIC ZZ9.99 SIGN IS TRAILING SEPARATE CHARACTER.\n",
+    ) !=
+    "ok",
+  )
 }
 
 ///|
