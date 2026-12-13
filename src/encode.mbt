@@ -963,6 +963,30 @@ fn encode_field(
 }
 
 ///|
+/// 一段十进制**字面量**是否描述一个非零数。
+///
+/// 只看尾数：指数（`e±n`）不改变「是不是零」。`1e-400` 的尾数是 `1`，
+/// `0.000e10` 的尾数全零 —— 与 `@string.parse_double` 的结果无关。
+///
+/// C1（第十四轮评审）为什么要这个判据：`parse_double("1e-400")` 返回的就是
+/// 0.0，「字面量非零」这个事实在 `encode_float_bytes` 里无处可寻，于是被
+/// 「用户就要 +0」的短路分支接住，写出 `00 00 00 00`、exit 0；而同一字段的
+/// `1e-309`（Double 的非规格化数）却报 "smallest IBM HFP magnitude" ——
+/// 同一类输入两个结论。
+fn float_text_is_nonzero(s : StringView) -> Bool {
+  for i = 0; i < s.length(); i = i + 1 {
+    let c = s[i]
+    if c == 'e' || c == 'E' {
+      break
+    }
+    if c >= '1' && c <= '9' {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// 编码 COMP-1 / COMP-2。
 ///
 /// `mode` 决定字节解释方式（与 `decode_float_bytes` 严格对称）：
@@ -1008,6 +1032,38 @@ fn encode_float_bytes(
     }
     _ => ()
   }
+  // **字面量「非零」这件事必须在塌成 double 之前记下来**（C1，第十四轮评审）：
+  //
+  //     {"R.F1":1e-309}  → exit 1  smallest IBM HFP magnitude (2^-260)
+  //     {"R.F1":1e-400}  → exit 0  写 00 00 00 00（+0），stderr 空
+  //     {"R.F1":1e-324} / 1e-325 / 330 位小数 → exit 0  同上
+  //
+  // 后四条的 `parse_double` 结果**就是** 0.0，于是「用户就要 +0」的短路
+  // 分支接住、写出 4 个 0x00 —— 同一字段、同一类输入（非零但小于可表示
+  // 下限）两个结论，静默那条把值换成 0。
+  //
+  // `Decimal` 走的是同一条路：旧实现的 `.scale > 308 → 0.0` / `.scale < -308 →
+  // +Inf` 两个粗分支同样绕过守卫（`Decimal(1, 309)` 的真值 10^-309 在 IEEE
+  // binary64 里是可表示的 denormal，却写成 +0）。第十四轮把两个分支改成
+  // **分块缩放**（见下面的 Decimal 分支），并让本守卫也覆盖 `Decimal`：
+  // 非零系数落到 0 / ±Inf 一律报错。CLI 侧本来不受影响（`parse_jsonl_row`
+  // 只给 zoned / packed 产出 `Decimal`），这一半修的是公开库入口
+  // `encode_record` + `Decimal::from_parts` 这条组合。
+  //
+  // 只对「调用方给了确定数值」这一路生效：`Float` / `Int` / `FloatRaw` 是
+  // 已经算好的数值，它们的越界由 `decompose_double` 与 IEEE 的塌陷检查负责，
+  // 这里不改既有口径。
+  let value_nonzero : Bool = match v {
+    Text(s) => float_text_is_nonzero(s)
+    // 宽系数（19 位以上）读不出 Int64，但它本身必然是非零幅值 —— 只有真的
+    // 被 scale 夹到 0 / Inf 时才会走到下面那条错误消息。
+    Decimal(dd) =>
+      match dd.as_int64() {
+        Some(c) => c != 0L
+        None => true
+      }
+    _ => false
+  }
   let d : Double = match v {
     Float(f) => f
     FloatRaw(f, _) => f
@@ -1029,15 +1085,39 @@ fn encode_float_bytes(
             x => x
           }
       }
-      // pow10(308) 有限、pow10(309) 为 Infinity。零先短路，避免 0*Infinity
-      // 变成 NaN；非零超出边界时直接与旧除/乘结果同为 zero / Infinity。
-      // 中间区间最多循环 308 次，MIN 也无需取反，正常范围舍入路径不变。
+      // **分块缩放**（C1 第二半，第十四轮评审）：旧实现按
+      // ``scale > 308 → 0.0`` / ``scale < -308 → +Inf`` 短路，理由是
+      // `pow10(309)` 已经溢出。可这条路把**能表示的**值也一起塌掉了：
+      // ``Decimal(1, 309)`` 的真值是 10^-309，而 IEEE binary64 的 denormal
+      // 能一路表示到约 4.94e-324 —— 返回值 0 与输入不是同一个数，且
+      // `decimal_float_scale_test` 的旧断言（编成 +0）把这个错值锁住了。
+      //
+      // 现在按 300 一档分块除/乘：中间量永远有限，309..340 这一段正常落成
+      // denormal，只有真超出 binary64 值域（10^-341 以下 / 10^341 以上）才
+      // 归 0 / Inf。**|scale| <= 308 的单步路径一字未动**（那一段的舍入结果
+      // 被 `decimal_float_scale_test` 逐位锁定，分块会换一次舍入）。
       let magnitude = if coefficient == 0.0 {
         0.0
-      } else if dd.scale > 308 {
+      } else if dd.scale > 340 {
         0.0
-      } else if dd.scale < -308 {
+      } else if dd.scale < -340 {
         1.0 / 0.0
+      } else if dd.scale > 308 {
+        let m = coefficient / pow10(300)
+        let rst = dd.scale - 300
+        if rst == 0 {
+          m
+        } else {
+          m / pow10(rst)
+        }
+      } else if dd.scale < -308 {
+        let m = coefficient * pow10(300)
+        let rst = -dd.scale - 300
+        if rst == 0 {
+          m
+        } else {
+          m * pow10(rst)
+        }
       } else if dd.scale < 0 {
         coefficient * pow10(-dd.scale)
       } else {
@@ -1065,6 +1145,49 @@ fn encode_float_bytes(
           offset, "expected a numeric value, got a non-numeric cell",
         ),
       )
+  }
+  // **非零字面量塌成 0 / ±Inf 一律报错**（C1，第十四轮评审）。
+  //
+  // “塌陷”是字面量在 double 里表达不出来的两种形态，两种都不允许静默：
+  //   - `d == 0.0` 而字面量非零 → 记录里出现 +0，用户写的是一个明确的非零数；
+  //   - `d` 是 ±Inf 而字面量有限 → HFP 没有 ±Inf（`decompose_double` 会拒，
+  //     这里给它一条说得清原因的话）；IEEE 会写出 ±∞ 位模式。
+  // 合法值不受影响：`1.5`、字面量的 `0` / `-0`、IEEE 的 denormal（1e-310
+  // 在 binary64 里是非零的次正规数，`d != 0.0`）都照旧通过。
+  if value_nonzero {
+    let kind = if double_precision { "COMP-2" } else { "COMP-1" }
+    if d == 0.0 {
+      let detail = match mode {
+        Hfp =>
+          "the literal is nonzero but rounds to zero before IBM HFP encoding"
+        Ieee754 =>
+          "the literal is nonzero but rounds to zero before IEEE encoding"
+      }
+      let msg = match mode {
+        Hfp =>
+          "value is smaller than the smallest IBM HFP magnitude (2^-260): \{detail}"
+        Ieee754 =>
+          if double_precision {
+            "value is smaller than the smallest IEEE binary64 magnitude (2^-1074): \{detail}"
+          } else {
+            "value is smaller than the smallest IEEE binary32 magnitude (2^-149): \{detail}"
+          }
+      }
+      return Err(InvalidNumeric(offset, msg))
+    }
+    if d == 1.0 / 0.0 || d == -1.0 / 0.0 {
+      let msg = match mode {
+        Hfp =>
+          "value overflows \{kind} (|v| >= 16^63 is not representable in IBM HFP): the literal is finite but exceeds the HFP exponent range"
+        Ieee754 =>
+          if double_precision {
+            "value overflows \{kind} (|v| > 1.7976931348623157e308 is not representable in IEEE binary64): the literal is finite but exceeds the exponent range"
+          } else {
+            "value overflows \{kind} (|v| > 3.4028235e38 is not representable in IEEE binary32): the literal is finite but exceeds the exponent range"
+          }
+      }
+      return Err(InvalidNumeric(offset, msg))
+    }
   }
   match mode {
     Hfp => {

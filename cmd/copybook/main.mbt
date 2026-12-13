@@ -37,18 +37,25 @@ fn usage_text() -> String {
     sb.write_string(subcommand_usage_line(sub) + "\n")
   }
   // `--float-mode` 在四个用法行里都已经列出来（白名单里也有）；这一段只解释
-  // 它的语义，不再充当第二个白名单。
+  // 它的语义，不再充当第二个白名单。**说明文字也从唯一真源渲染**（第十四轮
+  // 评审 K3）：接受哪些拼写只在 `float_mode_spellings` 里写一次。
   sb.write_string(
     "\n全局选项（四个子命令都接受，上面每一行都已列出）:\n",
   )
   sb.write_string(
-    "  --float-mode hfp|ieee  COMP-1/COMP-2 的字节解释方式（默认 hfp）\n",
+    "  --float-mode " +
+    float_mode_metavar() +
+    "  COMP-1/COMP-2 的字节解释方式（默认 hfp）\n",
   )
   sb.write_string(
-    "                         hfp  = IBM z/OS 主机十六进制浮点（base-16 指数）\n",
+    "                         " +
+    float_mode_spellings_hfp().join(" / ") +
+    " = IBM z/OS 主机十六进制浮点（base-16 指数）\n",
   )
   sb.write_string(
-    "                         ieee = IEEE 754 binary32/binary64（GnuCOBOL/x86）\n",
+    "                         " +
+    float_mode_spellings_ieee().join(" / ") +
+    " = IEEE 754 binary32/binary64（GnuCOBOL/x86）\n",
   )
   sb.write_string(
     "                         两者字节布局互不兼容，必须先确定数据源属于哪一种\n",
@@ -212,12 +219,13 @@ fn parse_options(args : ArrayView[String]) -> Result[Options, String] {
         opts.given.push("--float-mode")
         match take_value() {
           Ok(v) =>
-            match v.to_lower() {
-              "hfp" | "ibm" | "hex" => opts.float_mode = @lib.Hfp
-              "ieee" | "ieee754" | "binary" => opts.float_mode = @lib.Ieee754
-              other =>
+            // 取值表在 `float_mode_from_spelling`（唯一真源），错误文案也从
+            // 同一张表渲染，所以「接受 6 种、文案只写 2 种」不可能再漂。
+            match float_mode_from_spelling(v) {
+              Some(m) => opts.float_mode = m
+              None =>
                 return Err(
-                  "--float-mode expects 'hfp' (IBM 主机, 默认) or 'ieee' (GnuCOBOL/x86), got '\{other}'",
+                  "--float-mode expects one of \{float_mode_metavar()} (\{float_mode_spellings_hfp().join(", ")} = IBM 主机 HFP, 默认; \{float_mode_spellings_ieee().join(", ")} = GnuCOBOL/x86 IEEE 754), got '\{v}'",
                 )
             }
           Err(e) => return Err(e)
@@ -863,7 +871,19 @@ fn cmd_encode(opts : Options, _out : (String) -> Unit) -> Int32 {
   // 上游唯一的产物，覆盖后既读不回来也没有任何提示。本工具其余地方一律
   // 「宁可拒绝也不静默损坏」（原子写出、`InvalidBypass` 不填 0x40、
   // 文本超宽报错不截断），这条按同一判据处理：用法错误，一个字节都不写。
-  // 检查放在读文件之前，连读取副作用都不留给用户。
+  // 两个检查都放在读文件之前，连读取副作用都不留给用户。
+  //
+  // **先判「身份无法判定」**（第十四轮评审 K1）：盘符相对形式 `--out D:rows.jsonl`
+  // 指的不是 CWD 下的 rows.jsonl，也不是绝对路径，而是「D: 那块盘的当前目录」
+  // 下的 rows.jsonl。旧实现把它当绝对路径放行 —— 撞车判据在一个错误的前提上
+  // 做，文件也被写到用户没打算写的地方。判不了就别写，与撞车判据同一个通道。
+  match out_path_undecidable(out_path) {
+    Some(reason) => {
+      diag("encode: \{reason}")
+      return EXIT_USAGE
+    }
+    None => ()
+  }
   match output_path_conflict(out_path, json_path, cpy) {
     Some((which, other)) => {
       diag(
@@ -1160,8 +1180,52 @@ fn write_binary_file(path : String, bytes : Bytes) -> Result[Unit, String] {
 }
 
 ///|
+/// 一个路径分量的 **Win32 尾随修剪**：去掉尾随的 `.` 与空格。
+///
+/// 这不是洁癖：Win32 在**打开文件时**就把每个分量的尾随 `.` 与空格去掉，
+/// 所以 `rows.jsonl`、`rows.jsonl `、`rows.jsonl.`、`rows.jsonl. . ` 落盘的
+/// 是同一个文件。第十四轮评审 K1 实测：后两种拼法绕过了 `--out` 撞车判据，
+/// `encode` exit 0 并把那份 JSONL 原地覆盖成 4 字节记录流。
+///
+/// **分量恰好是 `.` / `..` 时保持原义**：`.. ` 在 Win32 上仍是 `..`（父目录），
+/// 在这里 rtrim 成空会让父目录语义消失，进而把 `a/../rows.jsonl` 判成别的
+/// 文件（那是「少拦」那一侧）。
+///
+/// 修剪后为空的普通分量（如 `...`）由调用方丢掉：Win32 建不出这种名字，
+/// 丢掉它只会多拦，不会少拦。
+fn trim_component(seg : String) -> String {
+  let mut end = seg.length()
+  // 先剥尾随空格：Win32 认为 `.. ` 与 `..` 是同一个分量
+  while end > 0 {
+    if seg[end - 1] == ' ' {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  if end > 0 {
+    let head = seg[:end].to_owned()
+    if head == "." || head == ".." {
+      return head
+    }
+  }
+  // 再剥尾随的点（与尾随空格交替出现时同样要剥干净：`x. . ` → `x`）
+  while end > 0 {
+    let c = seg[end - 1]
+    if c == '.' || c == ' ' {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  seg[:end].to_owned()
+}
+
+///|
 /// 把路径拆成 `/` 分量：反斜杠先视作分隔符，**丢掉空段与 `.`**，`..` 原样
 /// 保留（它不是词法可判定的东西，见 `normalize_path`）。
+///
+/// 每个分量还要过一遍 `trim_component`（Win32 的尾随 `.` / 空格修剪，见那里）。
 fn path_segments(p : String) -> Array[String] {
   let segs : Array[String] = []
   let mut cur = StringBuilder()
@@ -1170,8 +1234,8 @@ fn path_segments(p : String) -> Array[String] {
     let c = if ch == '\\' { '/' } else { ch }
     if c == '/' {
       if cur_len > 0 {
-        let seg = cur.to_string()
-        if seg != "." {
+        let seg = trim_component(cur.to_string())
+        if seg.length() > 0 && seg != "." {
           segs.push(seg)
         }
       }
@@ -1183,12 +1247,82 @@ fn path_segments(p : String) -> Array[String] {
     }
   }
   if cur_len > 0 {
-    let seg = cur.to_string()
-    if seg != "." {
+    let seg = trim_component(cur.to_string())
+    if seg.length() > 0 && seg != "." {
       segs.push(seg)
     }
   }
   segs
+}
+
+///|
+/// 剥掉 Win32 的 `\\?\` 与 `\\.\` 前缀。
+///
+/// `\\?\C:\d\x` 与 `C:\d\x` 是同一个文件（前者只是关掉了 Win32 的路径解析与
+/// MAX_PATH 限制），`\\.\C:\d\x` 同理。上一版把前缀当成普通分量折进去，于是
+/// `--out "\\?\<绝对 --json>"` 被判成另一个文件 —— exit 0、原地覆盖。
+///
+/// `\\?\UNC\server\share\x` 是 UNC 的扩展写法，剥完要还原成
+/// `\\server\share\x`，否则 `server` 会变成一个普通相对分量。
+fn strip_win32_prefix(p : String) -> String {
+  if p.length() < 4 {
+    return p
+  }
+  let c0 = p[0]
+  let c1 = p[1]
+  if (c0 != '/' && c0 != '\\') || (c1 != '/' && c1 != '\\') {
+    return p
+  }
+  let mark = p[2]
+  if mark != '?' && mark != '.' {
+    return p
+  }
+  let c3 = p[3]
+  if c3 != '/' && c3 != '\\' {
+    return p
+  }
+  let rest = p[4:].to_owned()
+  let lower = rest.to_lower()
+  if lower.has_prefix("unc/") || lower.has_prefix("unc\\") {
+    "\\\\" + rest[4:].to_owned()
+  } else {
+    rest
+  }
+}
+
+///|
+/// 是否是**盘符相对**形式：`X:name`，盘符后面**没有**分隔符。
+///
+/// Win32 的语义是「`X:` 那块盘的当前目录」下的 name —— 既不是当前目录（除非
+/// CWD 正好在那块盘上），也不是绝对路径。`D:\x` / `D:/x` 是绝对路径；
+/// `D:name` 与光秃秃的 `D:` 都归这里。
+fn is_drive_relative_path(p : String) -> Bool {
+  if p.length() < 2 {
+    return false
+  }
+  let c = p[0]
+  let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+  if !letter || p[1] != ':' {
+    return false
+  }
+  match p.get_char(2) {
+    // `D:\x` / `D:/x` 仍是绝对路径
+    Some('/') | Some('\\') => false
+    _ => true
+  }
+}
+
+///|
+/// 一个已归一的路径身份里的盘符（`d:`）；没有盘符时返回空串。
+fn drive_prefix(identity : String) -> String {
+  if identity.length() >= 2 {
+    let c = identity[0]
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    if letter && identity[1] == ':' {
+      return identity[:2].to_owned()
+    }
+  }
+  ""
 }
 
 ///|
@@ -1274,38 +1408,16 @@ fn fold_parent_segments(segs : Array[String]) -> Array[String] {
 }
 
 ///|
-/// 一个路径的**词法身份**：两条拼法是不是同一个文件，就看这个串是否相等。
+/// 身份字符串里的**无法判定**标记。
 ///
-/// 全部只碰字符串，三步：
-///   1. **归一拼写**（`normalize_path`）：反斜杠当分隔符，丢掉 `.` 与空段，
-///      小写（NTFS 上 `ROWS.jsonl` 与 `rows.jsonl` 是同一个文件）；
-///   2. **相对路径补 CWD 前缀** —— `d/x` 与 `C:\…\d\x` 因此相等（D1 的
-///      「绝对 vs 相对」变体）；
-///   3. **折 `..`**（`fold_parent_segments`）—— `..\_scratch\x` 里的 `..` 要
-///      吃掉 CWD 的最后一段，否则「相对 `..` + 绝对」这一种拼法仍然漏判
-///      （D1 列出的第二种变体）。
-///
-/// **仍然不做**的两件事：不 realpath、不解符号链接（`API.md` 声明的边界）。
-/// 折 `..` 是纯词法出栈，不查文件系统 —— 前一段是符号链接时它会「折错」，
-/// 那一侧只会多拦（用户改个 `--out`），不会少拦（丢输入文件）。
-fn path_identity(p : String, cwd : String) -> String {
-  // 1+2：归一 + 补 CWD 前缀
-  let composed = if is_absolute_path(p) {
-    normalize_path(p)
-  } else {
-    let base = normalize_path(cwd)
-    if base.length() == 0 {
-      // 读不到工作目录（`@env.current_dir()` 返回 `None`）：退化成纯词法
-      // 比较；这一档只会少拦，且只在无法得知 CWD 时出现。
-      normalize_path(p)
-    } else if base == "/" {
-      // CWD 是根：绝对路径的身份也是「/ + 分量」，两边必须同形
-      "/" + normalize_path(p)
-    } else {
-      base + "/" + normalize_path(p)
-    }
-  }
-  // 3：折 `..`（跨 CWD 边界）
+/// 真实身份只有小写字母、数字、`.`、`-`、`_` 与 `/`，不会有 U+0001，所以以它
+/// 开头的串永远不会与任何真实路径相等。两个都无法判定的拼写如果字面也相同，
+/// 身份就相等 —— 那是「同一串字节，同一个文件」，照样按撞车拦。
+const UNRESOLVABLE_IDENTITY : String = "\u{1}unresolvable:"
+
+///|
+/// 把「补过 CWD / 盘符」的路径按分量折 `..` 之后渲染成身份串。
+fn fold_identity(composed : String) -> String {
   let rooted = match composed.get_char(0) {
     Some('/') | Some('\\') => true
     _ => false
@@ -1316,6 +1428,74 @@ fn path_identity(p : String, cwd : String) -> String {
   } else {
     folded
   }
+}
+
+///|
+/// 一个路径的**词法身份**：两条拼法是不是同一个文件，就看这个串是否相等。
+///
+/// 全部只碰字符串，四步：
+///   0. **剥 Win32 前缀**（`strip_win32_prefix`）：`\\?\C:\x` 与 `C:\x` 是
+///      同一个文件（第十四轮评审 K1）；
+///   1. **归一拼写**（`normalize_path`）：反斜杠当分隔符，丢掉 `.` 与空段，
+///      每个分量 rtrim 掉尾随的 `.` 与空格，小写（NTFS 上 `ROWS.jsonl` 与
+///      `rows.jsonl` 是同一个文件）；
+///   2. **相对路径补 CWD 前缀** —— `d/x` 与 `C:\…\d\x` 因此相等（D1 的
+///      「绝对 vs 相对」变体）；**盘符相对形式** `X:name` 补的是那块盘的当前
+///      目录（见下）；
+///   3. **折 `..`**（`fold_parent_segments`）—— `..\_scratch\x` 里的 `..` 要
+///      吃掉 CWD 的最后一段，否则「相对 `..` + 绝对」这一种拼法仍然漏判
+///      （D1 列出的第二种变体）。
+///
+/// **盘符相对 `X:name`**（第十四轮评审 K1）：Win32 的语义是「`X:` 那块盘的
+/// 当前目录」下的 name。进程的 CWD 就是 CWD 所在那块盘的当前目录，所以
+/// 盘符一致时可以**确定地**解析成 `CWD + name`；不一致时这块盘的当前目录
+/// 无从得知，返回 `UNRESOLVABLE_IDENTITY` 标记，由 `out_path_undecidable`
+/// 转成 exit 2 拒绝写（旧的实现把它当绝对路径，于是 `--out D:rows.jsonl`
+/// 被当成字面文件名写进 CWD，语义是错的）。
+///
+/// **仍然不做**的两件事：不 realpath、不解符号链接（`API.md` 声明的边界）。
+/// 折 `..` 是纯词法出栈，不查文件系统 —— 前一段是符号链接时它会「折错」，
+/// 那一侧只会多拦（用户改个 `--out`），不会少拦（丢输入文件）。
+fn path_identity(p : String, cwd : String) -> String {
+  let raw = strip_win32_prefix(p)
+  let base = normalize_path(cwd)
+  // 盘符相对：只有盘符与 CWD 一致时才能确定它指向哪个文件
+  if is_drive_relative_path(raw) {
+    let drive = raw[:2].to_lower().to_owned()
+    if drive_prefix(base) != drive {
+      return UNRESOLVABLE_IDENTITY + raw.to_lower()
+    }
+    let rest = normalize_path(raw[2:].to_owned())
+    let composed = if base.length() == 0 {
+      rest
+    } else if base == "/" {
+      if rest.length() == 0 {
+        "/"
+      } else {
+        "/" + rest
+      }
+    } else if rest.length() == 0 {
+      base
+    } else {
+      base + "/" + rest
+    }
+    return fold_identity(composed)
+  }
+  // 1+2：归一 + 补 CWD 前缀
+  let composed = if is_absolute_path(raw) {
+    normalize_path(raw)
+  } else if base.length() == 0 {
+    // 读不到工作目录（`@env.current_dir()` 返回 `None`）：退化成纯词法
+    // 比较；这一档只会少拦，且只在无法得知 CWD 时出现。
+    normalize_path(raw)
+  } else if base == "/" {
+    // CWD 是根：绝对路径的身份也是「/ + 分量」，两边必须同形
+    "/" + normalize_path(raw)
+  } else {
+    base + "/" + normalize_path(raw)
+  }
+  // 3：折 `..`（跨 CWD 边界）
+  fold_identity(composed)
 }
 
 ///|
@@ -1360,6 +1540,41 @@ fn output_path_conflict_in(
 }
 
 ///|
+/// `--out` 的词法身份**无法判定**时的理由（第十四轮评审 K1）。
+///
+/// 唯一的情形是盘符相对形式 `X:name` 且 CWD 不在 `X:` 盘上：Win32 会把它
+/// 解析成「`X:` 那块盘的当前目录」下的 name，而那个目录在本进程里无从得知
+/// （它不是 CWD，也不由任何环境变量给出）。旧实现直接把它当绝对路径，于是
+/// `--out D:rows.jsonl` 被当成字面文件名写进 CWD —— 写到了用户没打算写的
+/// 地方，而且判据（撞车检查）是在一个错误的前提上做的。
+///
+/// 取舍与撞车判据完全一致：**宁可多拦一次，不可写错一个文件**。调用方把它
+/// 转成用法错误（exit 2），一个字节都不写。
+fn out_path_undecidable_in(p : String, cwd : String) -> String? {
+  let raw = strip_win32_prefix(p)
+  if !is_drive_relative_path(raw) {
+    return None
+  }
+  let drive = raw[:2].to_lower().to_owned()
+  if drive_prefix(normalize_path(cwd)) == drive {
+    return None
+  }
+  Some(
+    "--out '\{p}' is a drive-relative path (the drive letter is not followed by a separator) and the current directory is not on drive '\{drive}': the file it names cannot be determined here; pass a fully qualified path or a path relative to the current directory — refusing to write",
+  )
+}
+
+///|
+/// `out_path_undecidable_in` 的本体：CWD 由进程给。
+fn out_path_undecidable(p : String) -> String? {
+  let cwd = match @env.current_dir() {
+    Some(d) => d
+    None => ""
+  }
+  out_path_undecidable_in(p, cwd)
+}
+
+///|
 fn try_write(path : String, bytes : Bytes) -> Result[Unit, @fs.IOError] {
   try {
     @fs.write_bytes_to_file(path, bytes)
@@ -1368,6 +1583,69 @@ fn try_write(path : String, bytes : Bytes) -> Result[Unit, @fs.IOError] {
     e => Err(e)
   } noraise {
     v => v
+  }
+}
+
+///|
+/// `--float-mode` 落到 IBM HFP 的**全部拼写**。
+fn float_mode_spellings_hfp() -> Array[String] {
+  ["hfp", "ibm", "hex"]
+}
+
+///|
+/// `--float-mode` 落到 IEEE 754 的**全部拼写**。
+fn float_mode_spellings_ieee() -> Array[String] {
+  ["ieee", "ieee754", "binary"]
+}
+
+///|
+/// `--float-mode` 接受的**全部拼写**，顺序即展示顺序（HFP 组在前，它是默认值）。
+///
+/// 这是第十四轮评审 K3 之后的**唯一真源**：`usage_text()` 的 metavar、说明段、
+/// `subcommand_usage_text()`（`copybook <sub> --help`）、`option_signatures` 的
+/// 签名以及 `parse_options` 的错误文案全部从它（与 `float_mode_from_spelling`）
+/// 渲染。
+///
+/// 此前「实际接受」与「文案宣称」各写一份：实现里是
+/// `hfp | ibm | hex` 与 `ieee | ieee754 | binary`（六种都 exit 0 并落到正确
+/// 语义），而 usage 写的是 `[--float-mode hfp|ieee]`、报错文案也只列两种 ——
+/// 用户按帮助敲不会知道 `ibm` 能用，按报错也猜不出它为什么能过。
+///
+/// **别名保留**：它们落到正确语义（`ibm`/`hex` 是 HFP 在主机侧的常用叫法，
+/// `binary`/`ieee754` 是 IEEE 侧的），删掉是另一种破坏。
+fn float_mode_spellings() -> Array[String] {
+  let all : Array[String] = []
+  for s in float_mode_spellings_hfp() {
+    all.push(s)
+  }
+  for s in float_mode_spellings_ieee() {
+    all.push(s)
+  }
+  all
+}
+
+///|
+/// usage 里 `--float-mode` 的 metavar：`hfp|ibm|hex|ieee|ieee754|binary`。
+fn float_mode_metavar() -> String {
+  float_mode_spellings().join("|")
+}
+
+///|
+/// `[--float-mode <metavar>]`：唯一真源渲染出来的那一份签名。
+fn float_mode_signature() -> String {
+  "[--float-mode " + float_mode_metavar() + "]"
+}
+
+///|
+/// 拼写 → 语义（大小写不敏感）。不认识就返回 `None`，**绝不**静默取默认值。
+fn float_mode_from_spelling(v : String) -> @lib.FloatMode? {
+  let low = v.to_lower()
+  if float_mode_spellings_hfp().contains(low) {
+    Some(@lib.Hfp)
+  } else if float_mode_spellings_ieee().contains(low) {
+    Some(@lib.Ieee754)
+  } else {
+    None
   }
 }
 
@@ -1393,19 +1671,28 @@ fn subcommand_names() -> Array[String] {
 /// 未知子命令返回空表，调用方据此跳过校验（由 unknown-subcommand 分支报错）。
 fn option_signatures(sub : String) -> Array[String] {
   match sub {
-    "layout" => ["--copybook <file.cpy>", "[--float-mode hfp|ieee]"]
+    "layout" => ["--copybook <file.cpy>", float_mode_signature()]
     "decode" =>
       [
-        "--copybook <file.cpy>", "--data <file.dat>", "[--format jsonl|table]", "[--record-length N]",
-        "[--float-mode hfp|ieee]",
+        "--copybook <file.cpy>",
+        "--data <file.dat>",
+        "[--format jsonl|table]",
+        "[--record-length N]",
+        float_mode_signature(),
       ]
     "encode" =>
       [
-        "--copybook <file.cpy>", "--json <file.jsonl>", "--out <file.dat>", "[--float-mode hfp|ieee]",
+        "--copybook <file.cpy>",
+        "--json <file.jsonl>",
+        "--out <file.dat>",
+        float_mode_signature(),
       ]
     "verify" =>
       [
-        "--copybook <file.cpy>", "--data <file.dat>", "[--record-length N]", "[--float-mode hfp|ieee]",
+        "--copybook <file.cpy>",
+        "--data <file.dat>",
+        "[--record-length N]",
+        float_mode_signature(),
       ]
     _ => []
   }
@@ -1472,6 +1759,86 @@ let argv_prefix : Int32 = 1
 let argv_prefix : Int32 = 2
 
 ///|
+/// 帮助词：`--help` / `-h` / `help`（与 `API.md` 的表述逐字对齐）。
+fn is_help_token(tok : String) -> Bool {
+  tok == "--help" || tok == "-h" || tok == "help"
+}
+
+///|
+/// 所有子命令签名里出现过的选项键（**每一个都吃一个值**）。
+///
+/// 表本身不在这里写：它由 `option_signatures` 派生，所以「哪个键是
+/// `--key value` 形式」不会变成第四个书写点。
+fn option_value_keys() -> Array[String] {
+  let keys : Array[String] = []
+  for sub in subcommand_names() {
+    for sig in option_signatures(sub) {
+      let k = signature_key(sig)
+      if !keys.contains(k) {
+        keys.push(k)
+      }
+    }
+  }
+  keys
+}
+
+///|
+/// 帮助词是否出现在**键位**上（第十四轮评审 K2）。
+///
+/// `API.md` 的表述是无位置限定的：「`copybook <子命令> --help`（或 `-h` /
+/// `help`）只打印该子命令那一行并 exit 0」。旧实现只认 `rest[0]`，于是
+///
+///     copybook layout --copybook r.cpy --help   → error: unknown option '--help'  exit 2
+///     copybook layout --help --copybook=r.cpy   → 打印用法并把 --copybook 静默忽略
+///
+/// 同一个工具里「怎么看帮助」取决于帮助词写在第几个 token。
+///
+/// 扫描器按 `parse_options` 的**同一个**取值规则走一遍：`--key=value` 不吃
+/// 后面的 token；`--key value` 吃一个。三条边界因此自动成立：
+///
+///   - **值位不上钩**：`--copybook --help` 里 `--help` 落在值位（下一个 token
+///     以 `--` 开头，`parse_options` 会报「缺值」），扫描器在这里返回 false，
+///     让那条用户错误照旧报出来 —— 帮助抢先会把它静默成一次帮助打印
+///     （review13 已锁）；
+///   - **值位里的 `help` / `-h` 是值**：`--copybook help` 把 `help` 当文件名读，
+///     该报 exit 1 的还是 exit 1；
+///   - **`--` 之后没有键位**：`layout -- --help` 照旧是「多余参数」exit 2。
+fn help_in_key_position(args : ArrayView[String]) -> Bool {
+  let value_keys = option_value_keys()
+  let n = args.length()
+  let mut i = 0
+  while i < n {
+    let tok = args[i]
+    // 与 `parse_options` 一样先拆 `--key=value`
+    let mut key = tok
+    let mut inline = false
+    match tok.find("=") {
+      Some(eq) => {
+        key = tok[:eq].to_owned()
+        inline = true
+      }
+      None => ()
+    }
+    if key == "--" && !inline {
+      return false
+    }
+    if is_help_token(key) {
+      return true
+    }
+    if !inline && value_keys.contains(key) && i + 1 < n {
+      if args[i + 1].has_prefix("--") {
+        // 这一位 `parse_options` 会报「缺值」，那条错误优先于帮助打印
+        return false
+      }
+      i = i + 2
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+///|
 /// CLI 的**全部主体**，抽出成可调用的函数（第三十七轮，DEMO 回放锁）。
 ///
 /// 抽出来的唯一理由是让 `docs/DEMO.md` 里贴的输出块能被**真的回放**：
@@ -1501,21 +1868,20 @@ fn run_cli(
     return EXIT_OK
   }
   let rest = args[2:]
-  let help_requested = rest.length() > 0 &&
-    (rest[0] == "--help" || rest[0] == "-h" || rest[0] == "help")
-  // **子命令位置的 `--help`**（第十二轮评审 D2）：
-  //     copybook layout --help      → 旧实现 `error: unknown option '--help'` exit 2
-  //     copybook --help             → exit 0
-  // 同一个工具里「怎么看帮助」有两个答案。现在子命令位置认 `--help` / `-h` /
-  // `help`，打印**这个子命令**的用法并 exit 0（与总帮助同一个渲染器，
-  // 见 `subcommand_usage_text`）。
+  let help_requested = help_in_key_position(rest)
+  // **子命令位置的 `--help`**（第十二轮评审 D2，第十四轮评审 K2 修位置）：
+  //     copybook layout --help                     → 旧实现 `error: unknown option '--help'` exit 2
+  //     copybook layout --copybook r.cpy --help    → 旧实现同上（K2 的形态）
+  //     copybook layout --help --copybook=r.cpy    → 打印用法但静默忽略 --copybook
+  //     copybook --help                            → exit 0
+  // 现在 `--help` / `-h` / `help` 是「**键位**上的关键词」：只要它落在键位
+  // （不是某个选项的值位）上，不论前后还有什么，都打印**这个子命令**的用法
+  // 并 exit 0（与总帮助同一个渲染器，见 `subcommand_usage_text`）。
   //
-  // 只认 `rest[0]`，两个理由：
-  //   - 值位上的 `--help`（`--copybook --help`）是 `parse_options` 的一条明确
-  //     判据（值位不许吞掉另一个选项）。在这里「任何位置抢先」会把「缺值」
-  //     这条用户错误静默成一次帮助打印。
-  //   - 未知子命令不走这里：它的错是子命令名错，`allowed_options` 为空，
-  //     由下面的 unknown-subcommand 分支报。
+  // 位置判定全部交给 `help_in_key_position`，它按 `parse_options` 的取值规则
+  // 走一遍，因此「值位上的 `--help`」仍是「缺值」错误（review13 锁住的判据）、
+  // 「`--` 之后」仍没有键位。未知子命令不走这里：它的错是子命令名错，
+  // `allowed_options` 为空，由下面的 unknown-subcommand 分支报。
   if help_requested && allowed_options(sub).length() > 0 {
     out(subcommand_usage_text(sub))
     return EXIT_OK

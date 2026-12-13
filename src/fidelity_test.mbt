@@ -343,7 +343,10 @@ test "fidelity: COMP-3 的 +0 与 -0 符号字节不同且各自还原" {
 //   · 有符号 packed 正号 → 0xC
 //   · 无符号 packed 正号 → 0xF（IBM 标准）
 //   · 负号 → 0xD
-//   · zoned 正号 → 0xF、负号 → 0xD
+//   · **有符号** zoned 正号 → 0xC（`PIC S9999 DISPLAY` +1234 = F1 F2 F3 C4）；
+//     无符号 zoned（`PIC 9(n)`）才是 0xF。旧注释把有符号 zoned 也写成 0xF，
+//     与 encode 实现、IBM 规范题解、以及 FIDELITY §2.2 三处相反
+//     （2026-12-13 第十四轮评审，D1）。
 test "fidelity: 新建值的默认符号写法符合文档契约" {
   let cb = compile_layout(parse_copybook("01 R.\n  05 V PIC S9(3) COMP-3.\n"))
   let m : Map[String, CellValue] = Map([])
@@ -358,6 +361,22 @@ test "fidelity: 新建值的默认符号写法符合文档契约" {
   mu["R.V"] = Decimal(Decimal::from_parts(123L, 0, false))
   // 无符号 → 0xF（IBM 标准约定，不是 0xC）
   assert_eq(encode_record(cu, mu).unwrap()[1].to_int(), 0x3F)
+  // zoned：有符号正号 0xC / 负号 0xD，无符号才是 0xF。
+  // 这三条就是让「文档说 0xF、实现写 0xC」这一半真的被锁住的对照条
+  // （0.1.17 之前这段只测 packed，FIDELITY 那张表却自称「有测试锁定」）。
+  let cz = compile_layout(parse_copybook("01 R.\n  05 V PIC S9(3).\n"))
+  let mz : Map[String, CellValue] = Map([])
+  mz["R.V"] = Decimal(Decimal::from_parts(123L, 0, false))
+  let zsigned = encode_record(cz, mz).unwrap()
+  assert_eq(zsigned[0].to_int(), 0xF1)
+  assert_eq(zsigned[1].to_int(), 0xF2)
+  assert_eq(zsigned[2].to_int(), 0xC3)
+  mz["R.V"] = Decimal(Decimal::from_parts(123L, 0, true))
+  assert_eq(encode_record(cz, mz).unwrap()[2].to_int(), 0xD3)
+  let czu = compile_layout(parse_copybook("01 R.\n  05 V PIC 9(3).\n"))
+  let mzu : Map[String, CellValue] = Map([])
+  mzu["R.V"] = Decimal(Decimal::from_parts(123L, 0, false))
+  assert_eq(encode_record(czu, mzu).unwrap()[2].to_int(), 0xF3)
 }
 
 // ---------------------------------------------------------------------------

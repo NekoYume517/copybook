@@ -14,13 +14,27 @@
 | `9(n)` | COMP-3 | `ceil((n+1)/2)` | 每字节两个数字，末字节低半字节放符号 |
 | `S9(n)V9(m)` | COMP-3 | `ceil((n+m+1)/2)` | 总位数 = 整数位 + 小数位 |
 | `N(n)` | DISPLAY | n*2 | 国家字符（UTF-16BE），n 为码元数，填充 U+0020 |
-| 任意 | `SIGN ... SEPARATE` | +1 | 唯一的"额外占用"情况 |
+| 数值（DISPLAY / zoned） | `SIGN ... SEPARATE` | **+1** | 唯一的"额外占用"情况：符号独占一个 EBCDIC 字节（`S9(3)` → 4 字节） |
+| `COMP` / `COMP-3` / `COMP-1` / `COMP-2` | `SIGN ... SEPARATE` | **+0** | 符号编在表示内部，照 IBM 忽略该子句（`S9(3) COMP` 仍是 2 字节） |
+| 字符（`X` / `A` / `N`）/ 编辑型 | `SIGN` 任意写法 | 解析期拒绝 | 字符项没有符号位置；编辑型的符号由模式串自己写 |
 
 **最容易错的两个**：
 
 `S9(4) COMP` 按 IBM 规则占 **2 字节**。1 至 4 位占 2 字节、5 至 9 位占 4 字节、10 至 18 位占 8 字节。`order.cpy` 的 `QTY` 占 2 字节，整条记录为 103 字节。
 
 `S9(7)V99 COMP-3` 是 **5 字节**：`ceil((7+2+1)/2) = ceil(5.0) = 5`。不是 4（漏了符号位），也不是 6（多算了）。
+
+**`SIGN ... SEPARATE` 只给 zoned 加字节**（0.1.17 订正本表）：这张表此前写「任意
+PIC +1」，那是错的 —— COMP 族把符号编在表示内部，子句不产生字节。实测一份
+
+```cobol
+05  A   PIC S9(3) SIGN IS SEPARATE.
+05  B   PIC S9(3) COMP SIGN IS SEPARATE.
+05  C   PIC S9(3) COMP-3 SIGN IS SEPARATE.
+```
+
+的布局是 **8 字节 = 4 + 2 + 2**（`layout` 逐行：`A` 4、`B` 2、`C` 2）。按旧表算
+会得到 10。
 
 ## 2. REDEFINES 不能用「父组求和」
 
@@ -210,4 +224,33 @@ encode 写出 `"12   "` —— exit 0 的静默数据改写。现在
 `__tail_hex` / `__filler_hex` 则是 decode 时的空洞快照：编辑视图导致空洞
 收缩时，快照按「全视图不写」的超集位置回填、只写当前仍是空洞的字节；
 两个长度都不符仍报 `InvalidBypass`（`src/jsonl_bypass_edit_test.mbt`）。
+
+## 12. 解析期的五类拒绝：静默取一个值比报错更贵
+
+0.1.17（2026-12-13 第十四轮评审）把五处「静默取一个值」改成解析期报错。共同点：
+坏掉的是**布局**或**落盘字节**，而 `decode ∘ encode` 的自洽判据看不出来 —— 与
+`INVARIANTS.md` C-7（SYNC 被写成「已声明的简化」）同一个形状：错得很稳定。
+
+| 输入 | 现在（实测） | 旧行为 |
+|---|---|---|
+| `05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` | `2:38: 数据项 'B' 有重复的 JUSTIFIED 子句（第 2 行已声明）`，exit 1 | 后者覆盖前者：`"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0 |
+| `05 B PIC 9(3) BLANK WHEN ZERO BLANK WHEN ZERO.` | `2:38: 数据项 'B' 有重复的 BLANK WHEN ZERO 子句（第 2 行已声明）`，exit 1 | 同上；`INVARIANTS.md` P-4「每个子句至多一次」现在覆盖这两个子句 |
+| `05 B PIC 9(3) BLANK.` / `… BLANK WHEN.` | `2:22: BLANK 子句不完整：只写了 BLANK，缺少 WHEN ZERO`，exit 1 | 被当成完整 `BLANK WHEN ZERO`，零值落盘从 `F0 F0 F0` 变全空格 `40 40 40` |
+| `05 A PIC Z(3) COMP-3.` | `2:5: 基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3`，exit 1 | `USAGE` 被静默忽略，而报告 TYPE 列照印 `COMP-3`（同一份布局两个说法） |
+| `05 A PIC A(2)P(3).` / `PIC X(3)V` / `PIC SX(2)` | `2:17: PIC '…' 是 alphabetic / alphanumeric 项，里面出现了 P / V / S` + `S / V / P 只能出现在数值类 PICTURE 里`，exit 1 | 静默丢弃，字段变窄、其后每个字段偏移整体前移 |
+| `05 ITEMS OCCURS 1 TO 5 TIMES DEPENDING ON CNTT.` | `3:5: 项 'ITEMS' 的 OCCURS ... DEPENDING ON 目标 'CNTT' 在整份 copybook 里不存在…最接近的可用名字：CNT、R、X`，exit 1 | layout 按上界静默展开，decode / encode 在运行期报一类不相干的错 |
+
+反方向的一条：**自由格式里行首的负数 `VALUE` 字面量现在是合法的**。
+`05 A PIC S9(3) VALUE` 换行 `-5.` → exit 0、`LENGTH: 3 bytes`。旧实现把行首 `-`
+一律当续行标记；现在的判据是「`-` 后面还有内容（不是空格或行尾）」，后跟空格
+仍是 `3:4: 续行符 '-' 只在固定格式的列 7 有效（本文件按自由格式解析）`。
+
+实跑方式（仓库根目录，非法输入 `exit 1` 并打印上面那条 parse error）：
+
+```bash
+moon run cmd/copybook -- layout --copybook probe.cpy
+```
+
+回归：`src/review14_parser_clause_test.mbt`（17 条）、`src/review14_parser_odo_test.mbt`
+（5 条）、`src/review14_parser_negative_value_test.mbt`（6 条）。
 

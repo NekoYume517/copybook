@@ -7,7 +7,7 @@
 > **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
 > 逐字节往返（`verify` 硬锁定）。
 >
-> 版本锚点：`0.1.16`（2026-12-13 第十二轮评审）。
+> 版本锚点：`0.1.17`（2026-12-13 第十四轮评审）。
 
 ---
 
@@ -61,16 +61,16 @@
 
 | 子句 | 状态 | 边界与判定点 |
 |---|---|---|
-| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠 |
-| `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先 |
+| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠。**字符类（`A` / `X` / `N`）里出现 `S` / `V` / `P` 解析期拒绝**（0.1.17：`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)` 都报「S / V / P 只能出现在数值类 PICTURE 里」；旧实现静默丢弃、字段变窄、其后偏移整体前移） |
+| `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先。**numeric-edited 的 `PIC` 不接受数值 USAGE**（0.1.17：`PIC Z(3) COMP-3` 报「基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3」；编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式，旧实现静默忽略 USAGE 而报告 TYPE 列照印 `COMP-3`） |
 | `SIGN`（`LEADING` / `TRAILING` / `SEPARATE`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝 |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
-| `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译 |
+| `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译。**`DEPENDING ON` 的目标名必须在整份 copybook 里真实存在**（0.1.17：`DEPENDING ON CNTT` 拼错在解析期报错并列出最接近的可用名字；旧实现 layout 按上界静默展开，decode/encode 在运行期报一类不相干的错） |
 | `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ❌ 解析期报错 | 索引与排序键属于过程部/表处理语义，不参与字节布局；报 `数据项 'A' 的子句里出现意料之外的 关键字 'INDEXED'` |
 | `REDEFINES` | ✅ | 必须**同层同父**（跨组/跨 `01` 报 `InvalidLayout`）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写 |
-| `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点；含 10..18 位整数，0.1.16 之前 >9 位被词法层误按「级别号安全上限」拒收）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局 |
-| `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项上解析期报错 |
-| `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1）；**组项与字符项（`X`/`A`/`N`）上解析期拒绝**（0.1.16：字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受并静默不生效） |
+| `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点；含 10..18 位整数，0.1.16 之前 >9 位被词法层误按「级别号安全上限」拒收）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局。**自由格式里行首的负数 `VALUE` 字面量合法**（0.1.17：`05 A PIC S9(3) VALUE` 换行 `-5.` → `exit 0`；`-` 后面跟空格或行尾仍是续行标记错误，报「续行符 '-' 只在固定格式的列 7 有效」） |
+| `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项上解析期报错。**重复出现解析期拒绝**（0.1.17：`JUSTIFIED RIGHT JUSTIFIED LEFT` 报「数据项 'B' 有重复的 JUSTIFIED 子句」；旧实现后者覆盖前者，右对齐字段静默变左对齐） |
+| `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1）；**组项与字符项（`X`/`A`/`N`）上解析期拒绝**（0.1.16：字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受并静默不生效）。**残缺写法与重复写法解析期拒绝**（0.1.17：`BLANK.` / `BLANK WHEN.` 报「BLANK 子句不完整」，重复两次报「有重复的 BLANK WHEN ZERO 子句」；旧实现把残缺形态当成完整子句，零值落盘从 `F0 F0 F0` 变全空格） |
 | `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
 | `EXTERNAL` / `GLOBAL` | ⚠️ 接受并忽略 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标） |
 | `FILLER` | ✅ | 按 PIC 占宽、不进数据面；其字节由 `__filler_hex` / `__tail_hex` 旁路携带，缺失时 `encode` 报 `InvalidBypass` 而非静默补 `0x40` |
@@ -156,6 +156,13 @@
   `decimal coefficient would need N digits, at most 38 are supported` 并**拒绝该行**，
   不再回落到 `Double` 静默改写末位（0.1.16：40 位字面量曾被舍入成 17 位有效数字后落盘）。
 - 零值在任意 scale 间移动是恒等的（含 `-0`，符号位保留）。
+- **`Decimal::from_parts` 的 scale 不受上面那些申报域限制**（0.1.17）：那是
+  库层调用方自己造的值，判据是**二进制浮点的真实值域**——`|scale| <= 308` 的
+  舍入结果不变；`scale = 309` 落成 IEEE binary64 的**真 denormal**（10^-309
+  本来就可表示，最小 denormal 约 `4.94e-324`），不再按 `scale > 308` 短路成 `+0`；
+  `|scale|` 超出 binary64 值域（`2000000000`、`-309`）报错，不再静默写 0 / `+Inf`。
+  系数为 0 时任意 scale 仍是 ±0。CLI 侧同一判据：`--float-mode ieee` 下
+  `{"R.D":1e-309}` 落成 `00 00 B8 15 72 68 FD AF`。回归：`src/decimal_float_scale_test.mbt`。
 
 ### 4.3 符号与 `-0`
 
@@ -187,6 +194,11 @@
 | `BLANK WHEN ZERO` on numeric-edited | 接受但无效果（见 3.2） |
 | `BLANK WHEN ZERO` on 组项 / 字符项（`X`/`A`/`N`） | 解析期报错（0.1.16）：组项没有「零」的语义，字符项的存储就是文本本身 —— 接受一个永不生效的声明等于谎报 |
 | `CR`/`DB` 重复或不在最右端（`9(5)CRCR`、`9(3)BD`） | 解析期报错（0.1.16）：IBM 规定各一次且必须在模式串最右端，旧实现把多写的 `CR` 算成 2 字节存储宽度 |
+| 重复子句（`JUSTIFIED` / `BLANK WHEN ZERO`，与 `PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE` 同一判据） | 解析期报错（0.1.17）：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者 —— `JUSTIFIED RIGHT JUSTIFIED LEFT` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（右对齐应为 `40 40 40 C1 C2`），`exit 0` |
+| 残缺的 `BLANK` / `BLANK WHEN`（缺 `ZERO`） | 解析期报错（0.1.17）：不能被当成完整 `BLANK WHEN ZERO`，否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
+| numeric-edited `PIC` 配数值 `USAGE`（`PIC Z(3) COMP-3`） | 解析期报错（0.1.17）：编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式；旧实现静默忽略 USAGE，报告 TYPE 列却印 `COMP-3` |
+| 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | 解析期报错（0.1.17）：字符类没有符号位、隐含小数点与缩放位；旧实现静默丢弃，字段变窄、其后偏移整体前移 |
+| `OCCURS ... DEPENDING ON` 的目标名不存在（拼错） | 解析期报错（0.1.17）：报错点名最接近的可用名字；旧实现 layout 按上界静默展开 |
 | `SIGN` on `COMP` 族 | 接受并忽略（符号在表示内部，不加字节） |
 | 重复字段路径（如两个同名 `01`、重复的 `OCCURS` 路径） | 布局阶段报 `duplicate field path`（数据面无法区分两个同路径值） |
 | 多个 `01` 并列拼接 | 不做：按 IBM 隐式重定义共享起点（见 2） |
@@ -197,7 +209,11 @@
 ## 6. 拒收面（错误语义）
 
 所有数据错误返回带**记录内绝对字节偏移**的 `DecodeError`，CLI 退出码
-`0` 成功 / `1` 数据错误 / `2` 用法错误：
+`0` 成功 / `1` 数据错误 / `2` 用法错误。**解析期拒绝**（§3.2 / §5 里标「解析期
+报错」的项）不在这张表内：它们是 `ParseError`，消息带 `行:列` 与判据出处，退出码
+同为 `1`，而且发生在读数据之前 —— 布局根本不会被算出来。
+
+数据错误（`DecodeError`）分类：
 
 | 类别 | 触发 | 例子 |
 |---|---|---|
@@ -221,7 +237,7 @@
 | 独立参考实现 | `scripts/gen_copybook_data.py`（Python，零共享代码）生成测试数据 |
 | 外部例题 | IBM `Slack bytes within records` 的 161 字节、Fujitsu EXAMPLE 7-29 的 SYNC 布局 |
 | 回退验证 | 关键回归「把实现改回旧行为即变红」逐条实测 |
-| 本轮专项 | `src/text_field_error_category_test.mbt`（文本错误类别）、`src/odo_count_error_offset_test.mbt`（ODO 报错偏移）、`src/layout_header_long_name_test.mbt`（报告排版）、`cmd/copybook/out_path_conflict_wbtest.mbt`（`--out` 撞输入） |
+| 本轮专项 | `src/review14_parser_clause_test.mbt`（重复 / 残缺子句）、`src/review14_parser_odo_test.mbt`（`DEPENDING ON` 目标名）、`src/review14_parser_negative_value_test.mbt`（行首负数 `VALUE`）、`src/review14_c1_float_literal_collapse_test.mbt`（非零字面量塌陷）、`src/review14_c2_sign_nibble_b_test.mbt`（符号半字节 B）、`src/review14_c3_decimal_literal_domain_test.mbt`（38 位守卫的作用面）、`src/review14_c4_float_hex_invalid_cell_test.mbt`（旁路键与非法单元格）、`src/review14_layout_test.mbt` / `src/review14_table_width_wbtest.mbt`（报告口径）、`cmd/copybook/review14_out_path_win32_wbtest.mbt` / `review14_help_position_wbtest.mbt` / `review14_float_mode_contract_wbtest.mbt`（CLI） |
 
 ---
 
@@ -229,7 +245,8 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
-| `0.1.16` | 2026-12-13 | 第十二轮评审（范围升降各三条）：`VALUE` 的 10..18 位整数字面量不再被误判为超长级别号；`OCCURS ... DEPENDING ON` 缺目标名改为解析期报错（旧实现静默退化成定长）；序号区 5 位/右对齐与列 7 `/` 的定长文件走失败兜底；`BLANK WHEN ZERO` 在字符项上改为拒绝；`CR`/`DB` 重复或不在最右端改为拒绝；`Numeric` 的 scale 域按类别推导（`COMP-3` 到 31），编辑型跳过；JSONL 有效数字 >38 位改为拒绝该行（旧实现经 `Double` 静默舍入） |
+| `0.1.17` | 2026-12-13 | 第十四轮评审（拒收面扩张为主，一条合法面变宽）：重复的 `JUSTIFIED` / `BLANK WHEN ZERO` 子句改为解析期拒绝；残缺的 `BLANK` / `BLANK WHEN` 不再被当成完整子句；numeric-edited `PIC` 配数值 `USAGE` 拒绝；字符类 PIC（`A`/`X`/`N`）里的 `S` / `V` / `P` 拒绝；`OCCURS ... DEPENDING ON` 的目标名必须真实存在；自由格式里行首的负数 `VALUE` 字面量改为**合法**。数据面：非零浮点字面量塌成 0 一律报错（HFP 与 IEEE 两侧）、`Decimal` 的极端 scale 落成真 denormal 或报错、无符号字段的符号半字节收敛到 10/12/14/15（B 与 D 同判据）、>38 位数字字面量的守卫只作用于定点字段。报告面：SYNC 逐行标注改按「起点前一字节是否被非视图字段覆盖」判、`affected_leaves` 按展开后的叶子出现次数计、TYPE 列宽 `max(16, …)`、非 BMP 宽字符记 2 列。CLI：`--out` 补 Win32 语法归一（尾随空格/尾随点/`\\?\`/盘符相对）、`--help` 在键位上生效、`--float-mode` 六种拼写与 `decode --format` 默认值写进文档、wasm-gc 上 Advisory 的落点按 `has_stderr || !machine_output` 订正 |
+| `0.1.16` | 2026-12-13 | 第十二轮评审（范围升降各三条）：`VALUE` 的 10..18 位整数字面量不再被误判为超长级别号；`OCCURS ... DEPENDING ON` **缺 identifier**（`DEPENDING ON.`）改为解析期报错（旧实现静默退化成定长；「目标名写错但存在与否」这一半是 0.1.17 才拒的）；序号区 5 位/右对齐与列 7 `/` 的定长文件走失败兜底；`BLANK WHEN ZERO` 在字符项上改为拒绝；`CR`/`DB` 重复或不在最右端改为拒绝；`Numeric` 的 scale 域按类别推导（`COMP-3` 到 31），编辑型跳过；JSONL 有效数字 >38 位改为拒绝该行（旧实现经 `Double` 静默舍入） |
 | `0.1.13` | 2026-12-12 | 第九轮评审（使用面）：`encode --out` 撞输入文件由「exit 0 覆盖」改为用法错误（exit 2）；`PIC X/A` 的宽度越界与 cp037 表外字符归入 `TextNotEncodable`；ODO 计数越界的偏移改报计数项自身；`layout` 长记录名标题行不再粘连；写失败文案带路径 |
 | `0.1.12` | 2026-12-12 | 第八轮评审：NATIONAL 码元结构错误独立为 `InvalidNational`（不再误报 "invalid numeric"）；错误面表同步；独立 oracle 复核（cp037 256/256、350 条随机记录往返/取值 0 失配） |
 | `0.1.11` | 2026-12-11 | 系数改为任意精度十进制：`COMP-3` 20..31 位值全量支持；`COMP-5` 8 字节无符号满量程（到 2^64−1）支持；表示层上限 38 位显式声明 |

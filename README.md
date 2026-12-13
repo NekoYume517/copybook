@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.16`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.17`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -72,7 +72,7 @@ moon run --target js cmd/copybook -- layout --copybook examples/customer.cpy
 **工具链：MoonBit 1.0（`moon 0.1.20261126` / `moonc v1.0.0-rc1`）**，`moon.mod` 里
 `preferred_target = "wasm"`。CI 取 CDN 的 `latest`，然后硬校验 `moon` 不低于
 `0.1.20261126`（与 `.github/workflows/ci.yml` 的 `MOONBIT_MIN_VERSION` 同一个数，
-第十三轮把 README 里漂成 `20261124` 的那一处对齐回来了）、`moonc` 不低于
+第十二轮把 README 里漂成 `20261124` 的那一处对齐回来了）、`moonc` 不低于
 `v1.0.0-rc1`：CDN 只发布 `latest`（带日期的版本 403），
 能钉住的是**语法级别**而不是某个字节版本，所以约束写成「不得更旧」。
 2026-11-30 完成工具链 1.0 迁移实测；本仓在
@@ -85,7 +85,7 @@ moon run --target js cmd/copybook -- layout --copybook examples/customer.cpy
 # 看字节布局（最容易出错的地方，先看这个）
 copybook layout --copybook examples/customer.cpy
 
-# 解码成 JSONL
+# 解码成 JSONL（--format 的默认值就是 jsonl，写不写等价）
 copybook decode --copybook examples/customer.cpy --data examples/customer.dat --format jsonl
 
 # 解码成定宽文本表格
@@ -108,7 +108,9 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 
 > `encode --out` **不许指向输入文件**：`--out out.jsonl --json out.jsonl` 是用法
 > 错误（exit 2），一个字节都不写。这不是洁癖 —— 旧实现 exit 0 并把那份 JSONL
-> 原地覆盖成定长记录流，而它通常是上游唯一的产物（`0.1.13` 修）。
+> 原地覆盖成定长记录流，而它通常是上游唯一的产物（`0.1.13` 修）。判定是词法的，
+> 0.1.17 起连 Win32 的尾随空格 / 尾随点 / `\\?\` 前缀与「盘符相对路径跨盘」都算
+> （明细见 [API.md](API.md) 第 7 节）。
 
 > 注意 `decode --format jsonl` 把定点小数写成 JSON 数字，并**保留 PIC 声明的
 > scale**：`PIC S9(7)V99` 的 5 分导出成 `5.00`（不是 `5`，也不是 `0.05`）。
@@ -187,9 +189,31 @@ copybook decode --copybook app.cpy --data app.dat
 copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 ```
 
+`--float-mode` 的取值是**两种语义、各三种拼写**（`layout` / `decode` / `encode` /
+`verify` 四个子命令同一张表，usage 与报错文案都由它派生）：`hfp` / `ibm` / `hex`
+都是 IBM HFP（默认 `hfp`），`ieee` / `ieee754` / `binary` 都是 IEEE 754。
+
 选错的后果是**数值完全错误但不会报错**——`41 18 00 00` 按 IEEE 读出来是 9.5。这是把 HFP 的 `41 18 00 00` 当成 IEEE 754 解释后的结果；反过来把 IEEE 的 `3F C0 00 00` 当成 HFP 解释，也会得到无意义的值。所以 `layout` / `decode` / `encode` / `verify` 四个子命令都接受 `--float-mode`，且默认值写死为 `hfp`（有回归测试锁定，不允许悄悄改回 IEEE）。
 
 浮点字节保真：`COMP-2` 的 56 位尾数比 `Double` 多 3 位，`Double` 存不下低 3 位非零的值。本项目**不因此放弃字节保真**——decode 对这类值产出带原始字节的 `FloatRaw`，encode 原样写回，JSONL 用保留键 `__float_hex` 携带；因此 `decode → JSONL → encode` 仍然逐字节恒等（详见 [FIDELITY.md](FIDELITY.md) 第 5.1 节）。`.f` 字段里的数值本身是近似值，精确值以 `__float_hex` 为准。**未规格化尾数**（IBM 允许的合法存储形态；COMP-1 最低 2^-280、COMP-2 最低 2^-312）也走同一条旁路：decode 接受，encode 原样写回。
+
+**非零浮点字面量塌成 0 一律报错**（0.1.17，第十四轮评审）。`1e-400` 这类字面量在
+两种格式下都会舍入成 0：旧实现 `exit 0` 并写出 `00 00 00 00`，把一个非零的数
+静默换成 0。现在两侧都在编码前拦下并点名下溢边界：
+
+```text
+$ copybook encode --copybook app.cpy --json rows.jsonl --out out.dat      # {"R.F1":1e-400}
+encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP magnitude (2^-260): the literal is nonzero but rounds to zero before IBM HFP encoding   # exit 1
+```
+
+`--float-mode ieee` 上文案换成 `...smallest IEEE binary64 magnitude (2^-1074)...`。
+判据同样覆盖库层的 `Decimal`：`Decimal::from_parts(coef, scale, neg)` 在
+`|scale| <= 308` 上舍入结果不变，`scale = 309` 落成 binary64 的**真 denormal**
+（10^-309 本来就是可表示的数，旧实现按 `scale > 308` 短路成 +0），`|scale|`
+超出 binary64 值域（如 `2000000000`、`-309`）报错，不再静默写 0 / `+Inf`。
+CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
+`00 00 B8 15 72 68 FD AF`（非零 denormal），`1e-400` 报错。
+回归：`src/decimal_float_scale_test.mbt`、`src/review14_c1_float_literal_collapse_test.mbt`。
 
 ### 兼容范围速查
 
@@ -222,7 +246,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
 | `SIGN ... SEPARATE` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项） |
-| 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错 |
+| 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错。**行首的负数 `VALUE` 字面量是合法的**（0.1.17：`-5.` / `-0.01` / `+5.` 不再被当成续行符），只有 `-` 后面跟空格或行尾才是续行标记错误 |
 | 列 1-6 序号区 / 列 7 `/` | ✅ 序号区内容一律忽略（5 位、右对齐序号都合法，0.1.16）；列 7 `/` 按注释处理；这两类与「无序号 + 有标识区」一样走失败兜底，成功路径不受影响 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `PIC 66 RENAMES` / `88` 条件名 | 忽略（记录在 AST） |
@@ -231,6 +255,11 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |
+| 重复子句（`PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`，以及 0.1.17 补齐的 `JUSTIFIED` / `BLANK WHEN ZERO`） | ❌ 解析期拒绝：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者：`05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0、零提示 |
+| 残缺的 `BLANK` / `BLANK WHEN` | ❌ 解析期拒绝（0.1.17）：`BLANK` 少写 `WHEN ZERO` 不能被当成完整子句 —— 否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
+| 数值 `USAGE` 配 numeric-edited `PIC`（`PIC Z(3) COMP-3`） | ❌ 解析期拒绝（0.1.17）：编辑型的宽度是「模式串占多少位」，没有数字位可编码成二进制/打包格式。旧实现静默忽略 `USAGE`，而报告的 TYPE 列照印 `COMP-3` |
+| 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | ❌ 解析期拒绝（0.1.17）：字符类没有符号位、隐含小数点与缩放位。旧实现静默丢弃，字段变窄、其后每个字段偏移整体前移 |
+| `OCCURS ... DEPENDING ON` 的目标名不存在（`DEPENDING ON CNTT`） | ❌ 解析期拒绝（0.1.17）：报错带最接近的可用名字。旧实现 layout 按上界静默展开，decode / encode 在运行期报一类不相干的错 |
 
 **数值精度模型：系数是任意精度十进制，不是 `Int64`**（2026-12-11 复审修订）。
 定点值语义是 `coefficient × 10^(-scale)`，系数有两条表示：能装进 `Int64` 的走
@@ -278,6 +307,14 @@ PicClause …」—— 把 parser 自己读出来的东西诬称为手建，而 
 `…670000`、exit 0、零提示。现在改报
 `decimal coefficient would need N digits, at most 38 are supported` 并拒绝该行。
 回归：`src/review13_decimal_literal_digits_wbtest.mbt`。
+
+**这条守卫只作用于走定点十进制的字段**（0.1.17，第十四轮评审）：`PIC X(45)` /
+`PIC N(n)` 这类字符字段里 41 位 JSON 数字现在通过并原样落盘，因为字符字段的
+存储就是文本、根本不经过 `Decimal`。旧实现按「`Decimal` 装不下」一刀切拒收，
+那个理由对字符字段不成立。实测 `{"R.X45":1234…678901}`（41 位）→ exit 0、
+45 字节、前 41 字节是 `F1 F2 … F1`、尾部 4 字节 `40`。定点数值字段上 39/40/41 位
+仍然拒收（`decimal coefficient would need 40 digits, at most 38 are supported`）。
+回归：`src/review14_c3_decimal_literal_domain_test.mbt`。
 
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占

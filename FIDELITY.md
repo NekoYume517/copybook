@@ -132,16 +132,24 @@ decode 三档实测：`C0 → {"R.A":0,"sign":12}`、`D0 → {"R.A":-0,"sign":13
 `Decimal`（否则 `PIC X(5)` 的 `"00012"` 会被静默写成 `"12"`）。回归：
 `src/jsonl_nibbles_field_type_test.mbt`。
 
-**`sign` 的域按字段符号性收敛**：`sign` 只认 12（C）/ 13（D）/ 15（F）
-（CB-A3）；其中 **13（D，负号）只能落在带符号字段上**（2026-11-15 审计）——
-无符号字段（`PIC 9` / 无符号 COMP-3）的 decode 恒拒负号，`sign=13` 永远
-不是 decode 的输出。静默收下时两条下游都不对：无符号 zoned 会被 encode
-的「-0 归零」分支静默翻回 F（旁路声明的字节事实被吞、exit 0），无符号
-COMP-3 会写出 decode 自己拒收的 `00 0D`（verify exit 1）—— encode 的输出
-脱离了 decode 可能的输出集合。`parse_jsonl_row` 现在报
-`sign 13 (D, negative) applies only to signed fields ...`。sign=12 / 15 在
-无符号字段上保留：无符号 zoned 的 C 区号（见下表）与未符号化的 F 都是
-decode 的合法输出。回归：`src/jsonl_sign_unsigned_field_test.mbt`。
+**`sign` 的域按字段符号性收敛**：`__nibbles.sign` 在 `0..15` 内取值，**10 / 12 /
+14 / 15（A / C / E / F）是正号、11 / 13（B / D）是负号**；负号**只能落在带符号
+字段上**（2026-11-15 审计；0.1.17 把 11 与 13 收进同一判据）—— 无符号字段
+（`PIC 9` / 无符号 COMP-3）的 decode 恒拒负号，它可能产出的合法符号只有
+**10 / 12 / 14 / 15**，所以 `sign=11` 与 `sign=13` 一样不是 decode 的输出，
+`parse_jsonl_row` 报：
+
+```
+__nibbles['R.B'].sign 11 (B, negative) applies only to signed fields: decode never writes a negative sign nibble for PIC 9 / unsigned COMP-3 (legal signs there are 10 (A), 12 (C), 14 (E) and 15 (F))
+```
+
+静默收下时两条下游都不对：无符号 zoned 会被 encode 的「-0 归零」分支静默翻回 F
+（旁路声明的字节事实被吞、exit 0），无符号 COMP-3 会写出 decode 自己拒收的
+`00 0D`（verify exit 1）—— encode 的输出脱离了 decode 可能的输出集合。
+**有符号字段上 11 与 13 都是字节真值**：本行没给值时
+`{"__nibbles":{"R.A":{"sign":11}}}` 写出 `F0 F0 B0`（旧实现静默改成 `F0 F0 C0`）；
+给了非零值时字段值赢（`sign` 被忽略，见下面 CB-22-5 的表）。
+回归：`src/jsonl_sign_unsigned_field_test.mbt`、`src/review14_c2_sign_nibble_b_test.mbt`。
 
 **`BLANK WHEN ZERO` 的零形态**：该子句描述「值为 0 时**写出**全空格」，
 但记录里也可能出现非空格写法的零（`F0 F0 F0`、`F0 F0 C0`、
@@ -209,11 +217,16 @@ L1」在实际数据上一直是假的。现在空洞字节一律带出，于是
 | packed，有符号（`PIC S9(n) COMP-3`），正 | `0xC` |
 | packed，有符号，负 | `0xD` |
 | packed，**无符号**（`PIC 9(n) COMP-3`），正 | `0xF`（IBM 标准约定，不是 `0xC`） |
-| zoned，正 | `0xF` |
+| zoned，**有符号**正（`PIC S9(n)`） | `0xC`（`PIC S9(3)` 值 123 → `F1 F2 C3`；旧版这张表写的 `0xF` 是错的，那是无符号 zoned 的写法） |
 | zoned，负 | `0xD` |
 | zoned，**无符号**（`PIC 9(n)`），正 | `0xF`（标准未符号化形态；但读到末字节 `0xC` 区号时**原样保留**——主机实务常见同一份数据按 `S9` 与 `9` 两种 copybook 解释，`F1 F2 C3` 也是合法字节。decode 对这种情况产出 `Decimal` 并带 `sign_nibble=C` 走 `__nibbles` 旁路，而不是丢进 `Int`；`0xF` 区号仍走 `Int`，普通数据的 JSONL 形态不变） |
 | packed 填充半字节 | `0x0` |
 | 文本不足宽度 | 补空格 `0x40` |
+
+实测（0.1.17 复核）：`PIC S9(3)` ← `{"R.A":123}` 落盘 `F1 F2 C3`，`PIC 9(3)` ←
+`{"R.U":123}` 落盘 `F1 F2 F3`。有符号字段上 `__nibbles.sign` 给 10 / 14 / 15 时
+写出 A / E / F 正号形态（`F0 F0 A1` / `F0 F0 E1` / `F0 F0 F1`）；给 11 / 12 / 13
+而字段值是正数时由**字段值**决定（都是 `F0 F0 C1`）。
 
 注意「无符号 packed 用 `0xF`」这条：**默认写 `0xF`，但读到 `0xC` 时原样保留**。两者不矛盾——默认值是"我造值时的选择"，保真是"我照抄记录里的字节"。
 
@@ -284,6 +297,25 @@ IBM HFP 的 `COMP-2` 尾数是 **56 位**，比 IEEE `Double` 的 53 位多 3 �
 | `NaN` / `±Infinity` | 不存在 | 编码时**报错**，不写垃圾字节 |
 
 超界字节若带原始字节旁路（`FloatRaw`），`encode` 原样写回而不报错——这是 CB-21 的结果：能一字不差还回去，就没有理由拒绝。报错只发生在**新建值**（无原始字节）上。
+
+**「非零但塌成 0」是报错，不是静默写零**（0.1.17，第十四轮评审）：`1e-400` 在
+HFP 下小于 `2^-260`、在 IEEE binary64 下小于 `2^-1074`（最小非零 denormal），
+两种模式都「舍入成 0」。旧实现 `exit 0` 并写出 `00 00 00 00` —— 一个非零的数被
+静默换成 0，而两条往返路径都不会报警（这一行没进过 decode，`verify` 看不见它）。
+现在两侧都在编码前拦下：
+
+```
+$ copybook encode --copybook app.cpy --json rows.jsonl --out out.dat   # {"R.F1":1e-400}
+encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP magnitude (2^-260): the literal is nonzero but rounds to zero before IBM HFP encoding   # exit 1
+$ copybook encode ... --float-mode ieee                                 # 文案换成 smallest IEEE binary64 magnitude (2^-1074)
+```
+
+同一判据覆盖库层的 `Decimal`（`Decimal::from_parts`）：`|scale| <= 308` 的舍入
+结果不变，`scale = 309` 落成 binary64 的**真 denormal**（`--float-mode ieee` 下
+`{"R.D":1e-309}` → `00 00 B8 15 72 68 FD AF`），`|scale|` 超出 binary64 值域
+（`2000000000`、`-309`）报错，不再静默写 0 / `+Inf`；系数为 0 时任意 scale 仍是
+±0（不产生 NaN）。回归：`src/review14_c1_float_literal_collapse_test.mbt`、
+`src/decimal_float_scale_test.mbt`。
 
 ### 5.4 严格性选择
 

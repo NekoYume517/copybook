@@ -549,7 +549,10 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
     if (lvl == 1 || lvl == 77) && entry.saw_occurs {
       raise SyntaxError(
         start.line,
-        1,
+        // 列号取**级别号 token 自己的列**（第十四轮评审 P7）：这里原本硬写
+        // 1，缩进的 copybook 报 `2:1`，指针落在行首空格上 —— 与同一文件里
+        // 其余诊断（PIC / 子句 / 位数上限都是真列号）两个精度。
+        start.column,
         "层级号 \{lvl} 的项 '\{name}' 不允许 OCCURS 子句：IBM COBOL 规定 OCCURS 不能用于 level-01 / level-77（IGYDS1063-E），表定义必须写在 02..49 层的数据项上",
       )
     }
@@ -575,6 +578,11 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
     })
   }
 
+  // **`OCCURS ... DEPENDING ON` 的目标名必须存在**（第十四轮评审 P2）。
+  // 判据放在扫描之后、建树之前：目标可以是任何一个已声明的项（含别的组
+  // 下面的），要看到整张扁平表才能判断；而建树只关心形状，不该替它兜底。
+  validate_odo_targets(flat)
+
   // 第二遍：建树，同时传播组级 USAGE（C5）。
   // COBOL 允许把 USAGE 写在组项上（`05 G USAGE COMP-3.`），组内没有自己
   // USAGE 子句的基本项继承它。逐项解析时互相看不到，而 FieldSpec 是不可变
@@ -584,6 +592,233 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
   // 「默认 DISPLAY」时按 IBM 编译器的行为，组声明优先。
   let (roots, _) = build_children(flat, 0, 0, None, None, false)
   roots
+}
+
+// ============================================================================
+// `OCCURS ... DEPENDING ON` 的目标名校验（第十四轮评审 P2）
+// ============================================================================
+
+///|
+/// **`OCCURS ... DEPENDING ON` 的目标名必须在本 copybook 里存在**
+/// （第十四轮评审 P2）。
+///
+/// ## 缺陷形态（修复前实测）
+///
+///     01 R.
+///        05 CNT PIC 9(1).
+///        05 ITEMS PIC X(2) OCCURS 1 TO 5 TIMES DEPENDING ON CNTT.
+///        05 TAIL PIC X(1).
+///
+/// `CNTT` 是 `CNT` 的拼写错误。修复前 `layout` exit 0、按上界 5 展开；
+/// 而 `decode` / `encode` 走到 `layout_with_odo_counts_from_bytes`，报
+/// `invalid numeric at offset 0: OCCURS DEPENDING ON object 'R.CNTT' for
+/// 'R.ITEMS' is not present in the layout` —— 偏移 0 还是**合法字段 CNT 的
+/// 偏移**。同一份 copybook 上「layout 成功」与「目标不存在」自相矛盾。
+///
+/// 根因是解析期只保证「DEPENDING ON 后面有一个名字」（`expect_ident`），
+/// 不保证「这个名字存在」。IBM「OCCURS clause / variable-length tables」：
+/// identifier-1 必须是本 copybook 里已声明的数据项（简单名，或足以唯一
+/// 确定它的限定名）。
+///
+/// 判据取**显式拒绝**，并给出行列、缺失的名字、以及可用名字里最接近的
+/// 几个（拼写错误一眼可见）。layout / decode 侧的同族兜底消息保留：
+/// 手建 `FieldSpec`（公开 API）不走 parser，仍会从那里报出来。
+fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
+  let mut saw_odo = false
+  for e in flat {
+    if e.occurs_depending_on is Some(_) {
+      saw_odo = true
+    }
+  }
+  if !saw_odo {
+    return
+  }
+  let paths = flat_entry_paths(flat)
+  let names : Array[String] = []
+  for e in flat {
+    names.push(e.name)
+  }
+  for e in flat {
+    match e.occurs_depending_on {
+      Some(target_text) => {
+        let target = target_text.to_upper()
+        // 限定名（`R.G.CNT`）只按最后一段与完整路径比对：本实现的词法层
+        // 目前还不产出带点的目标名，但判据按 IBM 的口径放宽 —— 名字存在
+        // 就算数，不给未来留一个「合法的限定名被误拒」的地雷。
+        let last = last_name_segment(target)
+        let mut found = false
+        for j = 0; j < flat.length(); j = j + 1 {
+          if flat[j].name == target ||
+            flat[j].name == last ||
+            paths[j] == target {
+            found = true
+          }
+        }
+        if !found {
+          let near = pick_nearest_names(last, names, 3)
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 在整份 copybook 里不存在（找不到同名数据项）：DEPENDING ON 必须指向本 copybook 里已声明的另一个数据项（简单名或限定名均可），否则变长表的元素个数无从确定 —— layout 会按上界静默展开，而 decode / encode 在运行期找不到这个计数项。最接近的可用名字：\{near}",
+          )
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+/// 扁平表里每一项的完整路径（`R.G.CNT` 形态），供 DEPENDING ON 的限定名
+/// 比对使用。
+///
+/// 与 `build_children` 同一套父子判据：层级号更大的项挂到前面最近的、
+/// 层级号更小的项下面。`77` 是独立项（stand-alone item），不进任何组的
+/// 路径，也不当任何组的父。
+fn flat_entry_paths(flat : Array[RawEntry]) -> Array[String] {
+  let out : Array[String] = []
+  let levels : Array[Int32] = []
+  let names : Array[String] = []
+  for e in flat {
+    while levels.length() > 0 && levels[levels.length() - 1] >= e.level {
+      let _ = levels.pop()
+      let _ = names.pop()
+    }
+    let parts : Array[String] = []
+    for n in names {
+      parts.push(n)
+    }
+    parts.push(e.name)
+    out.push(join_dotted_path(parts))
+    if e.level != 77 {
+      levels.push(e.level)
+      names.push(e.name)
+    }
+  }
+  out
+}
+
+///|
+/// 用 `.` 把路径段连起来。
+fn join_dotted_path(parts : Array[String]) -> String {
+  let mut s = ""
+  let mut first = true
+  for p in parts {
+    if first {
+      s = p
+      first = false
+    } else {
+      s = s + "." + p
+    }
+  }
+  s
+}
+
+///|
+/// 名字的最后一段（`R.G.CNT` → `CNT`；简单名原样返回）。
+fn last_name_segment(s : String) -> String {
+  let cs = s.to_array()
+  let mut start = 0
+  for i, c in cs {
+    if c == '.' {
+      start = i + 1
+    }
+  }
+  chars_sub(cs, start, cs.length())
+}
+
+///|
+/// 编辑距离（Levenshtein），给「最接近的可用名字」排序用。
+///
+/// 名字都很短（COBOL 名字 ≤ 30 字符、copybook 条目数有限），朴素动态规划
+/// 足够；不引第三方依赖。
+fn name_edit_distance(a : String, b : String) -> Int32 {
+  let ca = a.to_array()
+  let cb = b.to_array()
+  let m = cb.length()
+  let mut prev : Array[Int32] = []
+  let mut j0 = 0
+  while j0 <= m {
+    prev.push(j0)
+    j0 = j0 + 1
+  }
+  let mut i = 0
+  while i < ca.length() {
+    let cur : Array[Int32] = []
+    cur.push(i + 1)
+    let mut j = 1
+    while j <= m {
+      let cost = if ca[i] == cb[j - 1] { 0 } else { 1 }
+      let del = prev[j] + 1
+      let ins = cur[j - 1] + 1
+      let sub = prev[j - 1] + cost
+      let mut best = del
+      if ins < best {
+        best = ins
+      }
+      if sub < best {
+        best = sub
+      }
+      cur.push(best)
+      j = j + 1
+    }
+    prev = cur
+    i = i + 1
+  }
+  prev[m]
+}
+
+///|
+/// 从可用名字里挑 k 个离 `target` 最近的（编辑距离升序，同距离按字典序），
+/// 用 `、` 连成一句 —— 拼写错误的那个目标名应该一眼就能对上正确名字。
+fn pick_nearest_names(
+  target : String,
+  names : Array[String],
+  k : Int32,
+) -> String {
+  let cand : Array[String] = []
+  let dists : Array[Int32] = []
+  for n in names {
+    let mut dup = false
+    for c in cand {
+      if c == n {
+        dup = true
+      }
+    }
+    if !dup {
+      cand.push(n)
+      dists.push(name_edit_distance(target, n))
+    }
+  }
+  let picked : Array[String] = []
+  while picked.length() < k && cand.length() > 0 {
+    let mut bi = 0
+    let mut j = 1
+    while j < cand.length() {
+      if dists[j] < dists[bi] || (dists[j] == dists[bi] && cand[j] < cand[bi]) {
+        bi = j
+      }
+      j = j + 1
+    }
+    picked.push(cand[bi])
+    // 用「末项覆盖 bi 再 pop」删除，避免依赖 Array::remove
+    let last = cand.length() - 1
+    cand[bi] = cand[last]
+    dists[bi] = dists[last]
+    let _ = cand.pop()
+    let _ = dists.pop()
+  }
+  let mut s = ""
+  let mut first = true
+  for p in picked {
+    if first {
+      s = p
+      first = false
+    } else {
+      s = s + "、" + p
+    }
+  }
+  s
 }
 
 ///|
@@ -757,7 +992,10 @@ fn build_children(
         Some(_) =>
           raise SyntaxError(
             e.line,
-            e.level * 0 + 1, // 列号在扁平表里已丢失，给 1
+            // 列号取该条目的级别号列（第十四轮评审 P7）：原写法
+            // `e.level * 0 + 1` 是「扁平表里没有列号」时期的占位，而
+            // `RawEntry.col` 早就在了 —— 缩进文件里报 2:1 指到空格上。
+            e.col,
             "基本项 '\{e.name}' 带 PIC 子句，不能有下级项（COBOL 不允许）",
           )
         None => ()
@@ -835,7 +1073,9 @@ fn build_children(
             Comp | Comp3 =>
               raise SyntaxError(
                 e.line,
-                1,
+                // 列号取该条目的级别号列（第十四轮评审 P7）：原先硬写 1，
+                // 缩进 copybook 里 `decode` 拿到的是行首空格的坐标。
+                e.col,
                 "项 '\{e.name}' 声明了 \{u.name()} 但没有 PIC 子句、也没有下级项：\{u.name()} 的字节宽度由 PIC 的位数决定（COMP-3 是 ceil((位数+1)/2)，COMP 按位数取 2/4/8），没有 PIC 就没有宽度可言。补上 PIC（如 PIC 9(5)），或删掉这条声明（只有 COMP-1 / COMP-2 可以不写 PIC，其宽度固定为 4 / 8）",
               )
             _ => ()
@@ -850,7 +1090,8 @@ fn build_children(
       Some(pc) => check_pic_digit_limit(pc, e.line, e.col)
       None => ()
     }
-    // **字符类 PIC 不能配数值 USAGE**（2026-12-10 评审：判据上移到解析期）。
+    // **字符类 / 编辑型 PIC 不能配数值 USAGE**（2026-12-10 评审上移到解析期；
+    // 第十四轮评审 P5 把 Edited 补进判据）。
     //
     // 旧实现在 `pic_byte_length` 里报 `PIC X/A cannot use numeric USAGE (...)`，
     // 那条消息里**没有字段名、没有行号、没有列号**：一百个字段的 copybook 里
@@ -858,21 +1099,34 @@ fn build_children(
     // 连 PIC 文本都看不出来。这里 `final_pic` 已经把显式 USAGE 与组级继承
     // 合并完，`e.name` / `e.line` / `e.col` 又都在手上，是唯一能定位的位置。
     //
+    // **P5（accept-invalid + report-lies）**：判据原先只列了
+    // Alphabetic / Alphanumeric / National，`Edited` 落进 `_ => ()` 被静默
+    // 放过 —— `05 A PIC Z(3) COMP-3.` 的 layout 报告印 `EDITED(3) COMP-3`、
+    // 宽度 3（文本），encode 写 EBCDIC 文本，一个打包字节都没有：USAGE 声明
+    // 与实现彻底分离，报告还把它当成生效的。edited item 的每个字符位置由
+    // 模式串（Z * $ , . + - CR DB）固定，没有数字位可编码成二进制/打包格式。
+    //
     // `layout.mbt` 的同名守卫保留：手建 `PicClause`（公开 API）不走这里。
     match final_pic {
       Some(pc) =>
-        match pc.category {
-          Alphabetic | Alphanumeric | National =>
-            match pc.usage {
-              Display => ()
-              u =>
+        match pc.usage {
+          Display => ()
+          u =>
+            match pc.category {
+              Alphabetic | Alphanumeric | National =>
                 raise SyntaxError(
                   e.line,
                   e.col,
                   "基本项 '\{e.name}' 的 PIC '\{pc.pic_text}' 不能配 USAGE \{u.name()}：字符类 PIC（X / A / N）没有数字位，字节宽度只由字符数决定，数值 USAGE（COMP / COMP-3 / COMP-1 / COMP-2 / COMP-5）在这里没有意义。组级 USAGE 继承到字符项也算（IBM 规则）",
                 )
+              Edited =>
+                raise SyntaxError(
+                  e.line,
+                  e.col,
+                  "基本项 '\{e.name}' 的 PIC '\{pc.pic_text}' 不能配 USAGE \{u.name()}：numeric-edited PIC（Z * 美元符 , . + - CR DB）的每个字符位置由模式串固定，宽度是「模式串占多少位」而不是「多少数字位」，没有数字位可编码成二进制/打包格式，数值 USAGE（COMP / COMP-3 / COMP-1 / COMP-2 / COMP-5）在这里没有意义（IBM 规则）",
+                )
+              Numeric => ()
             }
-          _ => ()
         }
       None => ()
     }
@@ -985,6 +1239,13 @@ fn parse_entry_clauses(
   let mut is_justified_right = false
   let mut justified_line = 0
   let mut justified_col = 0
+  // 本项**自己写了** JUSTIFIED / BLANK WHEN ZERO（第十四轮评审 P1）：
+  // 这两个子句此前没有重复判据，后者原地覆盖前者 —— `JUSTIFIED RIGHT
+  // JUSTIFIED LEFT` 落成左对齐、与完全不写子句逐字节相同，`BLANK WHEN
+  // ZERO BLANK WHEN ZERO` 同理。判据与 PIC / USAGE / SIGN / OCCURS /
+  // REDEFINES / VALUE 同口径（reject_duplicate_clause）。
+  let mut justified_declared = false
+  let mut blank_declared = false
   // 声明了 BLANK WHEN ZERO（CB-B7）：DISPLAY 数值为 0 时落盘为全空格。
   let mut is_blank_when_zero = false
   let mut blank_line = 0
@@ -1237,6 +1498,21 @@ fn parse_entry_clauses(
 
     // ---- JUSTIFIED / JUST [RIGHT|LEFT] ----
     if p.at_keyword("JUSTIFIED") || p.at_keyword("JUST") {
+      // **重复的 JUSTIFIED 必须拒绝**（第十四轮评审 P1）：旧实现无条件
+      // 覆盖 `is_justified_right`，于是 `JUSTIFIED RIGHT JUSTIFIED LEFT`
+      // 被接受、落成左对齐，与完全不写子句逐字节相同 —— 第一份声明
+      // 凭空消失，而 verify 按这份自洽的布局仍报 byte-identical。
+      // 与 PIC / USAGE / SIGN / OCCURS / REDEFINES / VALUE 同一个判据。
+      if justified_declared {
+        reject_duplicate_clause(
+          name,
+          "JUSTIFIED",
+          tok.line,
+          tok.column,
+          justified_line,
+        )
+      }
+      justified_declared = true
       let _ = p.advance()
       // `JUSTIFIED` 单独出现时 COBOL 的隐含值是 RIGHT；`JUSTIFIED LEFT`
       // 是显式的默认行为。RIGHT / LEFT 在词法层是普通标识符。
@@ -1277,17 +1553,46 @@ fn parse_entry_clauses(
       continue
     }
     if p.at_keyword("BLANK") {
+      // **残缺的 BLANK 子句必须拒绝**（第十四轮评审 P4）：旧实现把
+      // `eat_keyword("WHEN")` 与 `eat_keyword("ZEROS"/"ZEROES"/"ZERO")` 的
+      // 返回值全丢掉，于是 `05 B PIC 9(3) BLANK.` 与完整的
+      // `BLANK WHEN ZERO` 同效 —— 零值落盘从 `F0 F0 F0` 静默变成
+      // `40 40 40`（**改变落盘字节**），而 copybook 里根本没有这个声明。
+      // IBM：BLANK WHEN ZERO 是完整子句，WHEN 与 ZERO 都不可省。
+      if blank_declared {
+        reject_duplicate_clause(
+          name,
+          "BLANK WHEN ZERO",
+          tok.line,
+          tok.column,
+          blank_line,
+        )
+      }
+      blank_declared = true
+      blank_line = tok.line
+      blank_col = tok.column
       let _ = p.advance()
-      let _ = p.eat_keyword("WHEN")
-      // ZERO / ZEROS / ZEROES 三种拼写都是同一子句
-      let _ = p.eat_keyword("ZEROS") ||
+      if !p.eat_keyword("WHEN") {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "BLANK 子句不完整：只写了 BLANK，缺少 WHEN ZERO（IBM 的完整写法是 `BLANK WHEN ZERO`，ZERO / ZEROS / ZEROES 三种拼写等价）。残缺的子句不能被当成完整的 BLANK WHEN ZERO —— 那样零值落盘会静默从 F0 F0 F0 变成全空格 40 40 40，与 copybook 的声明相反",
+        )
+      }
+      // ZERO / ZEROS / ZEROES 三种拼写都是同一子句；一个都不在就是残缺。
+      let ztok = p.peek()
+      if !(p.eat_keyword("ZEROS") ||
         p.eat_keyword("ZEROES") ||
-        p.eat_keyword("ZERO")
+        p.eat_keyword("ZERO")) {
+        raise SyntaxError(
+          ztok.line,
+          ztok.column,
+          "BLANK 子句不完整：`BLANK WHEN` 之后缺少 ZERO / ZEROS / ZEROES（IBM：BLANK WHEN ZERO 是完整子句，WHEN 与 ZERO 都不可省）",
+        )
+      }
       // 记录标志（CB-B7）：旧实现整段吃掉，于是「零落盘为全空格」的语义
       // 完全失效 —— 合法 IBM 记录被拒（详见 PicClause.blank_when_zero）。
       is_blank_when_zero = true
-      blank_line = tok.line
-      blank_col = tok.column
       continue
     }
 
@@ -1785,6 +2090,66 @@ fn skip_to_dot(p : ParserState) -> Unit {
 // ============================================================================
 
 ///|
+/// **字符类 PIC 里出现 S / V / P 必须拒绝**（第十四轮评审 P6）。
+///
+/// ## 缺陷形态
+///
+/// `parse_pic_clause` 的字符类两条支路（National、X/A）在 return 之前
+/// 只数占位符，`is_pic_char` 又允许 `S` / `V` / `P`（它们对数值类是合法的），
+/// 于是这三个字符在字符项上被**静默丢弃**：
+///
+///     05 A PIC A(2)P(3).   -> 只占 2 字节（P(3) 无痕）
+///     05 B PIC X(3)V.      -> V 不见
+///     05 C PIC SX(2).      -> S 不见
+///
+/// 危害不是「少了一条诊断」，而是**错几何**：字段比声明窄，其后每个字段的
+/// 偏移整体前移，而 verify 按这份自洽的错布局仍报 byte-identical。
+///
+/// ## 判据
+///
+/// IBM「Symbols used in the PICTURE clause」：`S`（符号位）只用于 numeric、
+/// `V`（隐含小数点）与 `P`（缩放位）只用于 numeric 的 PICTURE。字符类
+/// （A / X / N）没有这三个位置 —— 与同一文件里 `SIGN 子句只能用于数值项`、
+/// `BLANK WHEN ZERO 只能用于数值项` 同一口径：解析期点名拒绝，不静默丢弃。
+fn reject_char_class_scale_symbols(
+  chars : Array[Char],
+  text : String,
+  line : Int32,
+  column : Int32,
+  how : String,
+) -> Unit raise ParseError {
+  let seen_s = array_has(chars, 'S')
+  let seen_v = array_has(chars, 'V')
+  let seen_p = array_has(chars, 'P')
+  if !(seen_s || seen_v || seen_p) {
+    return
+  }
+  let parts : Array[String] = []
+  if seen_s {
+    parts.push("S（符号位）")
+  }
+  if seen_v {
+    parts.push("V（隐含小数点）")
+  }
+  if seen_p {
+    parts.push("P（缩放位）")
+  }
+  let mut which = ""
+  for i, p in parts {
+    if i == 0 {
+      which = p
+    } else {
+      which = which + "、" + p
+    }
+  }
+  raise SyntaxError(
+    line,
+    column,
+    "PIC '\{text}' 是 \{how} 项，里面出现了 \{which}：S / V / P 只能出现在数值类 PICTURE（9 / S / V / P 的组合）里 —— 字符类（A / X / N）没有符号位、隐含小数点与缩放位这三个位置。旧实现会把它们静默丢弃，字段宽度比声明窄、其后每个字段整体前移（IBM 规则）",
+  )
+}
+
+///|
 /// 解析 PIC 模式串，得到类别、位数、scale、符号。
 ///
 /// 算法：先展开 `(n)` 重复，再逐字符分类统计。
@@ -1856,6 +2221,9 @@ pub fn parse_pic_clause(
         "PIC '\{text}' 把 N 与其它占位符混用：NATIONAL 项只能是纯 N（IBM 规定 N 不能与 X/A/9 组合）",
       )
     }
+    // S / V / P 在 NATIONAL 项上同样没有位置（第十四轮评审 P6）：
+    // `PIC N(2)V` 的 V 此前被静默丢弃，字段比声明少一位/两位。
+    reject_char_class_scale_symbols(chars, text, line, column, "NATIONAL")
     return {
       category: National,
       digits: count_placeholder(chars),
@@ -1884,6 +2252,20 @@ pub fn parse_pic_clause(
   //   - 出现 X，或 A 与 9 组合 → Alphanumeric（宽度 = 全部字符位置）
   if has_x || has_a {
     let category = if has_x || has_9 { Alphanumeric } else { Alphabetic }
+    // S / V / P 在字符项上没有位置（第十四轮评审 P6）：旧实现只数占位符，
+    // 三个字符被静默丢弃 —— `PIC A(2)P(3)` 只占 2 字节、`PIC X(3)V` 的 V
+    // 不见、`PIC SX(2)` 的 S 不见，其后每个字段整体前移。
+    reject_char_class_scale_symbols(
+      chars,
+      text,
+      line,
+      column,
+      if has_x || has_9 {
+        "alphanumeric"
+      } else {
+        "alphabetic"
+      },
+    )
     return {
       category,
       digits: count_placeholder(chars),

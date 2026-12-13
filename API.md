@@ -121,6 +121,25 @@ pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
 - 层级号 `01` 到 `49` 建树；`66`（RENAMES）和 `88`（条件名）单独收集或忽略（文档说明）。
 - 错误要带行列号。
 
+> **解析期拒绝的五类形态（0.1.17，第十四轮评审）**：这几条的旧行为都是
+> 「静默取一个值」，而坏掉的是**布局**或**字节**，`verify` 这种自洽判据照样绿，
+> 所以判据必须是句法层面的硬拒。全部 `exit 1`，消息带行列号与「为什么不能猜」。
+>
+> | 输入 | 报错（实测） | 旧行为 |
+> |---|---|---|
+> | `05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` | `数据项 'B' 有重复的 JUSTIFIED 子句（第 2 行已声明）` | 后者覆盖前者，`"AB"` 落成左对齐 |
+> | `05 B PIC 9(3) BLANK WHEN ZERO BLANK WHEN ZERO.` | `数据项 'B' 有重复的 BLANK WHEN ZERO 子句` | 同上（同一条判据） |
+> | `05 B PIC 9(3) BLANK.` / `BLANK WHEN.` | `BLANK 子句不完整：只写了 BLANK，缺少 WHEN ZERO` | 被当成完整 `BLANK WHEN ZERO`，零值从 `F0 F0 F0` 变全空格 |
+> | `05 A PIC Z(3) COMP-3.` | `基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3` | `USAGE` 被静默忽略，报告 TYPE 列却印 `COMP-3` |
+> | `PIC A(2)P(3)` / `PIC X(3)V` / `PIC SX(2)` | `S / V / P 只能出现在数值类 PICTURE 里` | 静默丢弃，字段变窄、其后偏移整体前移 |
+> | `05 ITEMS OCCURS 1 TO 5 TIMES DEPENDING ON CNTT.`（拼错） | `项 'ITEMS' 的 OCCURS ... DEPENDING ON 目标 'CNTT' 在整份 copybook 里不存在…最接近的可用名字：CNT、R、X` | layout 按上界静默展开，decode / encode 在运行期报不相干的错 |
+>
+> 反向的一条（合法面变宽）：**自由格式里行首的负数 `VALUE` 字面量现在是合法的**。
+> `05 A PIC S9(3) VALUE` 换行 `-5.` → `exit 0`、`LENGTH: 3 bytes`；旧实现把它当成
+> 续行标记报错。`-` 后面跟空格或行尾仍然是续行标记错误
+> （`续行符 '-' 只在固定格式的列 7 有效`）。回归：`src/review14_parser_clause_test.mbt`、
+> `src/review14_parser_odo_test.mbt`、`src/review14_parser_negative_value_test.mbt`。
+
 
 > **记录模型**：`compile_layout` 把整份 copybook 编译为**单条**记录布局。
 > 多个 `01` 层级按 IBM 的**隐式重定义**处理：所有 01 都从同一存储起点 0
@@ -307,6 +326,23 @@ pub fn Decimal::as_int64(self : Decimal) -> Int64?          // 追加（0.1.11�
 > `align_scale` 的输出也收敛到这条契约：放大后的系数恒为幅值（旧实现
 > 会把负系数乘成负数、同时保留 `negative`，同一个负号表达两次）。
 
+> **`Decimal::from_parts` 的 scale 域（0.1.17）**：`coefficient × 10^(-scale)`
+> 的数学语义在转 COMP-1 / COMP-2 时逐档保留，没有「极端 scale 一律归零」的短路。
+> `|scale| <= 308` 的舍入结果与之前一致；`scale = 309` 落成 IEEE binary64 的
+> **真 denormal**（10^-309 本来就可表示，最小 denormal 约 `4.94e-324`），不再
+> 塌成 `+0`；`|scale|` 超出 binary64 值域（`2000000000`、`-309`、`Int32::MIN`）
+> 报错，不再静默写 0 / `+Inf`。系数为 0 时任意 scale 仍是 ±0（不产生 NaN）。
+> CLI 侧同一判据可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
+> `00 00 B8 15 72 68 FD AF`（非零 denormal）。回归：`src/decimal_float_scale_test.mbt`。
+
+> **无符号字段上的符号半字节只有 10 / 12 / 14 / 15（0.1.17）**：`Decimal.sign_nibble`
+> 记录 decode 实际读到的半字节，但「可能读到哪些」按字段符号性收敛。无符号字段
+> （`PIC 9` / 无符号 COMP-3）的 decode 只产出 `10 (A)` / `12 (C)` / `14 (E)` /
+> `15 (F)`；`11 (B)` 与 `13 (D)` 一样是负号，`__nibbles` 里出现就在解析期拒绝
+> （消息列出这四个合法值）。有符号字段上「本行没给值」时 `sign` 是字节真值：
+> `{"__nibbles":{"R.A":{"sign":11}}}` 写出 `F0 F0 B0`（旧实现静默改成 `F0 F0 C0`）。
+> 回归：`src/review14_c2_sign_nibble_b_test.mbt`。
+
 pub(all) enum DecodeError {
   RecordTooShort(expected : Int, actual : Int)
   RecordRemainder(total : Int, record_length : Int, trailing : Int)  // 追加（CB-5）
@@ -343,7 +379,10 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
 ```
 
 规则：
-- zoned decimal：每个字节低 4 位是数字；**最后一个字节的高 4 位是符号**（`0xC`/`0xF` 正，`0xD` 负）。
+- zoned decimal：每个字节低 4 位是数字；**最后一个字节的高 4 位是符号**
+  （`0xA`/`0xC`/`0xE`/`0xF` 正、`0xB`/`0xD` 负；无符号字段（`PIC 9`）只接受
+  A/C/E/F，读到 B/D 报 `unsigned zoned decimal has negative sign`，偏移指向那个
+  字节）。
 - packed decimal（COMP-3）：每字节两半字节；最后一字节低 4 位是符号。
 - 批量解码的残缺数据要区分两种情形（`decode_records`）：
   - 数据连一条记录都装不满（`total < record_length`）→ `RecordTooShort(record_length, total)`
@@ -422,9 +461,17 @@ pub fn render_jsonl(layout : RecordLayout, rows : Array[Map[String, CellValue]])
 /// 第十一轮只把**填充**改成了 display_width，列宽本身仍按码点数取 max，
 /// 于是 CJK 单元格比列宽还宽、表头与分隔线仍错位；0.1.16 把取 max 也换成
 /// display_width（回归：`src/review13_table_width_display_wbtest.mbt`）。
+/// **非 BMP 字符按 2 列**（0.1.17）：`PIC N(2)` 里的 U+1F680 占 2 个 UTF-16 码元、
+/// 也占 2 列，于是表格逐行终端列数相等（旧实现按「一个码元一列」算，emoji 那一
+/// 行比表头少一列）。回归：`src/review14_table_width_wbtest.mbt`。
 pub fn render_table(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> String
 
 /// 布局报告：字段名 / 偏移 / 长度 / 类型
+///
+/// TYPE 列宽 = `max(16, 最长 TYPE 串的显示宽度)`（0.1.17）：`S9(10)V9(21) COMP-3`
+/// 这类长 TYPE 串不再把 NAME 列挤到不同列上（旧实现固定 16 列宽，超宽时整行右溢，
+/// 同一张表里一行 NAME 从第 42 列开始、另一行从第 61 列开始）。TYPE 都短时下限
+/// 16 不变，既有输出逐字符不变。回归：`src/review14_layout_test.mbt`。
 pub fn render_layout(layout : RecordLayout) -> String
 ```
 
@@ -556,6 +603,37 @@ JSONL 端从不产出空数组），本轮放行，否则「未赋值 `0x40`」�
 - **视图跳过**：`""` 落在重定义视图上时跳过写入，该段字节由主视图决定
   （与 `null` 的视图语义一致），不是错误。
 
+**非法单元格不许被旁路键放过（C4，0.1.17）**：`__float_hex` 里的字节声明不会
+给同一个字段的非法单元格开后门。三档语义（实测）：
+
+| 行里这个字段的值 | `__float_hex` | 行为 |
+|---|---|---|
+| `null` / 缺键 / `""` | 有 | 按字节真值物化：`{"R.F1":null,"__float_hex":{"R.F1":"41180000"}}` → `41 18 00 00`，`exit 0` |
+| `true`（非数值单元格） | 有或没有 | `encode: invalid numeric at offset 0: expected a numeric value, got a non-numeric cell`，`exit 1`、不产出文件。旧实现会被旁路「救活」：写出旧字节、`exit 0`，`true` 无声消失 |
+| 数组 / 对象 | 有 | 更早一层就拒绝：`line 1: invalid JSONL row: field 'R.F1': expected a string/number/null, got an array` |
+
+口径必须与 `__nibbles` 一致 —— 那条分支对同样的 `true` 一直是交给 encode 报错的
+（`_ => ()` 不动单元格）。回归：`src/review14_c4_float_hex_invalid_cell_test.mbt`。
+
+**非零浮点字面量塌成 0 一律报错（C1，0.1.17）**：`{"R.F1":1e-400}` 这类字面量在
+HFP（最小可表示 `2^-260`）与 IEEE binary64（最小非零 `2^-1074`）下都舍入成 0。
+现在两侧都在编码前拦下、不写输出文件：
+
+```
+encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP magnitude (2^-260): the literal is nonzero but rounds to zero before IBM HFP encoding
+```
+
+旧实现 `exit 0` 并写出 `00 00 00 00`：一个非零的数被静默换成 0，往返两条路径
+都不会报警（`verify` 比较的是「decode → encode」两侧，而这一行根本没进过 decode）。
+回归：`src/review14_c1_float_literal_collapse_test.mbt`。
+
+**>38 位数字字面量的拒收只作用于定点字段（C3，0.1.17）**：字符类（`PIC X(45)` /
+`PIC N(n)`）与编辑型走纯文本路径、不经过 `Decimal`，所以 41 位 JSON 数字照原样
+落盘：`{"R.X45":<41 位>}` → `encoded 1 record(s), 45 bytes`、`exit 0`。定点数值
+字段仍拒绝该行（`decimal coefficient would need 40 digits, at most 38 are
+supported`）。旧实现对字符字段也按「`Decimal` 装不下」拒收 —— 那个理由对该字段
+不成立。回归：`src/review14_c3_decimal_literal_domain_test.mbt`。
+
 `render_layout` 示例输出（**必须长这样，数字是权威答案**）：
 
 ```
@@ -570,7 +648,8 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
     52       2       1  9(2) DISPLAY      CUSTOMER-RECORD.FLAGS.TIER
 ```
 
-**行数契约（CB-21-3，2026-11-29 修订；2026-12-10 补 SYNC；2026-12-13 补 ODO）**：
+**行数契约（CB-21-3，2026-11-29 修订；2026-12-10 补 SYNC；2026-12-13 补 ODO 与
+inert 空声明）**：
 
 | 布局有空洞？ | 行数 |
 |---|---|
@@ -593,6 +672,64 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 「`NOTE:` 只出现一次」在三类并存时为假，已按此订正。所以
 `fields=7、无洞、无 SYNC、无 77、有 ODO` 的布局实测 **12 行**
 （`2+1+7 + 2`），而不是 10 行。
+
+**inert 空声明另计**（0.1.17，第十四轮评审）：组项上写了 `SYNC` / `SYNCHRONIZED`
+但组内没有任何基本项受影响时，报告多一行 `WARNING: N group item(s) declare
+SYNC/SYNCHRONIZED but no basic item inside them is affected by it …`。它自成一行，
+且与 `NOTE:` **可以并存**：`NOTE:` 已经在时它紧跟其后（+1 行），没有 `NOTE:` 时
+它同样带一个空行（+2 行）。实测一份 fields=3、1 个空洞、1 个受影响项、1 个 inert
+组的布局是 **11 行**：
+
+```
+ 1  RECORD: R                                        LENGTH: 6 bytes
+ 2  （空行）
+ 3  OFFSET  LENGTH  OCCURS  TYPE              NAME
+ 4       0       1       1  X(1) DISPLAY      R.A
+ 5       2       2       1  S9(4) COMP        R.B   [SYNC: aligned to 2-byte boundary (slack bytes precede this item)]
+ 6       4       2       1  X(2) DISPLAY      R.G.C   [SYNC: no effect for this USAGE]
+ 7  （空行）
+ 8  NOTE: 1 field(s) declare SYNC/SYNCHRONIZED. …
+ 9  WARNING: 1 group item(s) declare SYNC/SYNCHRONIZED but no basic item inside them is affected by it … R.G.
+10  （空行）
+11  HOLES: 1 segment(s), 1 byte(s)
+```
+
+对拍方式：`2 + 1 + 3 + 2（NOTE 块）+ 1（WARNING 行）+ 2（HOLE 块）= 11`。旧契约
+表只写了「有洞 +2、SYNC +2」，按它算出来是 10 行 —— 差的那一行就是这个 WARNING。
+只有 inert 组、没有受影响项的布局实测 **6 行**（`2 + 1 + 1 + 2`，最后 2 行是
+「空行 + WARNING」）。
+
+**SYNC 逐行标注的判据是「起点前一字节是否被非视图字段覆盖」（0.1.17）**：被覆盖
+才写 `already aligned at offset <n>: no slack bytes needed`，否则写 `slack bytes
+precede this item`。这样它和同一份报告的 `HOLES:` 行同源。实测：
+
+```cobol
+05  A   PIC X(3).
+05  V   REDEFINES A PIC X(4).
+05  C   PIC S9(4) COMP SYNC.
+```
+
+`C` 在 offset 4（本身就是 2 的倍数），但它前面那一字节（offset 3）只被**视图** `V`
+覆盖，所以标注里带的是 `slack bytes precede this item`（完整形态：
+`[SYNC: aligned to 2-byte boundary (slack bytes precede this item)]`），报告末尾的
+`HOLES: 1 segment(s), 1 byte(s)` 指的正是同一段字节。旧判据只看「偏移是不是 m 的
+倍数」，于是说 `already aligned` —— 同一份报告里两处对同一段字节给出相反描述。
+组级 `OCCURS` 展开出的各元素用同一判据，不会出现「第一个说
+already aligned、第二个说 slack precedes」。回归：`src/review14_layout_test.mbt`
+（L1 / L2）。
+
+**`sync_summary.affected_leaves` 按展开后的叶子出现次数计（0.1.17）**：
+
+```cobol
+05  P   PIC X(1).
+05  T   OCCURS 3 TIMES.
+    10  B   PIC S9(4) COMP SYNC.
+    10  C   PIC X(1).
+```
+
+报告写 `NOTE: 3 field(s) declare SYNC/SYNCHRONIZED.`，与三行逐行标注、
+`HOLES: 3 segment(s), 3 byte(s)` 一致（不是 1：旧实现数的是「声明了几处 SYNC」，
+组级 `OCCURS` 只算一次）。`FILLER` 仍计入。
 
 **`HOLES:` 是新增的对外输出**（不是「补上一直缺的」）——它回答一个此前
 四个子命令都没有回答的问题：「这份布局有几段没有字段承载、只能靠旁路键
@@ -640,36 +777,72 @@ decode  : {"R.M":"ABCD","R.V2":"ABCDEF","R.V3":null,
 `src/layout_hole_warning_test.mbt`、`cmd/copybook/hole_warning_wiring_wbtest.mbt`。
 
 **wasm-gc 后端没有独立 stderr**（2026-12-10 评审实测）：`wasm-gc` 上
-`eprintln` 与 stdout 合流，`js` / `wasm` 各自独立。因此在这个后端上：
+`eprintln` 与 stdout 合流，`js` / `wasm` 各自独立。因此在这个后端上，Advisory
+（空洞告警、SYNC 提示、`--record-length` 超长提示）的落点由
+**`has_stderr || !machine_output`** 决定（0.1.17 订正措辞：不是「一律丢弃」）：
 
 | 诊断类别 | wasm / js | wasm-gc |
 |---|---|---|
-| Advisory（空洞告警、`--record-length` 超长提示） | stderr | **被丢弃**（`diag_enabled` 判后端后不输出） |
-| Fatal（`decode: ...` 等） | stderr | **落进 stdout** |
+| Advisory，且 stdout 是**机读正文**（只有 `decode --format jsonl` 是） | stderr | **被丢弃**（宁可少一行提示，也不把正文变成非 JSON） |
+| Advisory，其余命令（`layout` 报告 / `verify` / `encode` / `decode --format table`） | stderr | **落进 stdout**（正文本来就是给人看的报告，丢提示只是少信息） |
+| Fatal（`decode: ...` 等错误与 `verify` / `encode` 的结论行） | stderr | **落进 stdout**，且**不受那条闸管辖**（`Fatal` 恒发：丢掉它等于把失败伪装成什么都没发生） |
 
-后果很具体：`moon run --target wasm-gc cmd/copybook -- decode ... --format jsonl
-> out.jsonl` 失败时，`out.jsonl` 里会混进一行英文错误句（`wasm` 上是 0 字节）。
-机读输出请跑 `wasm` 或 `js`，或先检查退出码再读文件。
-回归：`cmd/copybook/wasm_gc_stdout_regression_wbtest.mbt`、
+`machine_output` 的判据是「这条命令行真的会往 stdout 写 jsonl」，不是「出现了
+`--json`」（`--json` 是 encode 的**输入**）也不是「出现了 `--format`」（`csv` 不被
+任何子命令接受）。后果很具体：`moon run --target wasm-gc cmd/copybook -- decode
+... --format jsonl > out.jsonl` 失败时，`out.jsonl` 里会混进一行英文错误句
+（`wasm` 上是 0 字节）。机读输出请跑 `wasm` 或 `js`，或先检查退出码再读文件。
+实测（`sync_view.cpy`：1 个 SYNC 项 + 1 字节空洞）：`decode --format jsonl`
+在 wasm-gc 上只输出那一行 JSONL；`decode --format table` 先输出 `NOTE:` 与
+`warning:` 两行、再输出表格；`verify` 同样把 `NOTE:` / `warning:` / 结论行一起
+写进 stdout。回归：`cmd/copybook/wasm_gc_stdout_regression_wbtest.mbt`、
 `cmd/copybook/wasm_gc_diag_policy_wbtest.mbt`。
 
 ## 7. CLI `cmd/copybook/main.mbt`
 
 ```
-copybook layout --copybook <file.cpy> [--float-mode hfp|ieee]
-copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N] [--float-mode hfp|ieee]
-copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat> [--float-mode hfp|ieee]
-copybook verify --copybook <file.cpy> --data <file.dat> [--record-length N] [--float-mode hfp|ieee]   # 往返自检
+copybook layout --copybook <file.cpy> [--float-mode hfp|ibm|hex|ieee|ieee754|binary]
+copybook decode --copybook <file.cpy> --data <file.dat> [--format jsonl|table] [--record-length N] [--float-mode hfp|ibm|hex|ieee|ieee754|binary]
+copybook encode --copybook <file.cpy> --json <file.jsonl> --out <file.dat> [--float-mode hfp|ibm|hex|ieee|ieee754|binary]
+copybook verify --copybook <file.cpy> --data <file.dat> [--record-length N] [--float-mode hfp|ibm|hex|ieee|ieee754|binary]   # 往返自检
 ```
 
 退出码：0 成功，1 数据错误，2 用法错误。
 
-`copybook --help` 打印上面四行；`copybook <子命令> --help`（或 `-h` / `help`）
-只打印该子命令那一行并 exit 0。usage 的选项集合由 `allowed_options` 派生，
-有回归逐行对拍「usage 写出来的 == 真正接受的」，不允许再手写漂移
-（0.1.16：此前 `verify` 的 `--record-length` 被接受却不在 usage 里）。
+**两个默认值写在 usage 里也写在代码里**（0.1.17 补齐文档）：
 
-**`--out` 不许指向输入文件**（0.1.13，0.1.14 补大小写，0.1.16 补路径同一性）：
+- `--float-mode` 的默认值是 **`hfp`**。它接受两种语义、**各三种拼写**，六个
+  拼写全部合法且成对等价：`hfp` / `ibm` / `hex` = IBM z/OS 主机十六进制浮点；
+  `ieee` / `ieee754` / `binary` = IEEE 754 binary32 / binary64。usage 与报错文案
+  由同一张表派生（`cmd/copybook/review14_float_mode_contract_wbtest.mbt` 逐拼写
+  对拍），实测 `--help` 里六种拼写并排列出、`--float-mode bogus` 的报错也列全
+  六种。
+- `decode --format` 的默认值是 **`jsonl`**：不给 `--format` 就是 JSONL，不给
+  等价于 `--format jsonl`（实测 `decode --copybook examples/customer.cpy --data
+  examples/customer.dat` 首行即 `{"CUSTOMER-RECORD.CUST-ID":1001,…}`）。`table`
+  必须显式写。
+
+`copybook --help` 打印上面四行。**帮助词在「键位」上生效**（0.1.17）：`--help` /
+`-h` / `help` 出现在**选项键**的位置时，就打印该子命令的用法并 `exit 0`，前后还有
+别的选项也一样 —— `copybook layout --copybook r.cpy --help` 打印 `layout` 那一行
+（旧实现报 `error: unknown option '--help'`、`exit 2`）。**值位与 `--` 之后仍是
+错误**：帮助不能抢先吞掉一个缺值。
+
+| 命令行 | 结果（实测） |
+|---|---|
+| `copybook --help` | 四行总用法，`exit 0` |
+| `copybook layout --copybook r.cpy --help` | 只打印 `layout` 那一行，`exit 0` |
+| `copybook layout -h` / `copybook decode help` | 同上（该子命令那一行），`exit 0` |
+| `copybook layout --copybook --help` | `error: option --copybook requires a value, but the next token '--help' looks like another option …`，`exit 2` |
+| `copybook layout --copybook r.cpy -- --help` | `error: unexpected argument '--help' after '--' (this command takes no positional arguments)`，`exit 2` |
+
+usage 的选项集合由 `allowed_options` 派生，有回归逐行对拍「usage 写出来的 ==
+真正接受的」，不允许再手写漂移（0.1.16：此前 `verify` 的 `--record-length` 被
+接受却不在 usage 里）。回归：`cmd/copybook/review14_help_position_wbtest.mbt`、
+`cmd/copybook/review13_subcommand_usage_wbtest.mbt`。
+
+**`--out` 不许指向输入文件**（0.1.13，0.1.14 补大小写，0.1.16 补路径同一性，
+0.1.17 补 Win32 语法归一）：
 `--out` 与 `--json` / `--copybook` 指向同一文件是用法错误（exit 2），一个字节都
 不写。旧实现 exit 0 并把那份 JSONL 原地覆盖成定长记录流 —— 它通常是上游唯一的
 产物，覆盖后 `decode` 也读不回来。判定是**词法**的：反斜杠、重复分隔符、`./`
@@ -677,6 +850,21 @@ copybook verify --copybook <file.cpy> --data <file.dat> [--record-length N] [--f
 绝对路径**都归一到同一路径再比（0.1.16：`--json rows.jsonl --out .\rows.jsonl`
 与 `--json rows.jsonl --out D:\…\rows.jsonl` 此前都 exit 0 原地覆盖）。
 相对路径会补上当前工作目录，`..` 按分量做纯词法出栈。
+
+**Win32 语法归一（0.1.17）**：Windows 的路径身份不只由字符串决定 —— 尾随空格与
+尾随点会被文件系统吃掉、`\\?\` 是「关掉归一」的前缀、`D:name` 是**盘符相对**。三条
+都补进了同一个判据（都实测 `exit 2`、一个字节不写、输入文件哈希不变）：
+
+| `--json` | `--out` | 判定 |
+|---|---|---|
+| `rows.jsonl` | `"rows.jsonl "`（尾随空格） | 同一文件：每个路径分量都 rtrim 尾随空格 |
+| `rows.jsonl` | `rows.jsonl.`（尾随点） | 同一文件：尾随点同样是文件系统看不见的尾巴 |
+| `rows.jsonl` | `\\?\D:\…\rows.jsonl` | 同一文件：剥掉 `\\?\` / `\\.\` 前缀再归一再比 |
+| `rows.jsonl` | `C:rows.jsonl`（当前目录在 `D:`） | **拒绝写**：盘符相对路径且与当前工作目录不同盘，这个名字在这里无法确定 |
+
+`.` / `..` 分量**不**参与 rtrim（否则父目录语义会被抹掉）。回归：
+`cmd/copybook/review14_out_path_win32_wbtest.mbt`。
+
 符号链接**仍不**解析（已知边界：`--out <指向 --json 的符号链接>` 拦不住，
 这与「多拦一次只是改个路径、漏拦是丢文件」的取舍一致；要精确就得 realpath，
 那会让判定依赖文件系统状态，同一个命令行在不同机器上结论不同）。

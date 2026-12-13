@@ -6,6 +6,140 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.17] — 2026-12-13（第十四轮评审）
+
+这一轮**六个面并行打**（lexer/parser、layout+output、decode/encode/hfp、jsonl 旁路、
+CLI、文档契约），每个面在独立克隆里从零读代码、先做可复现样例再判真假。
+结果：**21 条修掉**（18 条代码 + 3 条「文档撒谎」）外加 4 条契约对齐，另有
+**4 条记录不改**（见末尾）。测试 1095 → 1187。
+
+最贵的一条是**丢文件**：`encode --out "rows.jsonl "`（尾随空格）或
+`--out rows.jsonl.`（尾随点）与 `--json rows.jsonl` 是同一个文件，判据没归一，
+于是上游唯一的 JSONL 产物被原地覆盖成二进制，`exit 0`、`stderr` 空。
+同一族在 `0.1.13`（撞输入）、`0.1.14`（大小写）、`0.1.16`（中段 `.`、相对 vs 绝对）
+各补过一次 —— 这已经是第四次，所以这次补的是**Win32 语法层**（分量尾随点/空格、
+`\\?\` 前缀、盘符相对），而不是再枚举拼写。
+
+第二贵的一组是**非零值被静默换成 0**：`{"R.F1":1e-400}` 写 `00 00 00 00`、
+库层 `Decimal::from_parts(1, 309)` 把可表示的 denormal `10^-309` 塌成 `+0`
+（同一份代码对 `1e-309` 却报下溢）。两条都改成报错/保真。
+
+### Fixed — 静默错值 / 静默丢数据（`exit 0`、零提示）
+
+**`--out` 与输入的同一文件判据漏 Win32 归一，静默覆盖输入**：
+
+```
+encode --copybook r.cpy --json rows.jsonl --out "rows.jsonl "   → exit 0，rows.jsonl 21 → 4 字节
+encode --copybook r.cpy --json rows.jsonl --out rows.jsonl.     → exit 0，同上
+encode --copybook r.cpy --json rows.jsonl --out "\\?\D:\…\rows.jsonl" → exit 0，同上
+```
+
+现在三条都 `exit 2`（`--out '…' is the same file as --json '…'`）且一个字节都不写；
+盘符相对形式 `D:name` 在与 CWD 不同盘时直接拒绝写（身份判不出就不动文件）。
+回归：`cmd/copybook/review14_out_path_win32_wbtest.mbt`。
+
+**非零浮点字面量塌成 `+0` 被写成全零字节**：
+
+```
+{"R.F1":1e-309}  → exit 1  value is smaller than the smallest IBM HFP magnitude (2^-260)
+{"R.F1":1e-400}  → exit 0  写 00 00 00 00（旧行为；1e-324 / 1e-325 / 330 位小数同）
+```
+
+同一字段、同一类输入（非零但小于可表示下限）两个结论，静默那条把值换成 0。
+现在两侧都报错：`…: the literal is nonzero but rounds to zero before IBM HFP encoding`，
+`--float-mode ieee` 报 `smallest IEEE binary64 magnitude (2^-1074)`。
+回归：`src/review14_c1_float_literal_collapse_test.mbt`。
+
+**`Decimal` 的极端 `scale` 短路把可表示的值也塌掉**：`from_parts(1, 309)` 的真值
+`10^-309` 在 IEEE binary64 里是**可表示的 denormal**（最小约 `4.94e-324`），旧实现
+`scale > 308 → 0.0` 写成 `+0`、`scale < -308 → +Inf` 写成 `+Inf`，两者都 `exit 0`。
+现在按 300 一档分块缩放：`|scale| <= 308` 的舍入一位不变，`309` 落成真 denormal，
+真超出 binary64 值域（`2000000000`、`-309`、`Int32::MIN`）报错。
+回归：`src/decimal_float_scale_test.mbt`（旧断言锁的是那个错值，已改）。
+
+**符号半字节 `0xB`（B，负号）在两条路上被区别对待**：
+
+```
+PIC 9(3)            + {"__nibbles":{"R.B":{"sign":13}}}  → exit 1（正确）
+PIC 9(3)            + {"__nibbles":{"R.B":{"sign":11}}}  → exit 0，写 F0 F0 F0（声明被丢）
+PIC S9(3)、本行没给值 + {"__nibbles":{"R.N":{"sign":11}}}  → exit 0，写 F0 F0 C0（B 掉成 C）
+```
+
+`decode` 自己把 `0xB` 算负号并写进 `__nibbles.sign`，守卫却只认 `0xD`。现在
+「负号半字节 = B 或 D」是同一条判据，三处共用；无符号字段的拒收文案也改对了 ——
+`decode` 对无符号 `PIC 9(3)` 能产出 `10 (A) / 12 (C) / 14 (E) / 15 (F)`，
+旧文案却写「12 和 15」。回归：`src/review14_c2_sign_nibble_b_test.mbt`。
+
+### Fixed — 声明被静默吞掉、几何因此错位
+
+| 输入 | 旧行为 | 现在 |
+|---|---|---|
+| `PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT` | 后者覆盖，落成左对齐（与不写子句逐字节相同） | `重复的 JUSTIFIED 子句`，`exit 1` |
+| `PIC 9(3) BLANK.` / `BLANK WHEN.` | 当成完整 `BLANK WHEN ZERO`，零值从 `F0F0F0` 变全空格 | `BLANK 子句不完整`，`exit 1` |
+| `PIC Z(3) COMP-3.` | `USAGE` 静默忽略，报告 TYPE 列却印 `COMP-3`，宽度按文本 3 | `不能配 USAGE COMP-3`，`exit 1` |
+| `PIC A(2)P(3)` / `PIC X(3)V` / `PIC SX(2)` | `S`/`V`/`P` 静默丢弃，字段变窄、其后偏移整体前移 | `S / V / P 只能出现在数值类 PICTURE 里`，`exit 1` |
+| `OCCURS 1 TO 5 TIMES DEPENDING ON CNTT`（拼错） | `layout` 按上界静默展开并承诺运行期重算；`decode`/`encode` 报 `invalid numeric at offset 0`（指向一个合法字段） | 解析期 `DEPENDING ON 目标 'CNTT' …不存在`，附最接近的可用名字，`exit 1` |
+
+前四条与 `0.1.10` 收掉的六种子句重复是同一类：**接受一个用户没写全/写不下的声明，
+再让它在字节层凭空生效**。回归：`src/review14_parser_clause_test.mbt`、
+`src/review14_parser_odo_test.mbt`。
+
+### Fixed — 合法输入被拒
+
+- **自由格式里行首的负数 `VALUE` 字面量**：`05 A PIC S9(3) VALUE` 换行 `-5.` 被当成
+  「续行符 `-` 用在列 7 以外」拒收，而同一个 `-5` 写在同行、写 `+5`、写成定长格式都通过。
+  现在 `-` 后面紧跟数字即交回字面量词法（`-` 后面是空格/行尾仍是续行标记错误）。
+- **`--help` 只在第一个 token 生效**：`layout --copybook r.cpy --help` 报
+  `unknown option '--help'`；而 `layout --help --copybook=r.cpy` 又静默忽略后者。
+  现在 `--help` / `-h` / `help` 在**任意键位**上都打印该子命令用法并 `exit 0`，
+  值位（`--copybook --help`）与 `--` 之后仍是错误。
+- **41 位数字进字符字段**：`PIC X(45)` 喂 `1234…`（41 位）被按「`Decimal` 装不下 38 位」
+  拒收，理由是假的（该字段走纯文本路径），同一串加引号却能过。现在只有走定点十进制的
+  字段拒收，字符类原样落盘。
+
+### Fixed — 报告与自己列出的证据矛盾
+
+- **SYNC 逐行标注**：`A X(3)` + `V REDEFINES A X(4)` + `C S9(4) COMP SYNC` 的 C 说
+  `already aligned at offset 4: no slack bytes needed`，而同一份报告
+  `HOLES: 1 segment(s), 1 byte(s)` —— 那 1 字节就是 SYNC 插的 slack。组级 `OCCURS` 更
+  直接：B(1) 说已经对齐、B(2) 说插了 slack，同一张表零个洞。判据改成「起点前一字节是否
+  被**非视图**字段覆盖」后，两处都与自身证据一致。
+- **`sync_summary.affected_leaves` 少报**：`05 T OCCURS 3 TIMES.` + `10 B … COMP SYNC`
+  报 `1 field(s) declare SYNC`，同一份报告有 3 行标注、`HOLES: 3 segment(s)`；
+  叶子级 `OCCURS` 的同形态数 3。现在按**展开后的叶子出现次数**数（FILLER 仍计入）。
+- **TYPE 列固定 16 列**：合法的 `PIC S9(10)V9(21) COMP-3`（TYPE 串 35 字符）把 NAME
+  挤到第 61 列，同一张表另一行在第 42 列。现在列宽 `max(16, 最长 TYPE 串)`。
+- **非 BMP 宽字符**：`PIC N(2)` 里的 🚀 记 1 列，表格数据行比表头多一列。现在 emoji
+  区间按 East_Asian_Width = W 记 2 列。
+- **解析期错误列号硬写 1**：缩进的 copybook 报 `2:1`、`1:1`，而项目在第 5 列。
+
+### Docs — 三条「读者会据此做错判断」
+
+- `FIDELITY.md` §4 的默认写法表把**有符号** zoned 正号写成 `0xF`（实现是 `0xC`，
+  IBM 题解 `PIC S9999 DISPLAY` +1234 = `F1 F2 F3 C4` 也是 `0xC`），而它自称「有测试锁定」——
+  那条测试只测了 packed，一个 zoned 字段都没建。表已改，测试补上 zoned 三档。
+- `docs/implementation.md` §1 说 `SIGN … SEPARATE` 对**任意** PIC 都 `+1`；实际只有
+  zoned 数值项 `+1`，COMP 族 `+0`（API.md 自己也是这么写的）。
+- `README.md` 把 `0.1.16` 那次修复记作「第十三轮」，其余四份文档与 `git log` 都是第十二轮。
+
+契约对齐：`--format` 的默认值（`jsonl`）补进 API；`--float-mode` 的六种拼写
+（`hfp|ibm|hex` 与 `ieee|ieee754|binary`）写进 usage 与报错；wasm-gc 上 Advisory
+提示只有「stdout 是机读正文」时被丢弃（其余子命令落 stdout）；`layout` 行数契约补上
+组级 SYNC 空声明那一行 `WARNING`。
+
+### Records — 记录、不改（四条）
+
+1. **重复 JSON 键 last-wins**：`{"__nibbles":{坏},"__nibbles":{}}` 后一份覆盖前一份，
+   `exit 0`。`core/json` 不报告重复键，要拒绝得自写键扫描；边界已在 `API.md` §6。
+2. **组级 `OCCURS` 里的 FILLER 只计一次**：`all_fields` 对组级 `OCCURS` 不展开，
+   所以 `affected_leaves` 里 FILLER 那一份不按元素数算。FILLER 从不被逐行标注，
+   不产生新的报告矛盾；要彻底一致需布局层把 FILLER 也按元素展开。
+3. **`SIGN` 的裸 `SEPARATE` / 裸 `LEADING`**：`SIGN SEPARATE LEADING` 被拒而
+   `SIGN SEPARATE` 被接受。仓库内没有 IBM 的 `SIGN` 子句语法图，无法裁决「`SIGN` 本身
+   是否必需词」，留待裁定。
+4. **`OCCURS 1 TO 5 TIMES`（不写 `DEPENDING ON`）**按定长上界展开：IBM 的变长表格式
+   里 `TO` 与 `DEPENDING ON` 成对，GnuCOBOL 则接受定长上界。两种读法都能自圆其说。
+
 ## [0.1.16] — 2026-12-13（第十二轮评审）
 
 这一轮**四个面并行打**（parser/lexer、layout+output、encode/decode/jsonl、CLI+文档），

@@ -570,6 +570,18 @@ fn pad_left(s : StringView, width : Int32) -> String {
 ///
 /// 表只做「常用区间」，未命中即 1 —— 这与 wcwidth 的默认一致，宁可少判宽
 /// 也不要误判：把一列 ASCII 判成 0 会让整张表反向错位。
+///
+/// **非 BMP 的宽字符必须在表里**（2026-12-13 第十四轮评审，L7）：emoji 与
+/// 交通/补充符号（`1F300–1F5FF`、`1F680–1F6FF`、`1F900–1F9FF`、
+/// `1FA70–1FAFF`）、区域指示符（`1F1E6–1F1FF`）以及 `1F004` / `1F0CF` 这类
+/// 单点都是 East_Asian_Width = W。漏掉的后果不是「差一点」：`PIC N(2)` 里一个
+/// 🚀 让数据行比表头多 1 列，整张表的第三列起全部右移。
+///
+/// 宽度按**码点**算，不按码元：MoonBit 的 `for ch in s` 迭代的是 `Char`
+/// （Unicode 码点，`'\u{1F680}'.to_int() == 0x1F680`），所以代理对天然是一个
+/// 码点、只乘一次 2。若将来有人把 `display_width` 改成逐 UTF-16 码元遍历，
+/// `review14_table_width_wbtest.mbt` 会当场变红（`"🚀"` 的码元数是 2、显示
+/// 宽度也必须是 2，逐码元会算成 4）。
 fn char_display_width(c : Char) -> Int32 {
   let u = c.to_int()
   // —— 零宽 / 组合符 ——
@@ -610,8 +622,18 @@ fn char_display_width(c : Char) -> Int32 {
     (u >= 0xFF00 && u <= 0xFF60) ||
     (u >= 0xFFE0 && u <= 0xFFE6) ||
     (u >= 0x1B000 && u <= 0x1B2FF) ||
-    (u >= 0x1F300 && u <= 0x1F64F) ||
-    (u >= 0x1F900 && u <= 0x1F9FF) ||
+    // **非 BMP 的宽字符**（2026-12-13 第十四轮评审，L7）：此前只有
+    // `1F300–1F64F` 与 `1F900–1F9FF`，于是 U+1F680（🚀）落在 1F64F–1F900
+    // 的空档里被算成 1 列 —— `PIC N(2)` 的表格数据行比表头/分隔线多 1 列。
+    (u >= 0x1F004 && u <= 0x1F004) || // 🀄 mahjong red dragon（单点）
+    (u >= 0x1F0CF && u <= 0x1F0CF) || // 🃏 joker（单点）
+    (u >= 0x1F1E6 && u <= 0x1F1FF) || // 🇦–🇿 regional indicator（"W"）
+    (u >= 0x1F200 && u <= 0x1F2FF) || // 🈀 enclosed ideographic supplement
+    (u >= 0x1F300 && u <= 0x1F5FF) || // 🌀–🗿 weather / map / office
+    (u >= 0x1F600 && u <= 0x1F64F) || // 😀–🙏 emoticons
+    (u >= 0x1F680 && u <= 0x1F6FF) || // 🚀–🛿 transport / map symbols
+    (u >= 0x1F900 && u <= 0x1F9FF) || // 🤀–🧿 supplemental symbols
+    (u >= 0x1FA70 && u <= 0x1FAFF) || // 🩰–🫿 symbols & pictographs extended-A
     (u >= 0x20000 && u <= 0x2FFFD) ||
     (u >= 0x30000 && u <= 0x3FFFD)
   if wide {
@@ -754,23 +776,65 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String {
 /// `05 A PIC X(2). / 05 B PIC S9(4) COMP SYNC.` 的 B 自然落在 offset 2，
 /// 报告里零个 HOLES，括号里却说「slack 在本项之前」。
 ///
-/// 判据用**真实偏移**：本项起点 vs 记录里已占用的字节末端（`all_fields` 含
-/// FILLER 与重定义视图；组项的 `total_length` 覆盖自身跨度）。中间有空隙 ⇔
-/// 布局层为了对齐挪过游标。
+/// ## 判据（2026-12-13 第十四轮评审，L1/L2 修正）
+///
+/// **本项起点前一字节是否被「非视图」的字段覆盖**：
+///
+///   · `start == 0` ⇒ `false`（没有前一字节，不可能插过 slack）；
+///   · 否则在 `fields`（**摊平后**的叶子，组级 OCCURS 的每次出现都在里面）
+///     与 `all_fields` 里的 FILLER（FILLER 不进 `fields` 是布局层契约）里找
+///     `offset <= start-1 < offset + total_length` 的条目；**组项不参与** ——
+///     组只是子项的容器，根组 `R` 的跨度覆盖整条记录，算进来就等于「永远
+///     已对齐」；
+///   · 命中且该条目**不是视图**（`!declares_redefines && !is_redefining`）
+///     ⇒ `false`（前一字节是真存储，本项紧贴着它落在边界上）；
+///   · 否则 ⇒ `true`。
+///
+/// 视图排除是必需的：视图**不分配存储**（与 `layout_static_gaps` 里
+/// `primary_tail_gaps` / `filler_gaps` 的算法同源）。旧判据只扫 `all_fields`
+/// 且把「恰好结束于本项起点的视图」当成已占用字节，于是
+///
+///     05 A PIC X(3). 05 V REDEFINES A PIC X(4). 05 C PIC S9(4) COMP SYNC.
+///
+/// 的 C@4 被说成「already aligned」，而同一份报告的 `HOLES: 1 segment(s),
+/// 1 byte(s)` 指出 [3,4) 正是 SYNC 插的那 1 字节 slack —— 报告自己打自己。
+///
+/// 扫 `fields` 也必需：组级 `OCCURS` 的展开只重写 `fields`，`all_fields` 里
+/// 第二条起的元素根本不存在，旧判据对第 2 个元素说「slack bytes precede」，
+/// 对第 1 个说「already aligned」，而报告零个 HOLES。
 ///
 /// 为什么不能只看 `offset % m == 0`：插过 slack 的项**同样**落在 m 的倍数上
 /// （`A X(1)` + `B S9(4) COMP SYNC` 的 B@2 就带着 1 字节 slack），那样会把最
 /// 常见的真 slack 情形误判成「本来就在边界上」。
 fn sync_slack_precedes(layout : RecordLayout, field : FieldLayout) -> Bool {
   let start = field.offset.to_int64()
-  let mut prev_end = 0L
-  for f in layout.all_fields {
-    let e = f.offset.to_int64() + f.total_length.to_int64()
-    if e <= start && e > prev_end {
-      prev_end = e
+  if start == 0L {
+    return false
+  }
+  let probe = start - 1L
+  // 覆盖判定与 HOLES 同源：视图不分配存储，不能算「已占用」；**组项不算**——
+  // 组只是子项的容器（根组 `R` 的跨度覆盖整条记录，算进来就等于「永远已对齐」，
+  // 那正是旧判据之外的另一条错路）。
+  let occupies_prev = fn(f : FieldLayout) -> Bool {
+    if f.is_group || f.declares_redefines || f.is_redefining {
+      return false
+    }
+    let s = f.offset.to_int64()
+    s <= probe && probe < s + f.total_length.to_int64()
+  }
+  for f in layout.fields {
+    if occupies_prev(f) {
+      return false
     }
   }
-  prev_end < start
+  // `fields` 不含 FILLER（布局层契约）：FILLER 占字节，也算「真存储」，
+  // 从 `all_fields` 补。
+  for f in layout.all_fields {
+    if f.name == "FILLER" && occupies_prev(f) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
@@ -794,9 +858,16 @@ fn sync_slack_precedes(layout : RecordLayout, field : FieldLayout) -> Bool {
 ///   2 空格
 ///   OCCURS  右对齐宽度  6
 ///   2 空格
-///   TYPE    左对齐宽度 16  （"S9(7)V99 COMP-3" 长 15，右补 1 空格）
+///   TYPE    左对齐宽度  `max(16, 所有行的 type 显示宽度)`
+///           （"S9(7)V99 COMP-3" 长 15，右补 1 空格到 16）
 ///   2 空格 → NAME 从第 42 位开始（24 + 16 + 2）
 ///   NAME    左对齐，无宽度上限
+///
+/// **TYPE 列宽下限 16，上限由数据决定**（2026-12-13 第十四轮评审，L6）。
+/// 固定 16 时 `PIC S9(10)V9(21) COMP-3` 的 type 串（逐位展开后 35 字符）会把
+/// 那一行的 NAME 推到第 61 列，同一张表两套相位。取长的做法让表头/分隔/每行
+/// 都落在同一列，代价是这份报告整体右移 —— 比一行对不齐好。
+/// 短 type 的布局（全部 ≤ 16 字符）列位置**逐字符不变**，API.md 的样例即属此类。
 ///
 /// 标题行：`RECORD: ` + 记录名 + 右填充到第 49 位 + `LENGTH: ` + N + ` bytes`
 ///
@@ -824,14 +895,34 @@ pub fn render_layout(layout : RecordLayout) -> String {
   sb.write_string(" bytes")
   sb.write_char('\n')
   sb.write_char('\n')
+  // TYPE 列：先把每行的 type 串算好（`pic_type_name` 会逐位展开 scale，长 PIC
+  // 的串可以到 35 字符），列宽取 `max(16, 最长)`。计算结果复用给下面每一行，
+  // 表头与数据行必然同一把尺子。
+  let type_texts : Array[String] = []
+  let mut type_width : Int32 = 16
+  for field in layout.fields {
+    let t = pic_type_name(field.pic)
+    let w = display_width(t)
+    if w > type_width {
+      type_width = w
+    }
+    type_texts.push(t)
+  }
   // 表头
+  //
+  // **TYPE 列宽取 `max(16, 所有行的 type 显示宽度)`**（2026-12-13 第十四轮
+  // 评审，L6）：固定 16 列时，`PIC S9(10)V9(21) COMP-3` 的 TYPE 串被逐位
+  // 展开成 35 字符（`S9(10)V999999999999999999999 COMP-3`），`pad_right` 原样
+  // 输出、不截断，于是**那一行的 NAME 从第 61 列开始，其它行从第 42 列开始**——
+  // 同一张表两套相位。列宽下限 16 与其余列（offset 6 / length 6 / occurs 6 /
+  // 两空格）一个字都不动，所以 API.md 的短类型样例逐字符不变。
   sb.write_string(pad_left("OFFSET", 6))
   sb.write_string("  ")
   sb.write_string(pad_left("LENGTH", 6))
   sb.write_string("  ")
   sb.write_string(pad_left("OCCURS", 6))
   sb.write_string("  ")
-  sb.write_string(pad_right("TYPE", 16))
+  sb.write_string(pad_right("TYPE", type_width))
   sb.write_string("  ")
   sb.write_string("NAME")
   sb.write_char('\n')
@@ -843,14 +934,14 @@ pub fn render_layout(layout : RecordLayout) -> String {
   // `layout.sync_summary()`，逐行标注也用它的 `affected_leaves` 校验。
   let sync = layout.sync_summary()
   let mut unreportable_count = 0
-  for field in layout.fields {
+  for i, field in layout.fields {
     sb.write_string(pad_left(field.offset.to_string(), 6))
     sb.write_string("  ")
     sb.write_string(pad_left(field.byte_length.to_string(), 6))
     sb.write_string("  ")
     sb.write_string(pad_left(field.occurs.to_string(), 6))
     sb.write_string("  ")
-    sb.write_string(pad_right(pic_type_name(field.pic), 16))
+    sb.write_string(pad_right(type_texts[i], type_width))
     sb.write_string("  ")
     sb.write_string(field.path)
     // **PIC 数值域警告**（2026-11-21 审计）：手建 PicClause 的 scale 越出

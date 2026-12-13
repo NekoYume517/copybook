@@ -67,6 +67,17 @@ what would otherwise be `0xF`:
 -123  ->  F1 F2 D3        (high nibble becomes D)
 ```
 
+Which *positive* nibble gets written depends on the field being signed. An
+**unsigned** field (`PIC 9(3)`) gets `F1 F2 F3`; a **signed** one
+(`PIC S9(3)`) gets `F1 F2 C3` — `0xC` is the positive sign of a signed zoned
+item, `0xF` is the unsigned convention. Reading accepts `A/C/E/F` as positive
+in both cases (`F0 F0 A1` / `F0 F0 E1` / `F0 F0 F1` all round-trip unchanged),
+but only `A/C/E/F` — `B` and `D` are negative, and an unsigned field rejects
+them.
+
+Measured (0.1.17): encoding `{"R.A":123}` into `PIC S9(3)` writes `F1 F2 C3`;
+the same value into `PIC 9(3)` writes `F1 F2 F3`.
+
 There is no extra sign byte. A decoder that expects a separate sign position
 will be off by one byte for the rest of the record.
 

@@ -144,7 +144,16 @@ pub(all) struct RecordLayout {
 ///
 /// ## 口径选择
 ///
-/// 权威口径 = 「**被 SYNC 影响的基本项数**」（`fields` 里 `is_synced` 的叶子）。
+/// 权威口径 = 「**被 SYNC 影响的基本项数**」：`fields` 里 `is_synced` 的叶子
+/// **加** `all_fields` 里的 FILLER（FILLER 占字节但不是可解码叶子，不进
+/// `fields` 是既有契约），两者都要求 `sync_alignment_boundary > 0` 且不是
+/// REDEFINES 视图。
+///
+/// 用 `fields` 而不是 `all_fields` 的理由（2026-12-13 第十四轮评审，L3）：
+/// `fields` 是**摊平后的叶子**——组级 `OCCURS` 的每一次出现都在里面，也正是
+/// `render_layout` 逐行标注的那些行。`all_fields` 里一条声明只有一份条目，
+/// 拿它数会让 `05 T OCCURS 3 TIMES` 内的一个 SYNC 报「1 field(s)」而标注三行。
+///
 /// 理由：警告的用途是「这份偏移与 IBM 不同、别拿去读主机数据」，而**改变偏移
 /// 的是叶子**；组上的 `SYNC` 影响几个叶子，与源文件里有几个关键字无关。
 ///
@@ -152,7 +161,8 @@ pub(all) struct RecordLayout {
 /// 「N field(s) declare SYNC」却一行都不标。但也不能完全沉默（源文件里确实
 /// 写了 `SYNC`），所以额外给出 `inert_groups`：声明在组项上、又没传达到任何
 /// 叶子的那几处。调用方据此给一条**不同的**诊断（「这处 SYNC 没有作用对象」），
-/// 而不是把它混进字段数。
+/// 而不是把它混进字段数。`inert_groups` 判「有没有点亮」时用**同一个集合**，
+/// 不许两边各扫各的数组。
 pub(all) struct SyncSummary {
   /// 真正**被 SYNC 改动偏移**的基本项数（`is_synced` 且该 USAGE 的
   /// 对齐边界 `sync_alignment_boundary > 0`）。DISPLAY / COMP-3 上的 SYNC
@@ -186,18 +196,45 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   // 汇总 NOTE 说「slack bytes are inserted」—— 同一份 5 字节、零 HOLES 的
   // 报告自相矛盾。判据必须与布局层同一个：`declares_redefines`（本项自身写了
   // REDEFINES，不向下继承；视图**里的**普通基本项照常计入）。
-  let mut affected = 0
-  for f in self.all_fields {
-    if f.is_synced &&
-      !f.is_group &&
-      !f.declares_redefines &&
-      sync_alignment_boundary(f.pic) > 0 {
-      affected = affected + 1
+  //
+  // **扫描集合必须与逐行标注同源**（2026-12-13 第十四轮评审，L3）：`all_fields`
+  // 里每条声明只有**一份**条目 —— 组级 `OCCURS` 的摊平只重写 `fields`。于是
+  //   `05 T OCCURS 3 TIMES. 10 A PIC X(1). 10 B PIC S9(4) COMP SYNC.`
+  // 的 `all_fields` 里只有一个 `B`，`affected` 报 1，而报告有 3 行 SYNC 标注、
+  // `HOLES: 3 segment(s)`。口径改成「`fields`（摊平后的叶子，正是被逐行标注
+  // 的那些行）+ `all_fields` 里的 FILLER（FILLER 不进 `fields` 是既有契约）」，
+  // 两侧就由构造保证相等，不可能再一处按声明数、一处按叶子数。
+  // 判据三件事，缺一条就会与报告的另一半打架：
+  //   1. **基本项**：组项（含空组）不是基本项；FILLER 是（IBM "any
+  //      elementary item"），只是不进 `fields`，下面从 `all_fields` 补；
+  //   2. **真的被对齐**：`sync_alignment_boundary > 0` —— DISPLAY / COMP-3 上的
+  //      SYNC 不产生 slack，计入就会让 NOTE 谎称「slack bytes are inserted」；
+  //   3. **不是 REDEFINES 视图**：视图起点由被重定义项决定，一个字节都不插。
+  let lit : Array[FieldLayout] = []
+  let qualifies = fn(f : FieldLayout) -> Bool {
+    f.is_synced &&
+    !f.is_group &&
+    !f.declares_redefines &&
+    sync_alignment_boundary(f.pic) > 0
+  }
+  for f in self.fields {
+    if qualifies(f) {
+      lit.push(f)
     }
   }
+  for f in self.all_fields {
+    if f.name == "FILLER" && qualifies(f) {
+      lit.push(f)
+    }
+  }
+  let affected = lit.length().to_int()
   // 「空声明」：组项带 is_synced，但它的跨度内没有任何被点亮的**基本项**。
   // 只判组项 —— 叶子自己带标志的情形已经在 `affected` 里数过了。用
   // `is_group` 而不是「path 不在 fields 里」判组，FILLER 才不会被误判。
+  //
+  // 「点亮」用的是与 `affected` **同一个集合**（`lit`，2026-12-13 第十四轮
+  // 评审，L3）：两边各自扫各自的数组，正是「一处按声明数、一处按叶子数」的
+  // 半改形态。
   let inert : Array[String] = []
   for g in self.all_fields {
     if !g.is_synced || !g.is_group {
@@ -206,23 +243,7 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
     let lo = g.offset
     let hi = g.offset.to_int64() + g.total_length.to_int64()
     let mut covered = false
-    for l in self.all_fields {
-      if !l.is_synced || l.is_group {
-        continue
-      }
-      // 只有**真正被对齐**的子项才算「点亮了这个组声明」（2026-12-10 修正）：
-      // 组内子项全是 DISPLAY/COMP-3（boundary 0）时，这个组级 SYNC 实际
-      // 什么也没做，应报「空声明」而不是谎称已对齐。
-      if sync_alignment_boundary(l.pic) == 0 {
-        continue
-      }
-      // **视图不算点亮**（2026-12-13 第十二轮评审，O2）：与上面 `affected`
-      // 同一判据。`05 G SYNC. / 10 A PIC X(4). / 10 B REDEFINES A PIC S9(4)
-      // COMP.` 里组内唯一的「潜在受对齐」的项是视图 B，而视图不插 slack —
-      // 这个组级 SYNC 一个字节也没改动，必须报空声明而不是沉默。
-      if l.declares_redefines {
-        continue
-      }
+    for l in lit {
       let ls = l.offset
       let le = l.offset.to_int64() + l.total_length.to_int64()
       if ls >= lo && le <= hi {
@@ -741,32 +762,6 @@ fn collect_redefine_entries(
 }
 
 ///|
-/// 编译一个字段（递归）。
-///
-/// **偏移完全由 `b.cursor` 驱动**，不使用"父组累加子项长度"的写法 ——
-/// 后者一旦遇到 REDEFINES 就会把共享字节重复计入（开发时真实踩到的 bug：
-/// `redefines.cpy` 算成 35 而非 29）。
-///
-/// 规则：
-///   - 普通字段：起点 = 当前 cursor，结束后 cursor = 起点 + 跨度。
-///   - REDEFINES 字段：先存 `save = cursor`，把 cursor 挪到目标字段偏移，
-///     编译自身得到跨度，最后 `cursor = max(save, target + span)`。
-///     这样"重定义视图比原字段更长"时记录会正确延长，短则不变。
-///   - 组：起点 = cursor，递归子项，组单次跨度 = 递归后的 cursor - 起点。
-///
-/// `group_id` 由 `collect_redefine_groups` 预先分配好；0 表示不参与重定义。
-///
-/// 返回值是该字段**单次出现**占用的字节数。
-
-///|
-/// 带溢出检查的偏移加法（C9）。
-///
-/// \`PIC X(100000) OCCURS 100000\` 的真实跨度是 10^10，Int32 装不下，
-/// 静默回绕成 1410065408 —— 一个看起来正常但完全错误的记录长度。
-/// 偏移运算必须显式检查：布局是后续一切解码的基线，这里的错误
-/// 传播到每一条记录。
-
-///|
 /// 带溢出检查的乘法（C9 配套）：跨度 = 单元素长度 × 出现次数。
 /// 乘法必须先于加法受保护：10^10 在乘法处就已回绕，checked_offset
 /// 看到的已是垃圾值。
@@ -785,6 +780,12 @@ fn checked_mul(
 }
 
 ///|
+/// 带溢出检查的偏移加法（C9）。
+///
+/// \`PIC X(100000) OCCURS 100000\` 的真实跨度是 10^10，Int32 装不下，
+/// 静默回绕成 1410065408 —— 一个看起来正常但完全错误的记录长度。
+/// 偏移运算必须显式检查：布局是后续一切解码的基线，这里的错误
+/// 传播到每一条记录。
 fn checked_offset(
   base : Int32,
   span : Int32,
@@ -838,6 +839,31 @@ fn check_expansion_budget(
 }
 
 ///|
+/// 编译一个字段（递归）。
+///
+/// **偏移完全由 `b.cursor` 驱动**，不使用"父组累加子项长度"的写法 ——
+/// 后者一旦遇到 REDEFINES 就会把共享字节重复计入（开发时真实踩到的 bug：
+/// `redefines.cpy` 算成 35 而非 29）。
+///
+/// 规则（**与实现逐条对应**，2026-12-13 第十四轮评审 L4 订正）：
+///   - 普通字段：起点 = 当前 cursor，结束后 cursor = 起点 + 跨度。
+///   - REDEFINES 字段：先存 `save = cursor`，把 cursor 挪到**目标字段的偏移**，
+///     编译自身得到跨度；**结束后无条件恢复 `cursor = save`** —— 视图是
+///     「同一段存储的另一种描述」，**不分配、也不推进存储**，所以目标之后的
+///     兄弟仍从目标的末端开始，而不是从视图末端开始。
+///   - 视图可能比目标更长，记录末端因此**另有高水位** `b.max_end`（每次
+///     `field_base + span` 取 max），不由 cursor 兼职。
+///   - 组：起点 = cursor，递归子项，组单次跨度 = 递归后的 cursor - 起点。
+///
+/// 旧版这段注释（原来悬空在 `checked_mul` 之前）写的是
+/// `cursor = max(save, target + span)`，那是 D3（2026-12-04）**修掉**的行为：
+/// `05 A PIC X(4). 05 B REDEFINES A PIC X(6). 05 C PIC X(1).` 里 A 之后的 C
+/// 会被视图推到 @6、记录 7，而 IBM 是 C@4、记录 6。照旧注释改代码正好把修好
+/// 的行为改回去。
+///
+/// `group_id` 由 `collect_redefine_groups` 预先分配好；0 表示不参与重定义。
+///
+/// 返回值是该字段**单次出现**占用的字节数。
 fn compile_field(
   b : Builder,
   spec : FieldSpec,
@@ -1348,8 +1374,8 @@ fn compile_field(
 ///
 /// 触发形态（两处都是 README/API 声明要支持的输入形态，因此必须在编译期
 /// 拦下而不是运行期去重）：
-///   - 多个 `01` 同名（README 把「多个 01 并列拼接」列为已声明的简化），
-///     各自的 `05 A` 都编译成 `R.A`；
+///   - 多个 `01` 同名（隐式重定义：每个 01 都从偏移 0 开始，各自的 `05 A`
+///     都编译成 `R.A`）；
 ///   - 同名兄弟组（`05 G. 10 X.` 出现两次）→ `R.G.X` 重复。
 ///
 /// 按项目第一原则「绝不静默修正」，这**不是**加后缀去重，而是显式报错：
@@ -1376,10 +1402,22 @@ fn check_unique_leaf_paths(
 ///|
 /// 把一整个 copybook（`Array[FieldSpec]`，每个 01 一项）编译成 `RecordLayout`。
 ///
-/// 取**第一个** 01 作为记录名与主体；若存在多个 01，其余 01 视为独立的记录，
-/// 但 `RecordLayout` 只能容纳一条 —— 因此本实现把后续 01 当作**并列拼接**
-/// （偏移连续），并在 `all_fields` 里保留全部。这与 COBOL 一个文件多记录型的
-/// 语义不同，是刻意的简化：`compile_layout` 的契约是"一条记录一份布局"。
+/// 记录名取**第一个** 01；**多个 01 是 IBM 的"隐式重定义"**
+/// （IBM「REDEFINES clause」：When more than one level-01 entry is written
+/// subordinate to an FD entry, a condition known as implicit redefinition
+/// occurs. That is, the second level-01 entry implicitly redefines the storage
+/// allotted for the first entry.）：**每个 01 都从偏移 0 开始**，记录长度取
+/// 各 01 的**最大值**，`all_fields` 里保留全部项。
+///
+/// 因此它们**不是并列拼接**（偏移连续、长度相加）—— 那是 2026-12-04（D4）
+/// 之前的行为，会把第二个 01 的所有字段与记录长度都算错。`fields` 里同偏移
+/// 会有多条（两个 01 各自的叶子），这与 REDEFINES 视图的呈现一致。
+///
+/// `level-77` 项是 stand-alone item（IBM 把它分配在 WORKING-STORAGE），同样
+/// 从 0 开始，且在有 01 时**不属于**这条记录：不进 `fields`、不参与记录长度
+/// （详见 `compile_layout_with_counts` 里的说明）。
+///
+/// 一条记录一份布局是这个 API 的契约；多记录型文件请按记录型分别建布局。
 pub fn compile_layout(
   specs : Array[FieldSpec],
 ) -> RecordLayout raise ParseError {

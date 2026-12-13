@@ -62,38 +62,61 @@ test "COMP-2 retains finite values on both sides of the pow10 boundary" {
 }
 
 ///|
-test "COMP-2 extreme nonzero scales short-circuit to the same signed values" {
+test "COMP-2 keeps a tiny Decimal scale as a denormal instead of collapsing to +0" {
   let layout = compile_layout_with_float_mode(
     parse_copybook("01 R.\n  05 A USAGE COMP-2.\n"),
     FloatMode::Ieee754,
   )
-  // pow10(309) 已是 Infinity。正 scale 的非零值除以它为 signed zero；
-  // 负 scale 的非零值乘以它为 signed Infinity。MIN 不能取反，也走这里。
+  // 10^-309 在 IEEE binary64 里**是可表示的** denormal（最小 denormal 约
+  // 4.94e-324）。旧实现按 `scale > 308 → 0.0` 短路，把值换成 +0 —— 与输入
+  // 不是同一个数（第十四轮评审，C1 第二半）。改成按 300 一档分块除之后，
+  // 309 这一档落成真 denormal。
+  //
+  // 旧断言（`actual == +0.0`）锁的正是那个错值，本轮按 FIDELITY §5.3
+  // 「更小则下溢，报错（不静默截断）」的口径改成「必须非零且量级正确」。
+  for negative in [false, true] {
+    let row : Map[String, CellValue] = Map([])
+    row["R.A"] = Decimal(Decimal::from_parts(1L, 309, negative))
+    let encoded = encode_record(layout, row).unwrap()
+    match decode_record(layout, encoded).unwrap().get("R.A") {
+      Some(Float(actual)) => {
+        assert_true(actual != 0.0)
+        if negative {
+          assert_true(actual < 0.0)
+        } else {
+          assert_true(actual > 0.0)
+        }
+        assert_true(actual.abs() < 1.0e-308)
+      }
+      _ => fail("Decimal 10^-309 must decode as a nonzero Float")
+    }
+  }
+}
+
+///|
+test "COMP-2 Decimal scales outside binary64 are refused, not written as 0 / Inf" {
+  let layout = compile_layout_with_float_mode(
+    parse_copybook("01 R.\n  05 A USAGE COMP-2.\n"),
+    FloatMode::Ieee754,
+  )
+  // 真超出 binary64 值域的两端（10^-2e9 与 10^309 以上）以前分别静默写成
+  // +0 / +Inf；同一个「非零值塌成 0 / ±Inf」判据现在也覆盖 `Decimal`，
+  // 因此这两端一律报错。零系数的极端 scale 不受影响（见下一条测试）。
   for
-    (scale, negative, expected) in [
-      (309, false, 0.0),
-      (2000000000, false, 0.0),
-      (309, true, -0.0),
-      (-309, false, 1.0 / 0.0),
-      (-2147483648, false, 1.0 / 0.0),
-      (-309, true, -1.0 / 0.0),
-      (-2147483648, true, -1.0 / 0.0),
+    (scale, negative) in [
+      (2000000000, false),
+      (2000000000, true),
+      (-309, false),
+      (-309, true),
+      (-2147483648, false),
+      (-2147483648, true),
     ] {
     let row : Map[String, CellValue] = Map([])
     row["R.A"] = Decimal(Decimal::from_parts(1L, scale, negative))
-    let encoded = encode_record(layout, row).unwrap()
-    match decode_record(layout, encoded).unwrap().get("R.A") {
-      Some(Float(actual)) =>
-        assert_eq(
-          actual.reinterpret_as_int64(),
-          expected.reinterpret_as_int64(),
-        )
-      Some(FloatRaw(actual, _)) =>
-        assert_eq(
-          actual.reinterpret_as_int64(),
-          expected.reinterpret_as_int64(),
-        )
-      _ => fail("extreme nonzero value must decode as Float")
+    match encode_record(layout, row) {
+      Err(_) => ()
+      Ok(_) =>
+        fail("Decimal 10^-\{scale} (negative=\{negative}) must be refused")
     }
   }
 }

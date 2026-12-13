@@ -95,6 +95,24 @@ fn field_accepts_nibbles(field : FieldLayout) -> Bool {
 }
 
 ///|
+/// 符号半字节是不是**负号**（IBM「Sign representation of zoned and
+/// packed-decimal data」：正号 A/C/E/F，负号 **B 与 D**）。
+///
+/// C2（第十四轮评审）：这个判据在 jsonl 里被写成了三份 `== 0xD` ——
+/// 无符号字段的守卫、`sn_negative`、没给值时的物化写回。于是 `sign: 11`
+/// 在这三处全都「既不是负号、也不越界」：
+///   - `{"R.B":0,"__nibbles":{"R.B":{"sign":11}}}` 在 `PIC 9(3)` 上 exit 0，
+///     写 `F0 F0 F0`（声明被静默丢弃）；
+///   - `{"__nibbles":{"R.N":{"sign":11}}}` 在 `PIC S9(3)` 上写 `F0 F0 C0`
+///     （B 掉成正号 C），同一个 `sign: 13` 却写 `F0 F0 D0`。
+/// 而本构建的 decode 自己把 B 算负号并写进 `sign`
+/// （`decode.mbt` 的 `0xB | 0xD => embedded_negative = true`），三处判据
+/// 必须与它同源。
+fn sign_nibble_is_negative(nib : Int32) -> Bool {
+  nib == 0xB || nib == 0xD
+}
+
+///|
 /// 从 JSONL 行解析出一个记录的值映射。
 ///
 /// 接受两种数值形态：
@@ -452,32 +470,66 @@ fn parse_jsonl_row_indexed(
                 match parse_decimal_text(r) {
                   Some(_) => r
                   None => {
-                    // **只有定点字段拒绝 38 位以上的字面量**（E3）：
-                    // COMP-1 / COMP-2 的值本来就是 double，长十进制字面量的
-                    // 正确语义是 round-to-nearest（`1e+300` 这类指数形态也
-                    // 一样）。对它们保留旧回落，不把 float 输入变成错误。
+                    // **只有走定点十进制编码的字段拒绝 38 位以上的字面量**
+                    // （E3；C3 把域收窄回它的本意）：
+                    //   - `Numeric` 类的 zoned / COMP-3 / COMP / COMP-5 走
+                    //     `as_decimal`，系数装不进 38 位就必须报错；
+                    //   - `Edited`（`encode_text` 展开模式串）同属定点显示，
+                    //     一并保护；
+                    //   - **字符类（X / A / N）不在域内**：它们的编码路径是
+                    //     `as_text` + `encode_text`，从不涉及 `Decimal`。
+                    //     「Decimal 装不下」这句话对 `PIC X(45)` 是假的，
+                    //     而 38 位对 45 字节的容量没有任何依据 —— 修复前
+                    //     `{"R.T":<41 位数字>}` 报错、`{"R.T":"<同一串>"}`
+                    //     通过，同一份值两个结论（C3，第十四轮评审）；
+                    //   - COMP-1 / COMP-2 的值本来就是 double，长十进制字面量
+                    //     的正确语义是 round-to-nearest（`1e+300` 这类指数
+                    //     形态也一样），保留旧回落，不把 float 输入变成错误。
                     let is_float = match field.pic.usage {
                       Comp1 => true
                       Comp2 => true
                       _ => false
                     }
-                    if !is_float {
+                    let is_fixed_decimal = match field.pic.category {
+                      Numeric => !is_float
+                      Edited => true
+                      _ => false
+                    }
+                    if is_fixed_decimal {
                       match decimal_literal_overflow_detail(r) {
                         Some(detail) => return Err(detail)
                         None => ()
                       }
                     }
-                    match expand_exponent_decimal(r) {
-                      // **展开后的串不再做 38 位判定**：指数形态 `1e+300`
-                      // 展开成 301 位是 float 字段的合法输入（`parse_double`
-                      // 读回同一个 double）；Decimal 字段若装不下，会在
-                      // encode 侧显式报 "cannot parse"，同样不经过 Double。
-                      Some(x) => x
-                      None =>
-                        match expand_exponent_decimal(format_json_number(d)) {
-                          Some(x) => x
-                          None => format_json_number(d)
-                        }
+                    // **超出 38 位但落在字符/浮点字段上：原文就是值**（C3）。
+                    //
+                    // `parse_decimal_text` 唯一的失败原因若是「位数超 38」，
+                    // 那对字符类字段毫无意义 —— 而落到下面的
+                    // `format_json_number(d)` 回落会把 41 位数字**静默舍入成
+                    // 17 位有效数字**（`12345678901234568` + 空格），与
+                    // `{"R.T":"<同一串>"}` 那条路径的逐字节原文再次分叉。
+                    // 浮点字段同理：`parse_double` 读同一个 double，经过
+                    // 十进制串不会更差。
+                    let is_plain_literal = match
+                      decimal_literal_digit_count(r) {
+                      Some(_) => true
+                      None => false
+                    }
+                    if is_plain_literal && !is_fixed_decimal {
+                      r
+                    } else {
+                      match expand_exponent_decimal(r) {
+                        // **展开后的串不再做 38 位判定**：指数形态 `1e+300`
+                        // 展开成 301 位是 float 字段的合法输入（`parse_double`
+                        // 读回同一个 double）；Decimal 字段若装不下，会在
+                        // encode 侧显式报 "cannot parse"，同样不经过 Double。
+                        Some(x) => x
+                        None =>
+                          match expand_exponent_decimal(format_json_number(d)) {
+                            Some(x) => x
+                            None => format_json_number(d)
+                          }
+                      }
                     }
                   }
                 }
@@ -602,8 +654,38 @@ fn parse_jsonl_row_indexed(
             // 旧实现把 `""` 交给 `parse_double`，异常被下面的
             // `catch { _ => 0.0 }` 兜成 0.0，于是与旁路字节解出的值比较时
             // 判成「用户把值编辑成了 0」，旁路当陈旧快照丢弃 → 整片 0x00。
+            // **「真的没值」与「非法单元格」必须分开**（C4，第十四轮评审）。
+            //
+            // 旧实现的 `_ => None` 把两者合成同一个 `None`：
+            //     {"R.F":true}                                  → exit 1（正确）
+            //     {"R.F":true,"__float_hex":{"R.F":"4180…01"}} → exit 0，写旁路字节，
+            //                                                    true 无声消失
+            // 同一条 `true`，只因为多了一个旁路键就变成「通过」。`__nibbles`
+            // 分支对同样的 `true` 保持不动、交给 encode 报错（`_ => ()`），
+            // 两条旁路键的口径必须一致。
+            //
+            // 三档语义：
+            //   - 缺键 / null / 空串 → `cell_absent`：本行没给值，旁路是唯一
+            //     的字节事实（`__float_hex` 的既有契约，见上面那段注释）；
+            //   - 文本 / Float → 有值，走「值感知」一致性判定；
+            //   - 其它（Bool，以及理论上可能出现的 Int / Decimal / Bytes）→
+            //     `cell_invalid`：**保留原单元格、不物化旁路**，让 encode 用
+            //     既有的 "expected a numeric value, got a non-numeric cell"
+            //     报错 —— 非法值不能因为旁边有一条字节声明就被放过。
+            let mut cell_absent = false
+            let mut cell_invalid = false
             let value_text : String? = match out.get(field.path) {
-              Some(Text(s)) => if s.length() == 0 { None } else { Some(s) }
+              None | Some(Null) => {
+                cell_absent = true
+                None
+              }
+              Some(Text(s)) =>
+                if s.length() == 0 {
+                  cell_absent = true
+                  None
+                } else {
+                  Some(s)
+                }
               Some(Float(f)) =>
                 Some(
                   if f.is_nan() {
@@ -616,9 +698,11 @@ fn parse_jsonl_row_indexed(
                     format_json_number(f)
                   },
                 )
-              // None 与 Null 同义：这一行没有给该字段任何值（Null 是 decode
-              // 对「视图解不出」的表示，浮点字段的旁路只在解出时才写出）。
-              _ => None
+              // 非法标量单元格：不是「这一行没有值」。
+              Some(_) => {
+                cell_invalid = true
+                None
+              }
             }
             // 非有限值先于 parse_double：`parse_double("NaN")` 抛异常，catch
             // 兜底给 0.0 会让 NaN 误判成「编辑成 0」而丢掉整条旁路。
@@ -699,7 +783,13 @@ fn parse_jsonl_row_indexed(
             // 「值一致保留旁路、值被编辑则编辑生效」的判定。
             let consistent = valid_float_text &&
               ((f.is_nan() && byte_value.is_nan()) || f == byte_value)
-            if value_text is None {
+            if cell_invalid {
+              // **非法单元格不物化旁路**（C4）：保留原单元格（Bool / Bytes…），
+              // 交给 `encode_float_bytes` 报既有的
+              // "expected a numeric value, got a non-numeric cell"。
+              // 旁路键在这里已经 `remove` 过，不会掉进末尾的键对账。
+              ()
+            } else if cell_absent {
               // **重定义视图的「没有值」不物化**（第十二轮评审 E2，与
               // `__nibbles` 的 null 守卫同一条规则）：视图的 null / 缺键 /
               // 空串在契约里都是「这一段我不写，字节由主视图决定」（API.md §6
@@ -810,24 +900,37 @@ fn parse_jsonl_row_indexed(
             // —— encode 的输出脱离 decode 可能的输出集合。sign=12 / 15
             // 保留：无符号 zoned 的 C 区号（P1-3：同一份数据按 S9 与 9 两种
             // copybook 解释）与未符号化的 F 都是 decode 的合法输出。
+            // **B 与 D 都是负号**（C2，第十四轮评审）：判据收在
+            // `sign_nibble_is_negative`，与 decode 的符号表同源。修复前这里
+            // 只认 0xD，`sign: 11` 于是既不触发拒收、也不参与符号判定，
+            // 无符号字段上 exit 0 写 `F0 F0 F0`（声明被静默丢弃）。
+            //
+            // 文案里的合法集合必须是 decode 真能产出的那些：无符号 zoned
+            // 的内嵌符号位收 A/C/E/F，packed 收 C/F，因此合法集合是
+            // 10/12/14/15 —— 旧文案的「12 (C) and 15 (F)」把 A 与 E 说成
+            // 非法（decode 对无符号 `PIC 9(3)` 喂 `F1 F2 A3` 就产出 `sign:10`）。
             match sn {
-              Some(0xD) =>
-                if !field.pic.signed {
+              Some(nib) =>
+                if sign_nibble_is_negative(nib) && !field.pic.signed {
                   return Err(
-                    "__nibbles['\{field.path}'].sign 13 (D, negative) applies only to signed fields: decode never writes a D sign nibble for PIC 9 / unsigned COMP-3 (legal signs there are 12 (C) and 15 (F))",
+                    "__nibbles['\{field.path}'].sign \{nib} (\{if nib == 0xB { "B" } else { "D" }}, negative) applies only to signed fields: decode never writes a negative sign nibble for PIC 9 / unsigned COMP-3 (legal signs there are 10 (A), 12 (C), 14 (E) and 15 (F))",
                   )
                 }
-              _ => ()
+              None => ()
             }
             match out.get(field.path) {
               Some(Text(s)) =>
                 match parse_decimal_with_scale(s, field.pic) {
                   Some(d) => {
-                    // **符号以符号半字节为准**：0xD 是字节层的负号事实。
-                    // 文本 "-0" 在系数为 0 时是唯一能把符号带进 JSON 的
-                    // 形态（CB-2）；只有它享受豁免。非零值仍由文本与
-                    // 半字节共同决定（文本写 `-123`，半字节写 D）。
-                    let sn_negative = sn == Some(0xD)
+                    // **符号以符号半字节为准**：0xB / 0xD 都是字节层的负号
+                    // 事实（C2：判据与无符号守卫、物化写回同源）。文本 "-0"
+                    // 在系数为 0 时是唯一能把符号带进 JSON 的形态（CB-2）；
+                    // 只有它享受豁免。非零值仍由文本与半字节共同决定
+                    // （文本写 `-123`，半字节写 D）。
+                    let sn_negative = match sn {
+                      Some(nib) => sign_nibble_is_negative(nib)
+                      None => false
+                    }
                     let zero = d.is_zero()
                     // 编辑检测：半字节说负、文本说正，两者矛盾 → 文本是
                     // 用户的编辑，旁路过时。零值上：文本 "0"（非 "-0"）
@@ -887,7 +990,13 @@ fn parse_jsonl_row_indexed(
                   out[field.path] = Decimal(Decimal::{
                     coefficient: 0L,
                     scale: field.pic.scale,
-                    negative: sn == Some(0xD),
+                    // **B 与 D 都是负号**（C2）：修复前这里只认 13，
+                    // `sign: 11` 被当成正号，encode 走默认分支写 0xC ——
+                    // 声明的 0xB 静默变成 C（`F0 F0 B0` → `F0 F0 C0`）。
+                    negative: match sn {
+                      Some(nib) => sign_nibble_is_negative(nib)
+                      None => false
+                    },
                     sign_nibble: sn,
                     pad_nibble: pn,
                     wide_digits: None,
