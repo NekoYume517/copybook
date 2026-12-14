@@ -178,8 +178,15 @@ fn numeric_text_json(pic : PicClause, s : String) -> Json {
   }
   // 「是不是浮点」与表格的 `cell_text` 同源判据（review16 D3）。
   if pic_is_binary_float(pic) {
-    // 浮点字段的值本来就是 double：与 decode 侧同一个格式化函数，
-    // 两次导出因此逐字节相同（含 `-0` 的符号位）。
+    // 浮点字段上用户给出的十进制原文若本身就是合法 JSON number（含指数），
+    // 必须原样保留全部有效位：先 parse_double 再 format 会把 56 位 HFP
+    // 可表达的 `8 + 2^-52` 缩成 `8`（review19）。
+    if json_number_literal(s, allow_exponent=true) {
+      // 保留用户/上游给出的 JSON number 原文（含指数形态）：第二次导出
+      // 与第一次逐字节相同，且不会把 56 位 HFP 可表达的值缩成 binary64
+      // 的最短文本（review19）。
+      return Json::number(0.0, repr=s)
+    }
     let d = try @string.parse_double(s) catch {
       _ => return Json::string(s)
     } noraise {
@@ -194,6 +201,67 @@ fn numeric_text_json(pic : PicClause, s : String) -> Json {
 }
 
 ///|
+/// HFP COMP-2 的 `Float` 值需要不需要附带 `__float_hex`？
+///
+/// HFP long 的尾数在首十六进制位 ≥ 2 时有 54..56 位精度，比 binary64 多
+/// 3 位。decode 对「低 3 位为 0、恰好能被 Double 表示」的值不产 FloatRaw，
+/// 但 render 写出的 Double 最短十进制只保证还原 Double：同一个十进制再按
+/// 56 位 HFP 精确舍入时可能落到相邻的 HFP 网格点（如 2^-253 →
+/// `0180000000000000` 的文本重编码变成 `...02`，review19）。
+/// 这里直接算出该值编码后的字节，并按 render 将要写出的文本走一遍精确
+/// 舍入；不一致时返回原字节以挂 `__float_hex`。
+fn hfp_comp2_render_hex(d : Double, layout : RecordLayout) -> Bytes? {
+  if layout.float_mode != Hfp || !(d == d) {
+    return None
+  }
+  if d == 1.0 / 0.0 || d == -1.0 / 0.0 || d == 0.0 {
+    return None
+  }
+  let actual = match hfp_encode_long(d, 0) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  // 首十六进制位为 1 时 HFP 的精度就是 53 位（与 Double 相同），无需旁路。
+  if actual.length() < 2 || ((actual[1] >> 4) & 0xF) <= 1 {
+    return None
+  }
+  let text = format_json_number(d)
+  let parts = match parse_float_decimal_parts(text) {
+    Some(p) => p
+    None => return Some(int_array_to_bytes(actual))
+  }
+  let again = match
+    encode_decimal_float_exact(0, parts.0, parts.1, parts.2, true, Hfp) {
+    Ok(b) => b
+    Err(_) => return Some(int_array_to_bytes(actual))
+  }
+  if actual.length() != again.length() {
+    return Some(int_array_to_bytes(actual))
+  }
+  let mut same = true
+  for i, b in actual {
+    if again[i] != b {
+      same = false
+      break
+    }
+  }
+  if same {
+    None
+  } else {
+    Some(int_array_to_bytes(actual))
+  }
+}
+
+///|
+fn int_array_to_bytes(xs : Array[Int32]) -> Bytes {
+  let out : Array[Byte] = []
+  for x in xs {
+    out.push(x.to_byte())
+  }
+  Bytes::from_array(out)
+}
+
+///|
 /// `s` 是不是一个**合法 JSON number 字面量**（RFC 8259 的定点形态：可选
 /// `-`、无前导零、可选小数部分；不含指数 —— 指数由 `parse_jsonl_row` 展开
 /// 成定点串，不会出现在这里）。
@@ -201,7 +269,7 @@ fn numeric_text_json(pic : PicClause, s : String) -> Json {
 /// 只服务 `numeric_text_json` 的 `repr` 直写：`Json::number(repr=…)` 会把
 /// 这段文本原样拼进 JSON，任何偏差（`+1`、`007`、`.5`、空串）都会产出一行
 /// 解析不回来的 JSON。
-fn json_number_literal(s : String) -> Bool {
+fn json_number_literal(s : String, allow_exponent~ : Bool = false) -> Bool {
   let n = s.length()
   if n == 0 {
     return false
@@ -224,18 +292,30 @@ fn json_number_literal(s : String) -> Bool {
   if i - int_start > 1 && s[int_start] == '0' {
     return false
   }
-  if i == n {
-    return true
-  }
-  if s[i] != '.' {
-    return false
-  }
-  i = i + 1
-  let frac_start = i
-  while i < n && s[i] >= '0' && s[i] <= '9' {
+  if i < n && s[i] == '.' {
     i = i + 1
+    let frac_start = i
+    while i < n && s[i] >= '0' && s[i] <= '9' {
+      i = i + 1
+    }
+    if i == frac_start {
+      return false
+    }
   }
-  i > frac_start && i == n
+  if allow_exponent && i < n && (s[i] == 'e' || s[i] == 'E') {
+    i = i + 1
+    if i < n && (s[i] == '+' || s[i] == '-') {
+      i = i + 1
+    }
+    let exp_start = i
+    while i < n && s[i] >= '0' && s[i] <= '9' {
+      i = i + 1
+    }
+    if i == exp_start {
+      return false
+    }
+  }
+  i == n
 }
 
 ///|
@@ -621,22 +701,46 @@ pub fn render_jsonl(
       }
       match v {
         Decimal(d) =>
-          match (d.sign_nibble, d.pad_nibble) {
-            (None, None) => ()
-            (sn, pn) => {
-              let entry : Map[String, Json] = Map([])
-              match sn {
-                Some(n) => entry["sign"] = Json::number(n.to_double())
-                None => ()
+          // 只有接受半字节的字段（zoned / COMP-3）才能写 __nibbles；否则
+          // render 产出的 JSONL 会被同一库的 parse_jsonl_row 拒绝（review19）。
+          if field_accepts_nibbles(f) {
+            match (d.sign_nibble, d.pad_nibble) {
+              (None, None) => ()
+              (sn, pn) => {
+                let entry : Map[String, Json] = Map([])
+                match sn {
+                  Some(n) => entry["sign"] = Json::number(n.to_double())
+                  None => ()
+                }
+                match pn {
+                  Some(n) => entry["pad"] = Json::number(n.to_double())
+                  None => ()
+                }
+                nib[key] = Json::object(entry)
               }
-              match pn {
-                Some(n) => entry["pad"] = Json::number(n.to_double())
-                None => ()
-              }
-              nib[key] = Json::object(entry)
             }
           }
-        FloatRaw(_, raw) => floats[key] = Json::string(bytes_to_hex_lower(raw))
+        FloatRaw(_, raw) => {
+          let is_float = match f.pic.usage {
+            Comp1 | Comp2 => true
+            _ => false
+          }
+          if is_float {
+            floats[key] = Json::string(bytes_to_hex_lower(raw))
+          }
+        }
+        Float(fv) => {
+          let is_comp2 = match f.pic.usage {
+            Comp2 => true
+            _ => false
+          }
+          if is_comp2 && actual_layout.float_mode == Hfp {
+            match hfp_comp2_render_hex(fv, actual_layout) {
+              Some(raw) => floats[key] = Json::string(bytes_to_hex_lower(raw))
+              None => ()
+            }
+          }
+        }
         _ => ()
       }
     }

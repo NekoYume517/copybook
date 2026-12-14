@@ -90,9 +90,9 @@ test "CB-19-3: PIC 模式串里的控制字符被转义" {
 ///|
 /// 对照：可打印字符照旧原样回显（不能把中文/标点写成转义）。
 test "CB-19-3: 可打印字符的既有回显不变" {
-  let msg = san_err("01 R.\n    05 A PIC X(2).\n    05 , PIC X(2).\n")
+  let msg = san_err("01 R.\n    05 A PIC X(2).\n    05 @ PIC X(2).\n")
   assert_true(msg != "ok")
-  assert_true(msg.contains("','"))
+  assert_true(msg.contains("'@'"))
 }
 
 ///|

@@ -27,12 +27,21 @@ test "float hex correction remains available for valid numeric text" {
     Err(e) => fail("valid stale-wire correction regressed: \{e.to_display()}")
   }
   let matching = parse_jsonl_row(
-    layout, "{\"R.F\":0,\"__float_hex\":{\"R.F\":\"80000000\"}}",
+    layout, "{\"R.F\":-0,\"__float_hex\":{\"R.F\":\"80000000\"}}",
   ).unwrap()
   match encode_record(layout, matching) {
     Ok(bytes) =>
       assert_eq(bytes.to_array(), [b'\x80', b'\x00', b'\x00', b'\x00'])
     Err(e) =>
       fail("matching negative-zero wire bytes regressed: \{e.to_display()}")
+  }
+  // 文本显式写 +0 时，-0 的旁路是「被编辑的旧值」：编辑必须生效（review19）
+  let edited = parse_jsonl_row(
+    layout, "{\"R.F\":0,\"__float_hex\":{\"R.F\":\"80000000\"}}",
+  ).unwrap()
+  match encode_record(layout, edited) {
+    Ok(bytes) =>
+      assert_eq(bytes.to_array(), [b'\x00', b'\x00', b'\x00', b'\x00'])
+    Err(e) => fail("signed-zero edit regressed: \{e.to_display()}")
   }
 }

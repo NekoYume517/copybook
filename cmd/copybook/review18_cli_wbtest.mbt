@@ -16,6 +16,11 @@ test "review18 F3: verify conclusion reports the mixed ODO cover span" {
     verify_conclusion(4, 4, 4, 2),
     "verify: 2 record(s) OK, byte-identical roundtrip",
   )
+  // 最大长度恰好等于 rec_len、但存在更短记录：仍属部分覆盖
+  let edge = verify_conclusion(2, 8, 8, 2)
+  assert_false(edge.contains("byte-identical roundtrip"))
+  assert_true(edge.contains("first 2 to 8"))
+  assert_true(edge.contains("trailing 0 to 6"))
 }
 
 ///|

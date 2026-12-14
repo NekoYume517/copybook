@@ -549,6 +549,13 @@ Decimal / 十进制文本不再经 `Double` 中转，直接从精确十进制有
 `8.00000000000000011102230246251565404237` 的 HFP long → `4180000000000001`。
 锁：`src/review18_codec_jsonl_test.mbt`。
 
+**第十九轮补充**：HFP COMP-2 的 JSONL 往返必须保字节，即使值可精确表示为
+`Double`——`render_jsonl` 在「最短十进制重算 56 位 HFP 会变字节」时条件性写
+`__float_hex`（`01 80 00 00 00 00 00 00` 往返恒等）；精确十进制文本经
+parse→render 保留原文（不缩成 binary64 最短表示）；`__float_hex` 的值感知比较零的
+符号位；新建 `"NaN"` 使用 canonical quiet NaN；无符号 COMP-3 的负零归一为正零。
+锁：`src/review19_test.mbt`、`src/jsonl_float_invalid_bypass_test.mbt`。
+
 ### P-23 手建 `FieldSpec` 的组级继承只补 `is_synced`，不补 `group_usage`
 
 **陈述**：`compile_layout` 从顶层向下把 `is_synced` 的 OR 传给子项（对 parse 产物

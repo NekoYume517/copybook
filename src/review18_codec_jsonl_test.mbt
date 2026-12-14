@@ -128,6 +128,8 @@ test "review18 F2: JSONL error messages escape control characters from input" {
     Err(e) => e.to_display()
     Ok(_) => fail("unknown key must be rejected")
   }
+  // 转义不能丢掉第一个控制字符之前的原文前缀（review19 自审）
+  assert_true(err.contains("bad\\x1b"))
   assert_true(err.contains("\\x1b"))
   assert_true(err.contains("\\x0a"))
   assert_false(err.contains("\u{001b}"))

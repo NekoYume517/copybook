@@ -516,7 +516,14 @@ fn jsonl_cell_from_json(
         } else if s == "-Infinity" {
           Ok(Float(-1.0 / 0.0))
         } else if s == "NaN" {
-          Ok(Float(0.0 / 0.0))
+          // 固定 canonical quiet NaN：native 的 0.0/0.0 会带符号位，
+          // js 不带，同一 JSONL 跨后端字节不同（review19）。COMP-1 用
+          // binary32 canonical，COMP-2 用 binary64 canonical。
+          let d : Double = match field.pic.usage {
+            Comp1 => Float::reinterpret_from_int(0x7FC00000).to_double()
+            _ => 0x7FF8000000000000UL.to_int64().reinterpret_as_double()
+          }
+          Ok(Float(d))
         } else {
           Ok(Text(s))
         }
@@ -588,7 +595,12 @@ fn jsonl_cell_from_json(
                 Some(_) => true
                 None => false
               }
-              if is_plain_literal && !is_fixed_decimal {
+              if is_float && json_number_literal(r, allow_exponent=true) {
+                // 浮点字段保留 JSON number 原文（指数也要保留）：目标精度可能
+                // 高于 binary64（HFP COMP-2），展开成定点虽精确但 render
+                // 第二次导出的形态会与第一次不同（review19）。
+                r
+              } else if is_plain_literal && !is_fixed_decimal {
                 r
               } else {
                 match expand_exponent_decimal(r) {
@@ -985,7 +997,7 @@ fn parse_jsonl_row_indexed(
                           None => v.to_string()
                         }
                         Err(
-                          "__nibbles['\{k}'].\{key} must be an integer in 0..=15, got \{shown}",
+                          "__nibbles['\{escape_control_string_for_message(k)}'].\{key} must be an integer in 0..=15, got \{escape_control_string_for_message(shown)}",
                         )
                       } else if key == "sign" &&
                         v.to_int64() != 10L &&
@@ -1010,7 +1022,7 @@ fn parse_jsonl_row_indexed(
                           None => v.to_string()
                         }
                         Err(
-                          "__nibbles['\{k}'].sign must be one of 10 (A), 11 (B), 12 (C), 13 (D), 14 (E), 15 (F); positives are A/C/E/F, negatives are B/D; got \{shown}",
+                          "__nibbles['\{escape_control_string_for_message(k)}'].sign must be one of 10 (A), 11 (B), 12 (C), 13 (D), 14 (E), 15 (F); positives are A/C/E/F, negatives are B/D; got \{escape_control_string_for_message(shown)}",
                         )
                       } else {
                         Ok(Some(v.to_int()))
@@ -1018,7 +1030,7 @@ fn parse_jsonl_row_indexed(
                     Some(Json::Null) | None => Ok(None)
                     Some(other) =>
                       Err(
-                        "__nibbles['\{k}'].\{key} must be a number, got \{json_kind_name(other)}",
+                        "__nibbles['\{escape_control_string_for_message(k)}'].\{key} must be a number, got \{json_kind_name(other)}",
                       )
                   }
                 }
@@ -1034,7 +1046,7 @@ fn parse_jsonl_row_indexed(
               }
               other =>
                 return Err(
-                  "__nibbles['\{k}'] must be an object of {sign?, pad?}, got \{json_kind_name(other)}",
+                  "__nibbles['\{escape_control_string_for_message(k)}'] must be an object of {sign?, pad?}, got \{json_kind_name(other)}",
                 )
             }
           }
@@ -1118,7 +1130,10 @@ fn parse_jsonl_row_indexed(
                       "__float_hex['\{escape_control_string_for_message(k)}'] is not valid hex (odd length or non-hex character): '\{escape_control_string_for_message(h)}'",
                     )
                 }
-              _ => return Err("__float_hex['\{k}'] must be a hex string")
+              _ =>
+                return Err(
+                  "__float_hex['\{escape_control_string_for_message(k)}'] must be a hex string",
+                )
             }
           }
         Some(other) =>
@@ -1326,7 +1341,17 @@ fn parse_jsonl_row_indexed(
             // `__tail_hex` / `__filler_hex` 无条件还原同一规则。有值时才走
             // 「值一致保留旁路、值被编辑则编辑生效」的判定。
             let consistent = valid_float_text &&
-              ((f.is_nan() && byte_value.is_nan()) || f == byte_value)
+              (if f.is_nan() && byte_value.is_nan() {
+                true
+              } else if f == 0.0 && byte_value == 0.0 {
+                // +0 与 -0 数值相等但字节身份不同：文本显式改符号时必须
+                // 让编辑生效，否则旁路把用户的 -0 → 0（或反向）静默盖回去
+                // （review19）。
+                (f.reinterpret_as_int64() < 0L) ==
+                (byte_value.reinterpret_as_int64() < 0L)
+              } else {
+                f == byte_value
+              })
             if cell_invalid {
               // **非法单元格不物化旁路**（C4）：保留原单元格（Bool / Bytes…），
               // 交给 `encode_float_bytes` 报既有的
@@ -1567,7 +1592,9 @@ fn parse_jsonl_row_indexed(
       //     同时出现时路径优先）→ 合法冗余，沿用字段值同键双写的宽容。
       let nib_known = fn(k : String) -> Bool {
         for f in jsonl_expanded_fields(layout) {
-          if (f.path == k || f.name == k) && field_accepts_nibbles(f) {
+          let name_ok = f.name == k &&
+            only_first_indices(split_index_suffix(f.path).1)
+          if (f.path == k || name_ok) && field_accepts_nibbles(f) {
             return true
           }
         }
@@ -1580,7 +1607,9 @@ fn parse_jsonl_row_indexed(
             Comp2 => true
             _ => false
           }
-          if (f.path == k || f.name == k) && is_float {
+          let name_ok = f.name == k &&
+            only_first_indices(split_index_suffix(f.path).1)
+          if (f.path == k || name_ok) && is_float {
             return true
           }
         }

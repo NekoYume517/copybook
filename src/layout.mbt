@@ -843,51 +843,24 @@ fn check_redefine_parentage(
 ) -> Unit raise ParseError {
   let lower_count : Map[String, Int32] = Map([])
   let raw_count : Map[String, Int32] = Map([])
-  let level_count : Map[String, Int32] = Map([])
-  let raw_level_count : Map[String, Int32] = Map([])
   for other in siblings {
     let low = other.name.to_lower()
     lower_count[low] = lower_count.get(low).unwrap_or(0) + 1
     raw_count[other.name] = raw_count.get(other.name).unwrap_or(0) + 1
-    // 层号也进 key：IBM 要求 REDEFINES 的 target 与自己**同层同父**。
-    // 旧实现只数同名兄弟，`10 H` 下的 `08 Y REDEFINES H` 也会被接受
-    // （review18 L4）。
-    let lk = low + "|" + other.level.to_string()
-    level_count[lk] = level_count.get(lk).unwrap_or(0) + 1
-    let rk = other.name + "|" + other.level.to_string()
-    raw_level_count[rk] = raw_level_count.get(rk).unwrap_or(0) + 1
   }
   for spec in siblings {
     match spec.redefines {
       Some(target_name) => {
         let want = target_name.to_lower()
-        let want_level = spec.level
-        let hits = level_count
-          .get(want + "|" + want_level.to_string())
-          .unwrap_or(0)
+        let hits = lower_count.get(want).unwrap_or(0)
         // 原实现用 `other.name != spec.name` 排掉「本项自己」（以及任何
-        // 原始名完全相同的兄弟），这里减掉同样的量（限定在同一层）。
+        // 原始名完全相同的兄弟），这里减掉同样的量。
         let self_and_twins = if spec.name.to_lower() == want {
-          raw_level_count
-          .get(spec.name + "|" + want_level.to_string())
-          .unwrap_or(0)
+          raw_count.get(spec.name).unwrap_or(0)
         } else {
           0
         }
         if hits - self_and_twins <= 0 {
-          // 区分「同父同名但层号不同」与「根本没有同名兄弟」，诊断指向
-          // 真实原因而不是笼统的 not a sibling。
-          let self_raw = if spec.name.to_lower() == want {
-            raw_count.get(spec.name).unwrap_or(0)
-          } else {
-            0
-          }
-          let other_level_hits = lower_count.get(want).unwrap_or(0) - self_raw
-          if other_level_hits > 0 {
-            raise InvalidLayout(
-              "'\{spec.name}' (level \{spec.level}) REDEFINES '\{target_name}', but the sibling named '\{target_name}' has a different level number (line \{spec.line}): COBOL requires the redefined item to have the same level number, same parent",
-            )
-          }
           raise InvalidLayout(
             "'\{spec.name}' REDEFINES '\{target_name}', but '\{target_name}' is not a sibling under the same parent item (line \{spec.line}): COBOL requires the redefined item to be in the same group (same level, same parent); cross-01 and cross-group REDEFINES are invalid",
           )
@@ -962,6 +935,11 @@ priv struct Builder {
   /// 新存储，但视图可以占用更多字节）。`cursor` 管字段起点，`max_end` 管记录
   /// 终点，两者分开之后 D3（视图后字段被推后）才根治。
   mut max_end : Int64
+  /// 已物化的基本项条目总数（含 FILLER、已按实际 OCCURS 展开）——第十八轮
+  /// 补的预算只看叶子，FILLER 叶子绕过并在循环里物化；这里在每次摊平前累计。
+  mut flattened : Int64
+  /// 表项（声明了 OCCURS / ODO 的项）的绝对存储区间（小写路径 → [起, 止)）。
+  table_spans : Map[String, (Int32, Int32)]
 }
 
 ///|
@@ -1401,6 +1379,15 @@ fn compile_field(
         // 即将物化，预算按 occurs 全额计。
         check_expansion_budget(b, occurs.to_int64(), "field '\{spec.name}'")
       }
+      // 全量预算（含 FILLER）：旧检查只看 b.leaves，FILLER 不进 leaves，
+      // 多个 `FILLER ... OCCURS 2000000` 会在循环里物化数千万条后才由末尾
+      // 汇总拒绝（review19）。这里在物化前按实际将产生的条目累计。
+      let predicted = b.flattened + occurs.to_int64()
+      if predicted > OCCURS_EXPANSION_LIMIT {
+        raise InvalidLayout(
+          "field '\{spec.name}': OCCURS would flatten to at least \{predicted} field entries (including FILLER), exceeding the flattening limit \{OCCURS_EXPANSION_LIMIT}; reduce OCCURS counts or field sizes",
+        )
+      }
       let fl = FieldLayout::{
         name: spec.name,
         path,
@@ -1441,6 +1428,13 @@ fn compile_field(
         }
         b.all.push(fl)
       }
+      b.flattened = predicted
+      if spec.has_occurs || is_odo {
+        b.table_spans[path.to_lower()] = (
+          field_base,
+          checked_offset(field_base, total, "table span of '\{spec.name}'"),
+        )
+      }
       if !is_filler {
         b.by_name[path.to_lower()] = field_base
         b.by_span[path.to_lower()] = total
@@ -1471,6 +1465,7 @@ fn compile_field(
       // decode/render/encode 拿到的键名自动一致。
       let leaf_mark = b.leaves.length()
       let all_mark = b.all.length()
+      let flat_mark = b.flattened
       // 递归期间新增的 REDEFINES 豁免区间（2026-11-17-b 审计）：豁免是在
       // `compile_field` 处理 REDEFINES 时按**当前元素**的绝对偏移登记的，
       // 而组级 OCCURS 的摊平发生在递归之后 —— 不把这份区间一起按元素复制，
@@ -1585,6 +1580,16 @@ fn compile_field(
           "group '\{spec.name}'",
         )
       }
+      // 全量预算（含 FILLER、按实际 occurs 计）：递归已为单份 occurrence
+      // 累计了基本项条目数，这里按实际份数放大并在任何组展开之前核验。
+      let single_flat = b.flattened - flat_mark
+      let predicted = flat_mark + single_flat * occurs.to_int64()
+      if predicted > OCCURS_EXPANSION_LIMIT {
+        raise InvalidLayout(
+          "group '\{spec.name}': OCCURS would flatten to at least \{predicted} field entries (including FILLER), exceeding the flattening limit \{OCCURS_EXPANSION_LIMIT}; reduce OCCURS counts or field sizes",
+        )
+      }
+      b.flattened = predicted
       if expand_slots {
         let mut i = leaf_mark
         while i < b.leaves.length() {
@@ -1669,6 +1674,12 @@ fn compile_field(
         is_group: true,
       }
       b.all.push(fl)
+      if spec.has_occurs || is_odo {
+        b.table_spans[path.to_lower()] = (
+          field_base,
+          checked_offset(field_base, total, "table span of '\{spec.name}'"),
+        )
+      }
       b.by_name[path.to_lower()] = field_base
       b.by_span[path.to_lower()] = total
       b.cursor = checked_offset(field_base, total, "group '\{spec.name}' span")
@@ -1784,51 +1795,6 @@ pub fn compile_layout_with_counts(
 }
 
 ///|
-/// 把 Int64 乘法饱和到 `limit + 1`：预算检查只需要知道「是否超限」。
-fn sat_mul_budget(a : Int64, b : Int64) -> Int64 {
-  if a == 0L || b == 0L {
-    return 0L
-  }
-  if a > OCCURS_EXPANSION_LIMIT / b {
-    OCCURS_EXPANSION_LIMIT + 1L
-  } else {
-    a * b
-  }
-}
-
-///|
-/// 递归统计展开后的基本项出现次数（含 FILLER），饱和于超限值。
-///
-/// `OCCURS_EXPANSION_LIMIT` 原先只按 `b.leaves`（可解码叶子）计，组内只有
-/// FILLER 时 `src_count == 0` 让预算被绕过（review18 L3）：
-/// `05 G OCCURS 2000001 TIMES. 10 FILLER PIC S9(4) COMP SYNC.` 编译成功，
-/// 随后 `sync_summary` 按 occurrence 物化 200 万份。这里把 FILLER 也按其
-/// 祖先组 OCCURS 的倍数计入同一预算。
-fn count_flattened_elementary(specs : Array[FieldSpec], mult : Int64) -> Int64 {
-  let mut total = 0L
-  for s in specs {
-    let occ = if s.occurs <= 0 { 1L } else { s.occurs.to_int64() }
-    let here = sat_mul_budget(mult, occ)
-    if total > OCCURS_EXPANSION_LIMIT {
-      return OCCURS_EXPANSION_LIMIT + 1L
-    }
-    if s.children.length() == 0 {
-      total = total + here
-      if total > OCCURS_EXPANSION_LIMIT {
-        return OCCURS_EXPANSION_LIMIT + 1L
-      }
-    } else {
-      let sub = count_flattened_elementary(s.children, here)
-      total = total + sub
-      if total > OCCURS_EXPANSION_LIMIT {
-        return OCCURS_EXPANSION_LIMIT + 1L
-      }
-    }
-  }
-  total
-}
-
-///|
 /// 将手建 `FieldSpec` 树的组级 `SYNC` 向下补齐（review17 L1）。
 ///
 /// parser 的 `build_children` 已把组级 `SYNC` 用 OR 下传到每个子项
@@ -1888,6 +1854,20 @@ pub fn compile_layout_with_counts_mode(
   // 长度/重叠约束要等偏移算完才判。两者都报 InvalidLayout，与既有的
   // 「REDEFINES target not found」同一错误类，CLI 文案一致。
   check_redefine_parentage(specs)
+  // 同名 level-01 记录会让隐式重定义的视图身份失效（按名字判视图 vs 按位置），
+  // 并由默认值覆盖主视图的值；数据名在唯一父项下必须唯一（review19）。
+  let seen_01 : Map[String, Bool] = Map([])
+  for s in specs {
+    if s.level == 1 {
+      let k = s.name.to_lower()
+      if seen_01.contains(k) {
+        raise InvalidLayout(
+          "duplicate level-01 data name '\{s.name}' (line \{s.line}): two level-01 records must have distinct names; a same-named second record is neither a qualified field nor an implicit-redefinition view",
+        )
+      }
+      seen_01[k] = true
+    }
+  }
   let b = Builder::{
     cursor: 0,
     leaves: [],
@@ -1898,6 +1878,8 @@ pub fn compile_layout_with_counts_mode(
     counts,
     specs,
     max_end: 0L,
+    flattened: 0L,
+    table_spans: Map([]),
   }
   let mut record_name = ""
   // **记录长度只由「主项」决定，77 不参与**（2026-12-10 评审）。
@@ -1984,15 +1966,6 @@ pub fn compile_layout_with_counts_mode(
       record_len_primary = end
     }
   }
-  // review18 L3：摊平预算必须把 FILLER 也计进去（含其祖先组 OCCURS 倍数）。
-  // 放在逐字段/逐组检查之后：既有的叶子/组超限诊断（带 field/group 名与
-  // 精确条数）先触发，这里只兜住 FILLER-only 组绕过叶子预算的形态。
-  let flattened_total = count_flattened_elementary(specs, 1L)
-  if flattened_total > OCCURS_EXPANSION_LIMIT {
-    raise InvalidLayout(
-      "copybook: OCCURS would flatten to at least \{flattened_total} field entries (including FILLER), exceeding the flattening limit \{OCCURS_EXPANSION_LIMIT}; reduce OCCURS counts or field sizes",
-    )
-  }
   let record_len = if saw_primary { record_len_primary } else { record_len_77 }
   // 没有主项（全 77 copybook）时，报告名取第一个 77 的名字。
   if record_name == "" {
@@ -2025,6 +1998,12 @@ pub fn compile_layout_with_counts_mode(
   // 叶子路径必须唯一（CB-20）：重复 path 会让 decode/encode 在数据面上
   // 无法区分两个字段（map 键撞车），是静默丢数据的前置条件。
   check_unique_leaf_paths(sorted_leaves)
+  check_odo_object_outside_table(
+    specs,
+    sorted_leaves,
+    sorted_all,
+    b.table_spans,
+  )
   // REDEFINES 视图不得吞掉其他字段的字节（CB-B10）：需要真实偏移，
   // 只能在布局算完之后判。放在路径唯一性之后，报错顺序更贴近根因。
   check_redefine_overlap(sorted_leaves, b.exempt_spans)
@@ -2036,6 +2015,77 @@ pub fn compile_layout_with_counts_mode(
     float_mode,
     source_specs: specs,
     index: build_layout_index(sorted_leaves, sorted_all),
+  }
+}
+
+///|
+fn collect_odo_spec_pairs(
+  specs : Array[FieldSpec],
+  prefix : String,
+  out : Array[(String, String)],
+) -> Unit {
+  for s in specs {
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    match s.occurs_depending_on {
+      Some(dep) => out.push((path, dep))
+      None => ()
+    }
+    collect_odo_spec_pairs(s.children, path, out)
+  }
+}
+
+///|
+/// IBM《OCCURS DEPENDING ON clause》：对象不得占据表的任何存储位置
+/// （从第一个 occurrence 的首字节到最后一个 occurrence 的末字节）。
+///
+/// 解析期的层次检查只覆盖「目标是表的祖先/后辈」；多个 01 共享记录起点时
+/// 目标可以通过隐式重定义落在表的区间里（review19），必须在带偏移的布局
+/// 上再按区间判一次。
+fn check_odo_object_outside_table(
+  specs : Array[FieldSpec],
+  fields : Array[FieldLayout],
+  all_fields : Array[FieldLayout],
+  table_spans : Map[String, (Int32, Int32)],
+) -> Unit raise ParseError {
+  let pairs : Array[(String, String)] = []
+  collect_odo_spec_pairs(specs, "", pairs)
+  for pair in pairs {
+    let (table_path, dep) = pair
+    match table_spans.get(table_path.to_lower()) {
+      Some(span) => {
+        let (ts, te) = span
+        if te > ts {
+          let mut t_off = -1
+          let mut t_len = 0
+          let want = dep.to_lower()
+          for f in fields {
+            if f.path.to_lower() == want {
+              t_off = f.offset
+              t_len = f.byte_length
+              break
+            }
+          }
+          if t_off < 0 {
+            for f in all_fields {
+              if f.path.to_lower() == want && !f.is_group {
+                t_off = f.offset
+                t_len = f.total_length
+                break
+              }
+            }
+          }
+          if t_off >= 0 {
+            let t_end = t_off.to_int64() + t_len.to_int64()
+            if t_off.to_int64() < te.to_int64() && t_end > ts.to_int64() {
+              raise InvalidLayout(
+                "OCCURS DEPENDING ON object '\{dep}' occupies storage [\{t_off}, \{t_end}) within table '\{table_path}' range [\{ts}, \{te}): IBM requires the object to be outside the table's storage range",
+              )
+            }
+          }
+        }
+      }
+      None => ()
+    }
   }
 }
 

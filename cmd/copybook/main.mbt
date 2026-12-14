@@ -1437,14 +1437,12 @@ fn verify_conclusion(
   rec_len : Int32,
   checked : Int32,
 ) -> String {
-  if rec_len > max_layout_len {
-    if min_layout_len == max_layout_len {
-      "verify: \{checked} record(s) OK, first \{min_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
-    } else {
-      "verify: \{checked} record(s) OK, first \{min_layout_len} to \{max_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - max_layout_len} to \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
-    }
-  } else {
+  if min_layout_len == rec_len {
     "verify: \{checked} record(s) OK, byte-identical roundtrip"
+  } else if min_layout_len == max_layout_len {
+    "verify: \{checked} record(s) OK, first \{min_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
+  } else {
+    "verify: \{checked} record(s) OK, first \{min_layout_len} to \{max_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - max_layout_len} to \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
   }
 }
 

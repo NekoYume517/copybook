@@ -1196,6 +1196,29 @@ fn is_numeric_category(c : PicCategory) -> Bool {
 /// `PicClause` 是公开可手建的（`manual_pic_layout_overflow_test` 锁着
 /// 「位数极大时宽度公式仍用 Int64 算，不回绕」），所以这条只作用于 parser
 /// 自己产出的 spec，不放进 `pic_byte_length`。
+
+///|
+/// numeric-edited 项的 digit-position 数（IBM「Symbols used in the PICTURE
+/// clause」：digit position 是 9 / Z / * / P；`0` 是 zero insertion character，
+/// **不计**）。不能用 `storage_digits`：它把 `0` 也算进去、把 `P` 排除
+/// （review19）。
+fn edited_digit_position_count(
+  text : String,
+  line : Int32,
+  column : Int32,
+) -> Int32 {
+  let chars = expand_pic(text, line, column) catch { _ => text.to_array() }
+  let mut n = 0
+  for c in chars {
+    match c {
+      '9' | 'Z' | '*' | 'P' => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+///|
 fn check_pic_digit_limit(
   pic : PicClause,
   line : Int32,
@@ -1205,14 +1228,15 @@ fn check_pic_digit_limit(
   // IBM「Numeric-edited items」规定 digit positions 最多 18（ARITH(COMPAT)）
   // / 31（ARITH(EXTEND)）。本实现整体按 ARITH(EXTEND) 口径，故取 31。
   // 旧实现对 Edited 直接 return，`PIC 9(40).99`（42 位）被静默接受。
-  // Edited 的 digit positions = storage_digits（9/Z/*/0 的个数，V/P/插入符不占）。
+  // review19：0 是插入字符、P 计 digit position，不能沿用 storage_digits。
   match pic.category {
     Edited => {
-      if pic.storage_digits > 31 {
+      let digit_positions = edited_digit_position_count(pic.pic_text, line, col)
+      if digit_positions > 31 {
         raise SyntaxError(
           line,
           col,
-          "PIC '\{pic.pic_text}' 有 \{pic.storage_digits} 位数字位，超过 numeric-edited 的上限 31 位（ARITH(EXTEND)）",
+          "PIC '\{pic.pic_text}' 有 \{digit_positions} 位数字位，超过 numeric-edited 的上限 31 位（ARITH(EXTEND)）；注意 0 是插入字符、P 计入 digit position",
         )
       }
       return

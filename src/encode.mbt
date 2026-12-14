@@ -997,7 +997,20 @@ fn encode_field(
               InvalidNumeric(offset, "negative value in unsigned COMP-3 field"),
             )
           }
-          encode_packed(w, offset, pic, d)
+          if d.negative && !pic.signed {
+            // -0 在无符号 packed 字段里没有合法符号半字节：decode 对 0x0D
+            // 直接报错（unsigned packed decimal has negative sign）。与 zoned
+            // 分支同样归为正零，避免 encode 写出自己读不回的 00 0D / 00 0B
+            // （review19）。
+            encode_packed(
+              w,
+              offset,
+              pic,
+              Decimal::from_parts(0L, d.scale, false),
+            )
+          } else {
+            encode_packed(w, offset, pic, d)
+          }
         }
         Comp => {
           let d = match as_decimal(v, offset, pic.scale) {

@@ -35,7 +35,7 @@ test "duplicate 01 record names with a same-named leaf are rejected (CB-20)" {
     "01 R.\n  05 A PIC X(1).\n01 R.\n  05 A PIC X(1).\n",
   )
   assert_true(msg.contains("duplicate"))
-  assert_true(msg.contains("R.A"))
+  assert_true(msg.contains("level-01"))
 }
 
 ///|

@@ -410,7 +410,7 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 浮点文本 | 只认十进制字面量（可选符号/指数/行首小数点）或 `Infinity` / `-Infinity` / `NaN`；`1_000` / `inf` / `nan` 拒绝 | `@string.parse_double` 的主机扩展拼写被接受，IEEE 静默写 Inf/NaN |
 | JSONL 字符串非有限值 | 仅 COMP-1/COMP-2 字段转换；numeric-edited 的 `"Infinity"` 保持文本，`verify` 与 encode 一致 | 任何字段都转 Float，edited 往返失败 |
 | 旁路裸名 | `__nibbles` / `__float_hex` 的裸名只服务摊平后的第一项（显式下标键优先） | 裸名被第二个 OCCURS 元素重复消费，静默写错字节 |
-| 解析期拒绝 | 裸 `SIGN` / `SIGN IS`；88 VALUE 列表未知 token；ODO 目标是非数值/编辑型/带小数/OCCURS/自身/表内项；REDEFINES 目标层号不同 | 接受后静默忽略/运行期报错 |
+| 解析期拒绝 | 裸 `SIGN` / `SIGN IS`；88 VALUE 列表未知 token；ODO 目标是非数值/编辑型/带小数/OCCURS/自身/表内项；REDEFINES 目标跨父（0.1.22 撤回层号相等要求） | 接受后静默忽略/运行期报错 |
 | 解析期接受 | `VALUE .5` / `-.5`；自由格式行首 6 位以上数字字面量不再误判定长 | 词法/格式误判拒绝 |
 | SYNC 组 | 带 OCCURS（含 ODO count=1、显式 OCCURS 1）的组每 occurrence 补尾部 slack；`FieldSpec.has_occurs` 记录声明 | 只在运行时 `occurs > 1` 时补，count=1 后续字段前移 |
 | FILLER-only OCCURS | 摊平总预算计入 FILLER（含祖先组倍数）；`sync_summary` 用「代表 + 倍数」累计，不物化 occurrence | 绕过 2,000,000 条预算并按 occurrence 物化 |
@@ -422,3 +422,25 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 
 回归：`src/review18_*`（16 条）+ `cmd/copybook/review18_cli_wbtest.mbt`（3 条），共 19 条；
 文档计数锁见 `cmd/copybook/doc_test_count_lock_wbtest.mbt`。
+
+## 18. 第十九轮（第七轮评审）：HFP 旁路、ODO 区间与入口一致性
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| HFP COMP-2 JSONL | `Float` 值在「最短十进制重算 56 位 HFP 会变字节」时条件写 `__float_hex`；`01 80 00 00 00 00 00 00` 往返恒等 | 低 3 位为 0 不写旁路，JSONL 往返变 `...02` |
+| 精确 COMP-2 文本 | parse→render 保留合法 JSON number 原文（含指数）；`8 + 2^-52` 不缩成 `8` | 经 parse_double→format 缩成 binary64 最短表示 |
+| `__float_hex` 值感知 | 零值再比较符号位：文本 `0` 与旁路 `-0` 视为编辑 | `+0 == -0`，旁路静默覆盖编辑 |
+| `"NaN"` 文本 | 固定 canonical quiet NaN（`7fc00000` / `7ff8000000000000`），native/js 同字节 | `0.0/0.0` 的符号位随运行时 |
+| 无符号 COMP-3 负零 | 与 zoned 一致归正零，decode 可接受 | 写 `00 0D` / `00 0B`，decode 报无符号负号 |
+| 摊平预算 | `compile_field` 内按实际 occurs 增量累计（含 FILLER）；嵌套 FILLER 乘法超限在物化前拒绝 | 按声明上界/仅在末尾汇总；ODO 运行时 count 被误拒 |
+| ODO 对象区间 | 编译后按绝对区间拒绝与表相交（跨 01 隐式重定义） | 目标落在表区间内仍接受，encode n / decode m |
+| 同名 01 | 解析/布局期报 duplicate level-01 | 视图身份失效、encode 默认值覆盖主记录 |
+| REDEFINES | 同父即可，层号数字可不同（撤回 0.1.21） | 要求层号相等，误拒 IBM 合法输入 |
+| 固定格式 | 列 7 `D`/`d` 默认按注释整行忽略 | 调试行被当代码，布局多字段 |
+| 分隔符 | 字符串/PIC 外的 `,` / `;`（后跟空白/行尾）等价空格；PIC 扫描也在它之前停 | 报非法字符；`PIC X(1);` 把 `;` 粘进模式串 |
+| 编辑型上限 | digit position = 9/Z/*/P；`0` 不计：`9(31)0` 合法、`Z(31)P` 拒 | 0 计入、P 漏计 |
+| 自由格式长数字 | 6 位数字 + 列 7 空白时要求代码区以级别号开头，不再误判定长 | `123456 COMP-3.` 被截成定长 |
+| render 旁路 | 只给 zoned/COMP-3 写 `__nibbles`、COMP-1/2 写 `__float_hex`；裸名只第一项 | 自产 JSONL 被 parse_jsonl_row 拒绝；合成键 `F(2)` 静默丢 |
+| 错误消息 | 所有保留键分支的键名/值经控制字符转义 | ESC/C1 原样进库层 DecodeError |
+
+回归：`src/review19_test.mbt`（15 条），总计 1467 → 1482。

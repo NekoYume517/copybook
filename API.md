@@ -182,7 +182,7 @@ pub fn parse_pic_clause(text : String, line : Int32, column : Int32) -> PicClaus
 > | `88 F.`（完全不写 `VALUE`） | `88 级条件名 'F' 缺少 VALUE 子句：IBM 规定 level-88 必须用 VALUE / VALUES 列举至少一个取值 …` | 接受成「没有取值」的条件名 |
 > | `05 G VALUE 'ABC'.`（组项上的 VALUE） | `VALUE 只能用于基本项，不能用在组项 'G' 上（IBM 规则）…` | 静默忽略（与组项上的 `JUSTIFIED` / `BLANK WHEN ZERO` 同族） |
 > | `05 A PIC Z9P9.` / `PIC $$` / `PIC V` / `PIC 9.99,99` / `PIC ++-9` | `缩放位 P 夹在其它字符之间` / `里没有任何数字位` / `逗号出现在小数点右侧` / `符号位 + / - 只能是一段、同一种字符 …` | 位置判据只拦了 `P` 夹在中间，其余静默通过 |
-> | `OCCURS … DEPENDING ON CNT` 的目标：祖先含 `OCCURS 2 TIMES`、或声明序在含 ODO 的项之后、或同名无法唯一解析 | `目标 'T.CNT' 位于组项 'R.T' 之内，而该组声明了 OCCURS 2 TIMES：IBM 规定 DEPENDING ON 的对象不能变址 …` / `在声明序上位于含 OCCURS DEPENDING ON 的项 'T' 之后 …` / `在 copybook 里有 2 个同名数据项（R.G1.CNT、R.G2.CNT）：无法唯一确定 … 请写限定名` | 只校验「名字存在」；前两种会写出 decode 读不回的字节，同名时 decode 读错计数器 |
+> | `OCCURS … DEPENDING ON CNT` 的目标：祖先含 `OCCURS 2 TIMES`、声明序在含 ODO 的项之后、同名无法唯一解析、不是无小数数值基本项、或存储区间与表相交（含跨 01 隐式重定义） | `目标 'T.CNT' 位于组项 'R.T' 之内，而该组声明了 OCCURS 2 TIMES：IBM 规定 DEPENDING ON 的对象不能变址 …` / `在声明序上位于含 OCCURS DEPENDING ON 的项 'T' 之后 …` / `在 copybook 里有 2 个同名数据项（R.G1.CNT、R.G2.CNT）：无法唯一确定 … 请写限定名` / `OCCURS DEPENDING ON object '…' occupies storage […] within table '…' range […]` | 只校验「名字存在」；这些形态会写出 decode 读不回的字节，或运行期按错误对象计次 |
 >
 > **反向的一条（合法面变宽）：限定名现在可用**。`REDEFINES R.LIM`、
 > `DEPENDING ON R.G.CNT`、`66 C RENAMES R.G.A` 都按点分名解析（旧实现报
@@ -923,6 +923,22 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
 回归：`src/review15_o1_jsonl_reexport_test.mbt`、`src/review15_o2_number_reexport_test.mbt`、
 `src/review15_o3_odo_reexport_test.mbt`、`src/review16_d5_odo_surplus_render_test.mbt`。
 
+**HFP COMP-2 的条件旁路（0.1.22）**：`__float_hex` 不再只在「尾数低 3 位非零」
+时出现。`Double` 可表示的值经最短十进制文本再按 56 位 HFP 精确舍入时仍可能
+落到相邻网格点（`01 80 00 00 00 00 00 00` → `…02`），因此 `render_jsonl` 会在
+「按将要写出的文本重算字节与真实字节不一致」时补挂 `__float_hex`；能正常
+还原的值输出不变。parse→render 对 float 字段的合法 JSON number 原文（含指数）
+原样保留，两次导出逐字节相同。回归：`src/review19_test.mbt`。
+
+**`__float_hex` 的值感知要比较零的符号（0.1.22）**：`0` 与 `-0` 数值相等但
+字节不同；文本显式改零符号（`-0` ↔ `0`）视为编辑，旧旁路不再覆盖。
+回归：`src/jsonl_float_invalid_bypass_test.mbt` 补充的用例。
+
+**旁路键按字段类型门控（0.1.22）**：`render_jsonl` 只给 zoned / COMP-3 写
+`__nibbles`、只给 COMP-1/COMP-2 写 `__float_hex`；此前把带 `sign_nibble` 的
+`Decimal` 写在 COMP/字符字段上会产出 `parse_jsonl_row` 自己拒绝的行。手建
+`occurs>1` 布局的裸名/合成键也按「只服务第一项」与消费侧同源。
+
 ### 6.2 保留键（`__` 前缀）与解析错误面
 
 **保留键（`__` 前缀）**：JSONL 行里的这些键不是字段，而是字节保真的旁路
@@ -956,7 +972,7 @@ exit 1
 | 键 | 含义 | 何时写出 |
 |---|---|---|
 | `__nibbles` | 每个 zoned / packed 字段的符号与填充半字节 | 存在半字节信息时 |
-| `__float_hex` | COMP-1 / COMP-2 字段的原始字节 | `Double` 存不下尾数（56 位 vs 53 位）时 |
+| `__float_hex` | COMP-1 / COMP-2 字段的原始字节 | `Double` 存不下尾数（56 位 vs 53 位），或按最短十进制重算会改变 56 位字节时（0.1.22） |
 | `__tail_hex` | 尾部空洞（只有重定义视图覆盖、且该视图解不出的字节），小写 hex | 有尾部空洞时（**全 `0x40` 也写**，CB-27） |
 | `__tail_gap` | 上段字节的**区间**：`[[6,10]]`（左闭右开） | 与 `__tail_hex` 成对 |
 | `__filler_hex` | 中部空洞（FILLER 区 / 叶子间裂缝）字节 | 同上（**全 `0x40` 也写**，CB-27） |

@@ -300,9 +300,9 @@ IBM HFP 的 `COMP-2` 尾数是 **56 位**，比 IEEE `Double` 的 53 位多 3 �
 |---|---|
 | decode | 尾数低 3 位非零 → 产出 `FloatRaw(近似值, 原始 8 字节)`；低 3 位全零 → 普通 `Float`（`Double` 能精确承载，不加负担） |
 | encode | 见到 `FloatRaw` 且原始字节长度与字段一致 → **原样写回原始字节**，不重新计算 |
-| JSONL | 保留键 `__float_hex`：`{"R.D":"4180000000000001"}`，`parse_jsonl_row` 还原成 `FloatRaw` |
+| JSONL | 保留键 `__float_hex`：`{"R.D":"4180000000000001"}`，`parse_jsonl_row` 还原成 `FloatRaw`；低 3 位为 0 的 `Float` 若经最短十进制按 56 位重算会改变字节，render 也**条件性**补挂 `__float_hex`（0.1.22） |
 
-于是 `41 80 00 00 00 00 00 01`（F = 2^55+1）经 `decode → JSONL → encode` 逐字节恒等，`verify` 报告 `byte-identical`。可精确表示的 COMP-2（占绝大多数真实数据）不写 `__float_hex`，输出与旧版一致。
+于是 `41 80 00 00 00 00 00 01`（F = 2^55+1）经 `decode → JSONL → encode` 逐字节恒等，`verify` 报告 `byte-identical`。**0.1.22 起**：`Float` 值的原字节在「`Double` 最短十进制 → 精确 56 位 HFP 舍入」后会变时也写 `__float_hex`（例如 `01 80 00 00 00 00 00 00` = 2^-253）；能正常还原的常见值（1.0、8.0 等）仍不写，输出不变。解析输入的精确十进制文本（含指数形态）在 render 中保留原文，不再缩成 binary64 最短表示。
 
 `FloatRaw` 的原样写回不限于 HFP：HFP 用它承载超 `Double` 精度的尾数与非规范零，IEEE 用它承载 NaN / ±Infinity 的符号位和 payload。两种模式都通过 `__float_hex` 走 JSONL；`layout.float_mode` 保证同一次 decode/encode 使用同一种解释。**JSONL 本身不携带模式**：把 HFP 下 decode 出来的 `__float_hex` 用 `--float-mode ieee` 编码回去是「按数值重编码」（旁路键被丢弃、字节会变），跨模式复用一份 JSONL 时这一点必须自己确认。
 

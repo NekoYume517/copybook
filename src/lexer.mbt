@@ -266,30 +266,22 @@ fn escape_control_for_message(c : Char) -> String {
 /// review18 F2：JSONL 的重复键 / 未知键 / 非法数值原文会把 ESC 与换行原样
 /// 拼进诊断，stderr 因此可被数据注入（伪造第二条 `encode: ...` 行）。
 fn escape_control_string_for_message(s : String) -> String {
-  let mut sb : StringBuilder? = None
+  let mut has_control = false
   for c in s {
     let code = c.to_int()
-    let is_control = code < 0x20 || (code >= 0x7F && code <= 0x9F)
-    if is_control {
-      match sb {
-        Some(b) => b.write_string(escape_control_for_message(c))
-        None => {
-          let b = StringBuilder()
-          b.write_string(escape_control_for_message(c))
-          sb = Some(b)
-        }
-      }
-    } else {
-      match sb {
-        Some(b) => b.write_char(c)
-        None => ()
-      }
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
+      has_control = true
+      break
     }
   }
-  match sb {
-    Some(b) => b.to_string()
-    None => s
+  if !has_control {
+    return s
   }
+  let sb = StringBuilder()
+  for c in s {
+    sb.write_string(escape_control_for_message(c))
+  }
+  sb.to_string()
 }
 
 ///|
@@ -404,11 +396,12 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
         }
       }
       if all_digits {
-        // 「前 6 列全数字」只是序号区的信号，第 7 列还必须**是合法指示符**
-        // 或该行到第 6 列结束。否则自由格式里行首的 6 位以上数字字面量
-        // （如换行书写的 `123456789012.`）会把整份文件翻成定长格式：
-        // 第 7 列 '7' 被当序号后的指示符、列 8 起被截成代码（review18 P4）。
-        let indicator_ok = if cs.length() <= 6 {
+        // 「前 6 列全数字」只是序号区的信号，第 7 列还必须**是合法指示符**，
+        // 且空白指示符时列 8 起的代码区要像一条数据描述项（首个非空白字符
+        // 是级别号数字）。否则自由格式里行首的 6 位以上数字字面量
+        // （`123456789012.`，或换行后 `123456 COMP-3.`）会把整份文件翻成
+        // 定长格式（review18 P4 / review19）。
+        let ind_ok = if cs.length() <= 6 {
           true
         } else {
           let ind = cs[6]
@@ -419,8 +412,18 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
           ind == 'D' ||
           ind == 'd'
         }
-        if indicator_ok {
-          return (true, true, None)
+        if ind_ok {
+          let blank_indicator_code_ok = if cs.length() <= 7 {
+            true
+          } else if is_blank(cs[6]) {
+            let fnb = first_non_blank(cs, 7)
+            fnb >= cs.length() || is_digit_char(cs[fnb])
+          } else {
+            true
+          }
+          if blank_indicator_code_ok {
+            return (true, true, None)
+          }
         }
       }
     }
@@ -445,6 +448,13 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
     Some(_) => (true, false, dash_line)
     None => (false, false, None)
   }
+}
+
+///|
+/// 当前位置是否是「后面跟空白/行尾」的 separator comma / semicolon。
+/// PIC 扫描等按空白切词的循环也要在它前面停下（review19）。
+fn separator_at(cs : Array[Char], i : Int32, hi : Int32) -> Bool {
+  (cs[i] == ',' || cs[i] == ';') && (i + 1 >= hi || is_blank(cs[i + 1]))
 }
 
 ///|
@@ -522,7 +532,11 @@ fn collect_code_lines(
     let mut is_comment = false
     let mut continuation = false
     if fixed {
-      if len > 6 && (cs[6] == '*' || cs[6] == '/') {
+      if len > 6 &&
+        (cs[6] == '*' || cs[6] == '/' || cs[6] == 'D' || cs[6] == 'd') {
+        // 列 7 的 D/d 是调试行指示符。本工具不解析 SOURCE-COMPUTER /
+        // WITH DEBUGGING MODE，按 IBM 默认（NODEBUG）把调试行整行当注释，
+        // 否则调试行里的字段会被静默编进布局（review19）。
         is_comment = true
       } else {
         if len > 6 && cs[6] == '-' {
@@ -1129,6 +1143,15 @@ fn tokenize_lines(
         continue
       }
 
+      // 分隔符逗号 / 分号（IBM《Rules for separators》：separator comma /
+      // semicolon 等价于 separator space）。只在后面是空白或行尾时跳过；
+      // 紧跟非空白不是合法 separator，保持原判据报无法识别的字符。
+      // 字符串字面量、PIC 模式串由各自的分支先处理（review19）。
+      if (c == ',' || c == ';') && (i + 1 >= hi || is_blank(cs[i + 1])) {
+        i = i + 1
+        continue
+      }
+
       // 句点：语句终止
       if c == '.' {
         // 以小数点开头的无符号数字字面量（`.5`、`-.5`）：COBOL 的语句
@@ -1481,7 +1504,7 @@ fn scan_pic(
 
   // 第一段
   let mut j = i
-  while j < hi && !is_blank(cs[j]) {
+  while j < hi && !is_blank(cs[j]) && !separator_at(cs, j, hi) {
     pat.push(cs[j])
     j = j + 1
   }
@@ -1509,7 +1532,7 @@ fn scan_pic(
     }
     let seg : Array[Char] = []
     let mut m = k
-    while m < hi && !is_blank(cs[m]) {
+    while m < hi && !is_blank(cs[m]) && !separator_at(cs, m, hi) {
       seg.push(cs[m])
       m = m + 1
     }

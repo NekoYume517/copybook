@@ -118,11 +118,15 @@ test "review18 P6: unknown token inside 88 VALUE list is a syntax error, not sil
 }
 
 ///|
-test "review18 L4: REDEFINES target must have the same level number" {
-  let err = r18_parse_err(
-    "01 R.\n  05 G.\n    10 H PIC X(1).\n    08 Y REDEFINES H PIC X(1).\n",
+test "review18 L4 / review19: REDEFINES allows different level numbers under the same parent" {
+  // IBM Enterprise COBOL：data-name-1 与 data-name-2 必须处于同一层级
+  // （同一父项），但**层号数字可以不同**（review19 纠正第十八轮的过窄判据）。
+  assert_eq(
+    r18_parse_err(
+      "01 R.\n  05 G.\n    10 H PIC X(1).\n    08 Y REDEFINES H PIC X(1).\n",
+    ),
+    "ok",
   )
-  assert_true(err.contains("level"))
   // 同层同父的 REDEFINES 仍接受
   assert_eq(
     r18_parse_err(
@@ -130,4 +134,9 @@ test "review18 L4: REDEFINES target must have the same level number" {
     ),
     "ok",
   )
+  // 跨父项的 REDEFINES 仍拒绝
+  let cross = r18_parse_err(
+    "01 R.\n  05 G.\n    10 H PIC X(1).\n  05 Y REDEFINES H PIC X(1).\n",
+  )
+  assert_true(cross.contains("sibling") || cross.contains("same group"))
 }

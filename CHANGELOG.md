@@ -6,6 +6,67 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.22] — 2026-12-15（第七轮评审 · 反打与 Oracle）
+
+第十九轮在 `0.1.21` 上继续四面评审（新代码反打 / 数值编码 oracle / 解析布局 /
+CLI JSONL 文档），修掉 17 条，测试 1467 → 1482。并纠正 `0.1.21` 引入的一条
+过窄判据：`REDEFINES` 要求同父层级而不是层号数字相等。
+
+### Fixed — 静默改字节 / 丢精度
+
+- **HFP COMP-2 的 Double 可表示值经 JSONL 往返改字节**：decode 对尾数低 3 位为 0
+  的值返回 `Float` 不挂 `__float_hex`，但 `Double` 最短十进制只唯一标识 binary64，
+  按 56 位 HFP 精确舍入时可能落到相邻网格点（`01 80 00 … 00` → `… 02`）。
+  现在 `render_jsonl` 对「按输出文本重新精确舍入会改变字节」的 HFP COMP-2 值
+  补挂 `__float_hex`（可正常还原的值输出不变）。`verify` 与 JSONL 路径结论一致。
+- **render_jsonl 把精确 COMP-2 十进制文本缩成 binary64 最短表示**：parse→render
+  会把 `8 + 2^-52` 变成 `8`。现在 float 字段的合法 JSON number 原文（含指数）
+  原样保留；parse_jsonl_row 对浮点字段的指数数字也保留原文，保证两次导出一致。
+- **`__float_hex` 一致性判定把 `+0` 与 `-0` 当相等**：显式把负零改成正零（或反向）
+  时旁路旧字节静默覆盖编辑。符号位不同视为编辑生效（`review18` 的「编辑优先」
+  口径）。
+- **无符号 COMP-3 经公开 API 收到负零 Decimal（sign_nibble B/D）**：写出
+  decode 自己拒绝的 `00 0D` / `00 0B`；现在与无符号 zoned 一致归为正零。
+- **新建 IEEE `"NaN"` 文本跨后端字节不同**：native 的 `0.0/0.0` 带符号位、js 不带；
+  JSONL 解析改为固定 canonical quiet NaN（binary32 `7fc00000` / binary64
+  `7ff8000000000000`）。
+
+### Fixed — 布局 / 解析
+
+- **ODO 运行期重编译被声明上界误拒**：`0.1.21` 的全局摊平预算用声明 `occurs`
+  扫描 specs，`OCCURS 0 TO 3000000 ... DEPENDING ON N` 在运行时 count=2 也被拒。
+  现在预算在 `compile_field` 内按**实际生效的 occurs** 增量累计（含 FILLER）；
+  FILLER 多叶子/嵌套组超限在物化前拒绝，不再先物化数千万条。
+- **ODO 对象不得位于表存储范围内**：多个 01 共享记录起点时目标可与表区间重叠，
+  encode 写 2 个元素而 decode 读回 1 个。现在按编译后的绝对区间检查并报
+  `InvalidLayout`（同表与跨 01 隐式重定义都判）。
+- **同名 01**：两个同名 `level-01` 记录绕过 duplicate path、第二个不被标为隐式
+  视图、encode 用默认值覆盖第一记录的值；现在显式报 duplicate level-01。
+- **REDEFINES 层号**：撤回 `0.1.21` 的「层号数字必须相等」校验 —— IBM
+  Enterprise COBOL 只要求同一层级（同父），层号数字可以不同；跨父仍拒绝。
+- **固定格式调试行 `D`**：列 7 的 `D` 原被当作代码编译，布局静默多出调试字段；
+  默认（NODEBUG）按注释整行忽略。
+- **分隔符 `,` / `;`**：字符串与 PIC 外的 `, ` / `; `（后跟空白或行尾）按
+  COBOL separator 跳过；PIC 扫描也会在该 separator 前停下。修正
+  `05 A; PIC X(1).` 这类合法写法。
+- **numeric-edited 数字位上限**：`0` 是零插入字符不计、`P` 计入 digit position；
+  `PIC 9(31)0` 合法（宽度 32），`PIC Z(31)P` 因 32 位被拒。
+- **自由格式行首 6 位数字 + 列 7 空白 + 非级别号代码**：不再误判为定长格式
+  （`123456 COMP-3.` 这类换行字面量）。
+
+### Fixed — JSONL / 输出 / 文档
+
+- **render_jsonl 无条件按 CellValue 变体写旁路键**：把带 sign_nibble 的 Decimal
+  写到 COMP/字符字段时产出自己的 parse_jsonl_row 拒绝的行；现在按字段类型门控
+  （`__nibbles` 只给 zoned/COMP-3，`__float_hex` 只给 COMP-1/2）。
+- **手建 `occurs>1` 布局的合成键 `F(2)`**：被末尾对账接受但消费循环从不读，
+  声明被静默丢弃；现在对账与消费同源（裸名只服务第一项）。
+- **保留键错误消息的剩余未转义分支**：`__nibbles[..]` / `__float_hex[..]` 的
+  类型/值域错误仍原样回显 ESC/C1；全部改为 `\xNN`。
+- **文档**：README/SCOPE 澄清「同层」= 同父（层号数字可不同）；序号区探测限定
+  为 1-6 列数字/空白；FIDELITY §5.1 改为「Conditionally attaches `__float_hex`」；
+  API/SCOPE/FIDELITY/INVARIANTS 同步上述契约与测试数 1482。
+
 ## [0.1.21] — 2026-12-15（第六轮评审 · 四面并行）
 
 这一轮换了四个新面：真实世界 COBOL 语法 / 词法与解析器、数值与编码的 Python

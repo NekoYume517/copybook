@@ -424,3 +424,55 @@ CLI/JSONL/渲染与模糊测试。共修 17 条，测试 1448 → 1467。
   `cmd/copybook/review18_cli_wbtest.mbt`（3），共 19 条。
 - API 变更：`FieldSpec` 新增 `has_occurs : Bool`（0.x 值语义变更，写入 CHANGELOG/API）；
   `pkg.generated.mbti` 已重新生成。
+
+---
+
+## 12. 第十九轮（2026-12-15，第七轮评审 · 反打与 Oracle）
+
+评审对象 `0.1.21` → `0.1.22`。四个副本分别做：第十八轮新代码反打 / 数值编码独立
+oracle / 真实世界解析与布局 / CLI JSONL 渲染与模糊测试。确认并修掉 **17 条**，
+测试 1467 → 1482。
+
+### 12.1 修掉的 17 条
+
+| # | 面 | 缺陷 | 修法 / 锁 |
+|---|---|---|---|
+| C1 | codec | HFP COMP-2 的 Double 可表示值不挂 `__float_hex`，最短十进制按 56 位舍入改字节，verify 仍报 byte-identical | render 对「按输出文本重算会变字节」的值条件挂 `__float_hex`；`review19 C1` |
+| C2 | output | parse→render 把精确 COMP-2 文本缩成 binary64 最短表示 | float 字段的合法 JSON number 原文（含指数）原样保留；`review19 C2` |
+| C3 | encode | 无符号 COMP-3 收负零 Decimal（B/D 半字节）写 `00 0D`，decode 自拒 | 与 zoned 一致归正零；`review19 C3` |
+| C4 | jsonl | 新建 `"NaN"` 用 `0.0/0.0`，native/js 符号位不同 | 固定 canonical quiet NaN；native/js 实测同字节；`review19 C4` |
+| A1 | layout | 摊平总预算按声明上界，ODO 运行时 count 很小也被拒 | 预算在 compile_field 内按实际 occurs 累计（含 FILLER）；`review19 A1` |
+| A3 | layout | ODO 对象可落在表存储区间（跨 01 隐式重定义） | 编译后按绝对区间拒绝相交；`review19 A3` |
+| L3b | layout | 多个 FILLER OCCURS 叶子合计超限要等全部物化后才拒 | 增量 flattened 计数，物化前拒绝；`review19 P3` |
+| P4b | layout | 同名 01 不被判 duplicate/视图，encode 默认值覆盖用户值 | 显式 duplicate level-01；`review19 P4b` |
+| L4 | layout | `0.1.21` 要求 REDEFINES 层号数字相等，误拒 IBM 合法同父不同层号 | 撤回层号相等判据，保留同父；`review18 L4` 测试改为接受 |
+| P1 | lexer | 固定格式列 7 `D` 调试行被当代码编译 | 默认按注释忽略；`review19 P1` |
+| P5 | lexer | `,` / `;` separator 被当非法字符（PIC `X(1);` 也粘进模式串） | 主循环与 PIC 扫描按 separator 规则跳过；`review19 P5` |
+| P6 | parser | numeric-edited 上限把 `0` 算数字位、漏算 `P` | 独立 digit-position 计数（9/Z/*/P）；`review19 P6` |
+| P4c | lexer | 自由格式行首 6 位数字 + 空格 + 非级别号代码被误判定长 | 空白指示符时要求代码区以级别号数字开头 |
+| F1 | jsonl | `__float_hex` 一致性把 +0/-0 当相等，显式改零符号被丢 | 零值再比较符号位；旧测试改为「编辑优先」 |
+| F2 | output | render 无条件写 `__nibbles`/`__float_hex`，自己输出的行自己解析拒绝 | 按字段类型门控；`review19 F2` |
+| F3 | jsonl | 手建 occurs>1 的合成键 `F(2)` 被对账接受但从不消费 | 对账与消费同源（裸名只第一项）；`review19 F3` |
+| A5 | jsonl | 保留键错误消息仍有 `{k}` 未转义 | 全部 `\xNN`；`review19 F4` |
+
+### 12.2 纠正 / 维持
+
+- **`0.1.21` 的 REDEFINES 层号校验是误收窄**：IBM Enterprise COBOL 只要求
+  data-name-1 / data-name-2 在同一层级（同父），层号数字不必相同；本轮撤回。
+  这是本项目第一次「上一轮修复本身是 bug」，在 CHANGELOG/REVIEW 留痕。
+- **HFP long 的精度事实**：首十六进制位为 1 时精度是 53 位（与 Double 相同），
+  2..F 时为 54..56 位；上一轮子代理的 `1 + 2^-56` 复现仍按此判定为无效。
+- **固定格式序号区任意字符**：SCOPE 现按实现收窄为「1-6 列数字/空白」，
+  不再宣称任意字符；自由格式 `*>` 内联注释属 COBOL 2002 扩展，仍不在范围。
+- **ODD 性能**：多计数器 + 多 ODO 的 `validate_odo_targets` 在 16k 字段约 8.8s
+  （近似 O(n²)），属大 copybook 的已知性能点，未在本轮改；功能结论正确。
+
+### 12.3 验证
+
+- `moon test`：1482 / 1482（wasm）；`moon check` / `moon fmt --check` / `moon info` 干净。
+- 第十九轮新增 15 条回归（`src/review19_test.mbt`）；既有 `jsonl_float_invalid_bypass`、
+  `review15_o2`、`duplicate_path`、`control_char_escape`、`review18_parser` 按新契约更新。
+- 端到端复核：HFP COMP-2 `01 80 00 00 00 00 00 00` 经 decode→JSONL→encode 逐字节
+  还原；`"NaN"` 在 native 与 js 的 COMP-1 都是 `7F C0 00 00`。
+- 独立 oracle 仍覆盖精确浮点 6.5k 例、zoned/packed/binary 17k 例、文本/NATIONAL
+  7k 例，本轮 oracle 未发现新差异；新增缺陷集中在入口一致性、布局与 JSONL 旁路。
