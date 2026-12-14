@@ -565,3 +565,14 @@ docs/implementation.md 补第二十二轮小节并更新到 1515。新增 `src/r
 ×100 行从 38s 回线性）；render_table 的模板富余别名合成列改用
 `declared_key_target` 与 JSONL/parse 同源。新增 `src/review24_test.mbt` 2 条，
 测试 1515 → 1517。
+
+---
+
+## 18. 第二十五轮（2026-12-15，第十三轮评审 · 收敛）
+
+评审对象 `0.1.27`，发行 `0.1.28`。3 条：声明索引 `DeclaredIndex` 一次建表、
+O(1) 别名/下标查询（render_table 静态 ODO 大布局 34s 回到 1s 量级，render_jsonl
+同源分支、模板 parse、encode 对账统一）；layout_is_odo_template 用叶子路径
+前缀集合替代 #ODO×#叶子 扫描；check_odo_surplus_keys 先把裸别名解析到第一元素
+目标键，count=0 报 surplus（不再静默丢值），count=1 正确编码。新增
+`src/review25_test.mbt` 2 条，测试 1517 → 1519。

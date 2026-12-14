@@ -1,6 +1,6 @@
 name = "NekoYume517/copybook"
 
-version = "0.1.27"
+version = "0.1.28"
 
 readme = "README.md"
 

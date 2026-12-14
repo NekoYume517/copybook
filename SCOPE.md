@@ -265,6 +265,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.28` | 2026-12-15 | 第二十五轮评审（收敛）：声明索引 DeclaredIndex 用于 render/parse/encode（线性化）、layout_is_odo_template 前缀集合 O(n)、encode count=0 裸别名报 surplus。测试 1517 → 1519。 |
 | `0.1.27` | 2026-12-15 | 第二十四轮评审（收敛）：普通布局裸名补循环只在模板执行、layout_is_odo_template 单趟 O(n)、render_table 模板富余别名与 JSONL 一致。测试 1515 → 1517。 |
 | `0.1.26` | 2026-12-15 | 第二十三轮评审（收敛）：声明下标键严格规范拼写（大小写/无前导零）、模板/静态 ODO 对象大小写一致、FILLER-only ODO 模板判定、parse 声明补循环性能、render 别名优先级确定性、implementation 文档同步。测试 1511 → 1515。 |
 | `0.1.25` | 2026-12-15 | 第二十二轮评审（收敛）：模板布局裸路径/裸名 ODO 键保真、模板 surplus parse/render、模板重编译失败 render 保留键、HFP COMP-2 等价拼写原字节、10000 位十进制上限文档。测试 1506 → 1511。 |

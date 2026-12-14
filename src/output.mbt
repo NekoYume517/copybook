@@ -649,6 +649,12 @@ pub fn render_jsonl(
   // 空时，逐行再算两遍空洞是纯浪费 —— 而且那两遍各带一次排序。
   // 绝大多数真实布局没有洞，这条短路把每条记录省下两次 O(字段数 log 字段数)。
   let static_has_odo = layout_has_odo(layout)
+  // 声明别名/下标查询一次建表，之后每键 O(1)（review25 性能）。
+  let declared_idx = if static_has_odo {
+    Some(build_declared_index(layout))
+  } else {
+    None
+  }
   for row in rows {
     // **ODO：每条行按对象值重编译布局**（D3，2026-12-04 验收修复）：
     // 静态 layout 按上界展开，会把不存在的 X(3..5) 也渲染成 null、并把
@@ -845,8 +851,12 @@ pub fn render_jsonl(
           // 模板布局没有物化达到声明上界的 ODO 键：按完整声明的路径/
           // 下标域判定，保留富余键让 encode 报 surplus（review21/22）。
           // 裸路径/裸名别名映射到声明里的第一个元素键。
-          None =>
-            match declared_key_target(layout, k) {
+          None => {
+            let target_info = match declared_idx {
+              Some(idx) => declared_index_target(idx, k)
+              None => None
+            }
+            match target_info {
               Some(pair) => {
                 let (target, pic) = pair
                 if !obj.contains(target) {
@@ -862,6 +872,7 @@ pub fn render_jsonl(
               }
               None => ()
             }
+          }
         }
       }
     }
@@ -872,7 +883,11 @@ pub fn render_jsonl(
         if k.length() >= 2 && k[0] == '_' && k[1] == '_' {
           continue
         }
-        match declared_key_target(layout, k) {
+        let target_info = match declared_idx {
+          Some(idx) => declared_index_target(idx, k)
+          None => None
+        }
+        match target_info {
           Some(pair) => {
             let (target, pic) = pair
             if !obj.contains(target) {
@@ -1066,6 +1081,7 @@ pub fn render_table(
   let col_headers : Array[String] = []
   if layout_has_odo(layout) && rows.length() > 0 {
     let seen : Map[String, Bool] = Map([])
+    let declared_idx = build_declared_index(layout)
     // 静态布局的列先保留（既有表格列序与富余列行为）；再补每行实际
     // recompile 出来、静态布局没有的列（模板布局）；最后补行里声明域内
     // 但未物化的富余键列。
@@ -1085,7 +1101,7 @@ pub fn render_table(
         if seen.contains(k) {
           continue
         }
-        match declared_key_target(layout, k) {
+        match declared_index_target(declared_idx, k) {
           Some(pair) => {
             let (target, pic) = pair
             if !seen.contains(target) {

@@ -515,3 +515,14 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | render_table 模板富余别名 | 合成列用 `declared_key_target`（与 JSONL/parse 同源），显式下标优先于裸名 | 仅处理精确下标键，别名列缺失/不一致 |
 
 回归：`src/review24_test.mbt`（2 条），总计 1517。
+
+## 24. 第二十五轮（第十三轮评审）：声明索引与别名对账
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 声明查询 | `build_declared_index` 一次收集 leaves/别名；`declared_index_target` O(1) 查下标/裸别名 | 每键 `collect_declared_leaf_names + find_declared_leaf_info`，render_table 大布局 34s |
+| FILLER-only 模板判定 | 叶子路径集合 + 前缀集合，每 ODO 项 O(1) | #ODO×#叶子 扫描 |
+| encode count=0 裸别名 | 解析到第一元素目标键后缺目标即报 surplus | 忽略别名 exit 0 写空格 |
+| encode count=1 裸别名 | target 在 actual_paths，field_value 写值 | 同上 |
+
+回归：`src/review25_test.mbt`（2 条），总计 1519。

@@ -1001,6 +1001,12 @@ fn parse_jsonl_row_indexed(
   index : RowKeyIndex,
   line : String,
 ) -> Result[Map[String, CellValue], String] {
+  // 模板布局的声明别名/下标查询一次建表，之后每键 O(1)（review25 性能）。
+  let template_idx = if layout_is_odo_template(layout) {
+    Some(build_declared_index(layout))
+  } else {
+    None
+  }
   // **重复键必须拒绝**（2026-12-13 第十五轮评审 R1）：`@json.parse` 对同一
   // 对象里的重复键取「后写覆盖先写」，损坏的声明会凭空消失、exit 0。
   //
@@ -1133,10 +1139,14 @@ fn parse_jsonl_row_indexed(
         //      对应 `base_paths`（某个字段完整路径去掉下标后的形态）。
         // 三个都不在内的键，encode 从头到尾不会读它，只可能是笔误或用错
         // 了 OCCURS 的命名约定。
-        if !field_paths.contains(k) &&
-          !name_owners.contains(k) &&
-          !base_paths.contains(k) &&
-          declared_key_target(layout, k) is None {
+        let known = field_paths.contains(k) ||
+          name_owners.contains(k) ||
+          base_paths.contains(k) ||
+          (match template_idx {
+            Some(idx) => declared_index_target(idx, k) is Some(_)
+            None => declared_key_target(layout, k) is Some(_)
+          })
+        if !known {
           return Err(
             "unknown field key '\{escape_control_string_for_message(k)}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
           )
@@ -1301,16 +1311,22 @@ fn parse_jsonl_row_indexed(
       // 处理别名与全部上界键，补循环对每个裸键重复整树查找会平方退化
       // （review24 性能）。模板内先精确下标键、后裸别名，按 field_value
       // 优先级取值。
-      if layout_is_odo_template(layout) {
+      if template_idx is Some(idx) {
         for k, jv in obj {
           if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
             continue
           }
-          if declared_indexed_path_pic(layout, k) is Some(pic) {
-            let elem = synthetic_field_layout(k, pic)
-            match jsonl_cell_from_json(elem, jv) {
-              Ok(cv) => out[k] = cv
-              Err(e) => return Err(e)
+          if split_index_suffix(k).1 != "" {
+            match declared_index_target(idx, k) {
+              Some(pair) => {
+                let (target, pic) = pair
+                let elem = synthetic_field_layout(target, pic)
+                match jsonl_cell_from_json(elem, jv) {
+                  Ok(cv) => out[target] = cv
+                  Err(e) => return Err(e)
+                }
+              }
+              None => ()
             }
           }
         }
@@ -1318,7 +1334,7 @@ fn parse_jsonl_row_indexed(
           if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
             continue
           }
-          match declared_key_target(layout, k) {
+          match declared_index_target(idx, k) {
             Some(pair) => {
               let (target, pic) = pair
               if !out.contains(target) {

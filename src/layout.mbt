@@ -1966,7 +1966,120 @@ fn declared_indexed_path_pic(layout : RecordLayout, key : String) -> PicClause? 
 }
 
 ///|
-/// 把一个 JSONL 键解析到「声明里的实际字段路径（第一个元素）+ PIC」：
+/// 声明的只读查询索引：一次递归收集全部叶子（O(声明数)），之后下标键/裸别名
+/// 查询都是 O(1)（review25 性能）。
+priv struct DeclaredIndex {
+  leaves : Map[String, (PicClause, Array[Int32])]
+  aliases : Map[String, (String, PicClause)]
+}
+
+///|
+fn collect_declared_leaf_full(
+  specs : Array[FieldSpec],
+  prefix : String,
+  dims : Array[Int32],
+  out : Array[(String, String, PicClause, Array[Int32])],
+) -> Unit {
+  for s in specs {
+    if s.level == 77 {
+      continue
+    }
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    let dims2 : Array[Int32] = []
+    for d in dims {
+      dims2.push(d)
+    }
+    if s.occurs > 1 || s.occurs_depending_on is Some(_) {
+      dims2.push(if s.occurs <= 0 { 1 } else { s.occurs })
+    }
+    if s.children.length() == 0 {
+      match s.pic {
+        Some(pic) =>
+          if s.name.to_lower() != "filler" {
+            out.push((s.name, path, pic, dims2))
+          }
+        None => ()
+      }
+    } else {
+      collect_declared_leaf_full(s.children, path, dims2, out)
+    }
+  }
+}
+
+///|
+fn build_declared_index(layout : RecordLayout) -> DeclaredIndex {
+  let leaves : Map[String, (PicClause, Array[Int32])] = Map([])
+  let aliases : Map[String, (String, PicClause)] = Map([])
+  let name_info : Map[String, (String, PicClause)] = Map([])
+  let name_count : Map[String, Int32] = Map([])
+  let entries : Array[(String, String, PicClause, Array[Int32])] = []
+  collect_declared_leaf_full(layout.source_specs, "", [], entries)
+  for e in entries {
+    let (name, path, pic, dims) = e
+    leaves[path] = (pic, dims)
+    let mut target = path
+    let mut i = 0
+    while i < dims.length() {
+      target = target + "(1)"
+      i = i + 1
+    }
+    aliases[path] = (target, pic)
+    match name_info.get(name) {
+      None => {
+        name_info[name] = (target, pic)
+        name_count[name] = 1
+      }
+      Some(_) => name_count[name] = name_count.get(name).unwrap_or(0) + 1
+    }
+  }
+  for name in name_count.keys() {
+    if name_count.get(name) == Some(1) {
+      match name_info.get(name) {
+        Some(info) => aliases[name] = info
+        None => ()
+      }
+    }
+  }
+  { leaves, aliases, }
+}
+
+///|
+fn declared_index_target(
+  index : DeclaredIndex,
+  key : String,
+) -> (String, PicClause)? {
+  let (base, suffix) = split_index_suffix(key)
+  if suffix == "" {
+    return index.aliases.get(key)
+  }
+  match index.leaves.get(base) {
+    Some(pair) => {
+      let (pic, dims) = pair
+      match parse_subscript_list(suffix) {
+        Some(idxs) =>
+          if idxs.length() != dims.length() {
+            None
+          } else {
+            let mut ok = true
+            for i, idx in idxs {
+              if idx < 1 || idx > dims[i] {
+                ok = false
+              }
+            }
+            if ok {
+              Some((key, pic))
+            } else {
+              None
+            }
+          }
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+///|
 ///  - 带下标且在声明域内 → 原键；
 ///  - 裸完整路径 / 裸名且唯一 → 该边界的第一个元素路径（补 `(1)`×维度）；
 ///  - 其它 → None。
@@ -2060,18 +2173,24 @@ fn layout_is_odo_template(layout : RecordLayout) -> Bool {
   let leaves : Array[(String, Array[Int32])] = []
   collect_declared_leaf_dims(layout.source_specs, "", [], leaves)
   // FILLER-only 的 ODO 表没有可解码叶子，按 ODO 项本身判定（review23）。
+  // 叶子路径的前缀集合一次建成 O(总路径长度)，避免 #ODO × #叶子 扫描
+  // （review25）。
+  let leaf_set : Map[String, Bool] = Map([])
+  let under : Map[String, Bool] = Map([])
+  for e in leaves {
+    leaf_set[e.0] = true
+    let sb = StringBuilder()
+    for ch in e.0.to_array() {
+      if ch == '.' {
+        under[sb.to_string()] = true
+      }
+      sb.write_char(ch)
+    }
+  }
   let pairs : Array[(String, String)] = []
   collect_odo_spec_pairs(layout.source_specs, "", pairs)
   for pair in pairs {
-    let odo_path = pair.0
-    let mut has_leaf = false
-    for e in leaves {
-      if e.0 == odo_path || e.0.has_prefix(odo_path + ".") {
-        has_leaf = true
-        break
-      }
-    }
-    if !has_leaf {
+    if !leaf_set.contains(pair.0) && !under.contains(pair.0) {
       return true
     }
   }

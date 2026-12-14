@@ -6,6 +6,31 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.28] — 2026-12-15（第十三轮评审 · 收敛）
+
+第二十五轮做最终收敛复核，修掉 3 条性能/数据完整性缺陷，测试 1517 → 1519。
+
+### Fixed
+
+- **render_table / render_jsonl 声明别名逐键重建声明表**：0.1.27 的模板别名
+  合成列修复让静态 ODO 大布局 render_table 从 1s 退化到 34s（每个裸名键都
+  `collect_declared_leaf_names + find_declared_leaf_info`）。新增
+  `build_declared_index`（一次递归收集叶路径/PIC/维度与唯一裸名别名）与
+  `declared_index_target`（O(1) 下标/别名查询）；render_jsonl、render_table、
+  模板 parse 补循环、encode surplus 对账统一用该索引。
+- **layout_is_odo_template 的 FILLER-only 判定多 ODO 仍 O(#ODO×#叶子)**：先建
+  叶子路径集合与前缀集合（每叶按路径长度展开），再对每个 ODO 项 O(1) 判定，
+  与“单趟 O(n)”声明一致。
+- **encode_record 在 ODO count=0 时静默丢弃裸路径/裸名别名值**：surplus 对账
+  先用声明索引把别名解析到实际目标键（如 `A`/`R.T.A` → `R.T.A(1)`），目标不在
+  运行期布局即报 surplus，count=1 时正确取值编码。
+
+### Tests / Docs
+
+- 新增 `src/review25_test.mbt`（2 条：count=0 别名拒绝、count=1 别名编码）；
+  README/API/SCOPE/FIDELITY/INVARIANTS/implementation/REVIEW/PLAN/DEMO/CHANGELOG
+  同步版本与测试数 1519。
+
 ## [0.1.27] — 2026-12-15（第十二轮评审 · 收敛）
 
 第二十四轮做最终收敛复核，修掉 3 条性能/一致性缺陷，测试 1515 → 1517。

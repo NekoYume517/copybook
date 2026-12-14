@@ -2524,19 +2524,26 @@ fn check_odo_surplus_keys(
   }
   let pairs : Array[(String, String)] = []
   collect_odo_pairs(static_layout.source_specs, "", pairs)
+  let declared_idx = build_declared_index(static_layout)
   for key in values.keys() {
     // 保留键（__tail_hex 等）由空洞逻辑自己处理。
     if key.length() >= 2 && key[0] == '_' && key[1] == '_' {
       continue
     }
-    if !static_paths.contains(key) &&
-      declared_indexed_path_pic(static_layout, key) is None {
+    // 裸路径/裸名别名先解析到声明里的实际目标键（第一元素），再与运行期
+    // 布局比对；否则 count=0 时 encode 会静默丢掉别名值（review25）。
+    let declared = declared_index_target(declared_idx, key)
+    let target = match declared {
+      Some(pair) => pair.0
+      None => key
+    }
+    if !static_paths.contains(key) && declared is None {
       continue
     }
-    if actual_paths.contains(key) {
+    if actual_paths.contains(target) {
       continue
     }
-    let lower = key.to_lower()
+    let lower = target.to_lower()
     let mut owner = ""
     let mut count = -1
     for (odo_path, _) in pairs {
