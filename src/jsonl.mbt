@@ -386,7 +386,7 @@ fn jsonl_duplicate_key_error(line : String) -> String? {
             match set.get(key) {
               Some(first) =>
                 return Some(
-                  "duplicate key '\{key}' at character \{i + 1}: the same key already appears at character \{first} of this JSON object (a JSONL row must not declare a key twice — the later value would silently replace the earlier one); JSON member names are compared after unescaping, so '\\u0042' and 'B' are the same key",
+                  "duplicate key '\{escape_control_string_for_message(key)}' at character \{i + 1}: the same key already appears at character \{first} of this JSON object (a JSONL row must not declare a key twice — the later value would silently replace the earlier one); JSON member names are compared after unescaping, so '\\u0042' and 'B' are the same key",
                 )
               None => ()
             }
@@ -501,17 +501,29 @@ fn jsonl_cell_from_json(
   j : Json,
 ) -> Result[CellValue, String] {
   match j {
-    Json::String(s) =>
-      // 非有限浮点的字符串表示（IEEE 754 文本约定）优先于 Text
-      if s == "Infinity" {
-        Ok(Float(1.0 / 0.0))
-      } else if s == "-Infinity" {
-        Ok(Float(-1.0 / 0.0))
-      } else if s == "NaN" {
-        Ok(Float(0.0 / 0.0))
+    Json::String(s) => {
+      // 非有限浮点的字符串表示（IEEE 754 文本约定）只对 COMP-1/COMP-2
+      // 生效（review18 C2）：旧实现对任何字段都转换，PIC Z(8)（numeric-edited）
+      // 的文本 "Infinity"/"NaN" 被改判成 Float 后 encode 报「只接受文本」，
+      // verify 却报 byte-identical。非浮点字段保持文本原样。
+      let is_float_usage = match field.pic.usage {
+        Comp1 | Comp2 => true
+        _ => false
+      }
+      if is_float_usage {
+        if s == "Infinity" {
+          Ok(Float(1.0 / 0.0))
+        } else if s == "-Infinity" {
+          Ok(Float(-1.0 / 0.0))
+        } else if s == "NaN" {
+          Ok(Float(0.0 / 0.0))
+        } else {
+          Ok(Text(s))
+        }
       } else {
         Ok(Text(s))
       }
+    }
     Json::Number(d, repr~) => {
       // 编辑型是纯文本路径：JSON 数字不是显示文本，保留成数值单元格交给
       // encode_field 显式拒绝（TextNotEncodable），不能在这里先转成 Text
@@ -823,7 +835,7 @@ fn parse_jsonl_row_indexed(
         // 解析器给的结论，仍然要报错，只是位置改由解析器提供。
         None =>
           return Err(
-            "duplicate key '\{key}': the same key is declared twice in one JSON object of this row (the later value would silently replace the earlier one)",
+            "duplicate key '\{escape_control_string_for_message(key)}': the same key is declared twice in one JSON object of this row (the later value would silently replace the earlier one)",
           )
       }
     e => return Err("invalid JSON: \{e.to_string()}")
@@ -848,7 +860,7 @@ fn parse_jsonl_row_indexed(
           k[1] == '_' &&
           !is_documented_reserved_key(k) {
           return Err(
-            "unknown reserved key '\{k}' (documented keys: __nibbles, __float_hex, __tail_hex, __tail_gap, __filler_hex, __filler_gap)",
+            "unknown reserved key '\{escape_control_string_for_message(k)}' (documented keys: __nibbles, __float_hex, __tail_hex, __tail_gap, __filler_hex, __filler_gap)",
           )
         }
       }
@@ -922,7 +934,7 @@ fn parse_jsonl_row_indexed(
           !name_owners.contains(k) &&
           !base_paths.contains(k) {
           return Err(
-            "unknown field key '\{k}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
+            "unknown field key '\{escape_control_string_for_message(k)}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
           )
         }
       }
@@ -955,7 +967,7 @@ fn parse_jsonl_row_indexed(
                 for ek, _ in entry {
                   if ek != "sign" && ek != "pad" {
                     return Err(
-                      "__nibbles['\{k}'] has unknown key '\{ek}' (only 'sign' and 'pad' are accepted); a misspelled key would silently drop the nibble declaration",
+                      "__nibbles['\{escape_control_string_for_message(k)}'] has unknown key '\{escape_control_string_for_message(ek)}' (only 'sign' and 'pad' are accepted); a misspelled key would silently drop the nibble declaration",
                     )
                   }
                 }
@@ -1103,7 +1115,7 @@ fn parse_jsonl_row_indexed(
                   Some(bs) => float_raw[k] = bs
                   None =>
                     return Err(
-                      "__float_hex['\{k}'] is not valid hex (odd length or non-hex character): '\{h}'",
+                      "__float_hex['\{escape_control_string_for_message(k)}'] is not valid hex (odd length or non-hex character): '\{escape_control_string_for_message(h)}'",
                     )
                 }
               _ => return Err("__float_hex['\{k}'] must be a hex string")
@@ -1132,13 +1144,20 @@ fn parse_jsonl_row_indexed(
           _ => false
         }
         // 旁路键查找与字段值查询同款宽容度（CB-5）：先完整路径，失败
-        // 回退裸名。decode 导出恒为路径键；裸名后备只服务手写构造。
+        // 回退裸名 —— 且裸名只服务摊平后的**第一项**（review18 F1：旧实现
+        // 让同一个裸名被每个 OCCURS 元素各命中一次，首元素已给出下标键后
+        // 裸值还会悄悄落到第二项）。
+        let first_only = only_first_indices(split_index_suffix(field.path).1)
         let float_bypass = match float_raw.get(field.path) {
           Some(bs) => Some((field.path, bs))
           None =>
-            match float_raw.get(field.name) {
-              Some(bs) => Some((field.name, bs))
-              None => None
+            if first_only {
+              match float_raw.get(field.name) {
+                Some(bs) => Some((field.name, bs))
+                None => None
+              }
+            } else {
+              None
             }
         }
         match float_bypass {
@@ -1378,20 +1397,26 @@ fn parse_jsonl_row_indexed(
           continue
         }
         // 旁路键查找与字段值查询同款宽容度（CB-5）：先完整路径，失败
-        // 回退裸名。命中即从 map 里移除（CB-A4 对账用：剩下来的键就是
-        // 没有命中任何字段的损坏键）。
+        // 回退裸名 —— 裸名只服务第一项（review18 F1，与 field_value /
+        // only_first_indices 同一判据）。命中即从 map 里移除（CB-A4 对账用：
+        // 剩下来的键就是没有命中任何字段的损坏键）。
+        let first_only = only_first_indices(split_index_suffix(field.path).1)
         let nib = match nibbles.get(field.path) {
           Some(np) => {
             nibbles.remove(field.path)
             Some(np)
           }
           None =>
-            match nibbles.get(field.name) {
-              Some(np) => {
-                nibbles.remove(field.name)
-                Some(np)
+            if first_only {
+              match nibbles.get(field.name) {
+                Some(np) => {
+                  nibbles.remove(field.name)
+                  Some(np)
+                }
+                None => None
               }
-              None => None
+            } else {
+              None
             }
         }
         match nib {
@@ -1564,14 +1589,14 @@ fn parse_jsonl_row_indexed(
       for k in nibbles.keys() {
         if !nib_known(k) {
           return Err(
-            "__nibbles['\{k}'] does not match any field in this copybook",
+            "__nibbles['\{escape_control_string_for_message(k)}'] does not match any field in this copybook",
           )
         }
       }
       for k in float_raw.keys() {
         if !float_known(k) {
           return Err(
-            "__float_hex['\{k}'] does not match any COMP-1/COMP-2 field in this copybook",
+            "__float_hex['\{escape_control_string_for_message(k)}'] does not match any COMP-1/COMP-2 field in this copybook",
           )
         }
       }
@@ -1584,7 +1609,7 @@ fn parse_jsonl_row_indexed(
             Some(bs) => out["__tail_hex"] = Bytes(bs)
             None =>
               return Err(
-                "__tail_hex is not valid hex (odd length or non-hex character): '\{h}'",
+                "__tail_hex is not valid hex (odd length or non-hex character): '\{escape_control_string_for_message(h)}'",
               )
           }
         Some(_) => return Err("__tail_hex must be a hex string")
@@ -1620,7 +1645,7 @@ fn parse_jsonl_row_indexed(
             Some(bs) => out["__filler_hex"] = Bytes(bs)
             None =>
               return Err(
-                "__filler_hex is not valid hex (odd length or non-hex character): '\{h}'",
+                "__filler_hex is not valid hex (odd length or non-hex character): '\{escape_control_string_for_message(h)}'",
               )
           }
         Some(_) => return Err("__filler_hex must be a hex string")

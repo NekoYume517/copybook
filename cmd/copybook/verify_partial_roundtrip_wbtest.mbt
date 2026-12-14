@@ -87,7 +87,7 @@ test "CB-19-4: record-length 大于布局时结论不说 byte-identical roundtri
   cb4_write(
     cpy, dat, b"\xC1\xC2\xC3\xC4\xAA\xAA\xAA\xAA\xC5\xC6\xC7\xC8\xAA\xAA\xAA\xAA",
   )
-  let msg = verify_conclusion(4, 8, 2)
+  let msg = verify_conclusion(4, 4, 8, 2)
   assert_true(!msg.contains("byte-identical roundtrip"))
   assert_true(msg.contains("first 4"))
   assert_true(msg.contains("trailing 4"))
@@ -103,7 +103,7 @@ test "CB-19-4: record-length 等于布局时结论保持原样" {
   let dat = "_cb4_probe2.dat"
   cb4_write(cpy, dat, b"\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8")
   assert_eq(
-    verify_conclusion(4, 4, 2),
+    verify_conclusion(4, 4, 4, 2),
     "verify: 2 record(s) OK, byte-identical roundtrip",
   )
   inspect(cmd_verify(cb4_opts(cpy, dat, Some(4)), test_out), content="0")
@@ -114,11 +114,11 @@ test "CB-19-4: record-length 等于布局时结论保持原样" {
 ///|
 /// 对照组：N > 布局时结论里两个长度数字都要与实参一致（不能写死）。
 test "CB-19-4: 结论句的两个长度数字来自实参" {
-  let a = verify_conclusion(54, 108, 5)
+  let a = verify_conclusion(54, 54, 108, 5)
   assert_true(a.contains("first 54"))
   assert_true(a.contains("trailing 54"))
   assert_true(a.contains("5 record(s) OK"))
-  let b = verify_conclusion(4, 9, 3)
+  let b = verify_conclusion(4, 4, 9, 3)
   assert_true(b.contains("first 4"))
   assert_true(b.contains("trailing 5"))
   assert_true(b.contains("3 record(s) OK"))

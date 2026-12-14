@@ -585,10 +585,47 @@ fn machine_output_from_args(args : Array[String]) -> Bool {
 ///
 /// `None => eprintln(text)` 这一句仍然只能源码级守着：收集器开着时永远走
 /// `Some` 分支。真要行为级守住它得起子进程（`x/process`），收益不值依赖面。
+
+///|
+/// 诊断文本里的控制字符（C0/DEL/C1）转义成 `\xNN`。
+///
+/// review18 F2：错误消息会回显用户键名 / 数据值；不转义时 ESC 与换行可以
+/// 让 stderr 里凭空多出一条 `encode: line ...` 诊断或清屏。
+fn escape_diag_controls(text : String) -> String {
+  let mut changed = false
+  for c in text {
+    let code = c.to_int()
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
+      changed = true
+      break
+    }
+  }
+  if !changed {
+    return text
+  }
+  let digits = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+  ]
+  let sb = StringBuilder()
+  for c in text {
+    let code = c.to_int()
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
+      sb.write_string("\\x")
+      sb.write_string(digits[(code >> 4) & 0xF])
+      sb.write_string(digits[code & 0xF])
+    } else {
+      sb.write_char(c)
+    }
+  }
+  sb.to_string()
+}
+
+///|
 fn emit_diag(kind : DiagKind, text : String) -> Unit {
   if !should_emit_diag_kind(kind, diag_enabled.val) {
     return
   }
+  let text = escape_diag_controls(text)
   match diag_sink.val {
     Some(buf) => buf.push(text)
     None => eprintln(text)
@@ -1332,7 +1369,8 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
   }
   let mut checked = 0
   let mut pos = 0
-  let mut cover_len = rec_len
+  let mut min_cover_len = rec_len
+  let mut max_cover_len = 0
   while pos < data.length() {
     // **每条记录按自己的实际布局长度夹取覆盖区间**（第十五轮评审 C2）：
     // ODO 上 `rec_len` 可能等于静态上界而实际只有 6 字节，此时喂 9 字节给
@@ -1344,8 +1382,11 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
     } else {
       record_actual
     }
-    if check_len < cover_len {
-      cover_len = check_len
+    if check_len < min_cover_len {
+      min_cover_len = check_len
+    }
+    if check_len > max_cover_len {
+      max_cover_len = check_len
     }
     let rec = data[pos:pos + check_len]
     match @lib.roundtrip_check(layout, rec) {
@@ -1373,7 +1414,7 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
   // 结论句的「布局长度」用**实际覆盖长度**（`cover_len`），不是静态
   // `byte_length`（第十五轮评审 C2）：否则 ODO 上「实际只校验了 6 字节」
   // 会被说成「byte-identical roundtrip」，而每条记录还有 3 字节没参与。
-  diag(verify_conclusion(cover_len, rec_len, checked))
+  diag(verify_conclusion(min_cover_len, max_cover_len, rec_len, checked))
   EXIT_OK
 }
 
@@ -1391,15 +1432,17 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
 /// 没检查、再宣称逐字节一致」。两个数字都写出来，调用方不会把「部分校验
 /// 通过」误读成「整个文件无损」。
 fn verify_conclusion(
-  layout_len : Int32,
+  min_layout_len : Int32,
+  max_layout_len : Int32,
   rec_len : Int32,
   checked : Int32,
 ) -> String {
-  if rec_len > layout_len {
-    // 尾字节不在布局内、也就没参加往返：encode 只写 layout_len 字节/记录，
-    // 所以整个文件的 `encode(decode(bytes)) == bytes` **不成立**。这里把
-    // 两句都写出来，避免调用方把「前 L 字节一致」读成「文件无损」。
-    "verify: \{checked} record(s) OK, first \{layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
+  if rec_len > max_layout_len {
+    if min_layout_len == max_layout_len {
+      "verify: \{checked} record(s) OK, first \{min_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
+    } else {
+      "verify: \{checked} record(s) OK, first \{min_layout_len} to \{max_layout_len} byte(s) of each record roundtrip byte-identical; the trailing \{rec_len - max_layout_len} to \{rec_len - min_layout_len} byte(s) per record are outside the copybook and are NOT part of the roundtrip"
+    }
   } else {
     "verify: \{checked} record(s) OK, byte-identical roundtrip"
   }

@@ -260,7 +260,10 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   //   2. **真的被对齐**：`sync_alignment_boundary > 0` —— DISPLAY / COMP-3 上的
   //      SYNC 不产生 slack，计入就会让 NOTE 谎称「slack bytes are inserted」；
   //   3. **不是 REDEFINES 视图**：视图起点由被重定义项决定，一个字节都不插。
-  let lit : Array[FieldLayout] = []
+  // 每条代表只存一份 + 它代表的 occurrence 倍数（review18 L3）：旧实现
+  // 对组级 OCCURS 里的 FILLER 逐次 `lit.push(f)`，把全量 occurrence 物化
+  // 进数组；`OCCURS 2000001 TIMES` 的 FILLER-only 组因此吃掉几百万份副本。
+  let lit : Array[(FieldLayout, Int32)] = []
   let qualifies = fn(f : FieldLayout) -> Bool {
     f.is_synced &&
     !f.is_group &&
@@ -269,7 +272,7 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   }
   for f in self.fields {
     if qualifies(f) {
-      lit.push(f)
+      lit.push((f, 1))
     }
   }
   // **组项在 `all_fields` 里保留 `occurs`**（组级摊平只重写 `fields`），所以
@@ -300,12 +303,13 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
       // `all_fields`（`R.FILLER(1)..(n)`，各自 occurs=1），祖先前缀上没有
       // 组级 OCCURS，乘数恒为 1 —— 不会被乘两次。
       let times = filler_occurs_multiple(f.path, group_occurs)
-      for _k = 0; _k < times; _k = _k + 1 {
-        lit.push(f)
-      }
+      lit.push((f, times))
     }
   }
-  let affected = lit.length().to_int()
+  let mut affected : Int32 = 0
+  for pair in lit {
+    affected = affected + pair.1
+  }
   // **真的插了 slack 的项数**（2026-12-13 第十五轮评审，O5）：`affected` 只说
   // 「这些项的偏移按 IBM 规则算」，其中相当一部分本来就落在边界上、一个字节
   // 都没挪（`05 X PIC S9(4) COMP. 05 T OCCURS 3 TIMES. 10 Y X(2). 10 B S9(4)
@@ -316,9 +320,9 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
   // 决定 `slack bytes precede` / `already aligned` 的同一个函数）。两处各写
   // 一份判据就又是「一处按声明数、一处按叶子数」的半改形态。
   let mut inserted : Int32 = 0
-  for f in lit {
-    if sync_slack_precedes(self, f) {
-      inserted = inserted + 1
+  for pair in lit {
+    if sync_slack_precedes(self, pair.0) {
+      inserted = inserted + pair.1
     }
   }
   // 「空声明」：组项带 is_synced，但它的跨度内没有任何被点亮的**基本项**。
@@ -336,7 +340,8 @@ pub fn RecordLayout::sync_summary(self : RecordLayout) -> SyncSummary {
     let lo = g.offset
     let hi = g.offset.to_int64() + g.total_length.to_int64()
     let mut covered = false
-    for l in lit {
+    for pair in lit {
+      let l = pair.0
       let ls = l.offset
       let le = l.offset.to_int64() + l.total_length.to_int64()
       if ls >= lo && le <= hi {
@@ -470,6 +475,15 @@ fn check_numeric_pic_consistency(pic : PicClause) -> Unit raise ParseError {
             "\{label}: \{explain}; expected 1..\{scale} storage digit(s) (leading P keeps the scale larger than the stored digits)",
           )
         }
+      } else if pic.digits == 0 && scale <= 0L {
+        // review18 L5：digits=0、scale=0 的普通数值项（不是 COMP-1/2 哨兵）
+        // 只有零存储位才自洽。旧实现直接跳过，手建 storage_digits=5 得到
+        // 一个 5 字节的「9(0)」字段，报告与实际宽度打架。
+        if storage != 0L {
+          raise InvalidLayout(
+            "\{label}: \{explain}; expected 0 storage digit(s) for a zero-digit, zero-scale numeric item",
+          )
+        }
       }
     }
   }
@@ -530,8 +544,14 @@ fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
     // 编辑型的宽度**由模式串逐字符决定**，`digits` 完全不参与，所以负宽度
     // 只可能来自 Int32 回绕/异常输入；仍过一遍 `checked_pic_width`，与其余
     // 分支同一个闸门（review16 L3）。
-    Edited =>
+    Edited => {
+      if pic.pic_text == "" {
+        raise InvalidLayout(
+          "PIC Edited: empty PIC pattern has no storage width (an edited picture needs at least one character position)",
+        )
+      }
       checked_pic_width(edited_storage_len(pic.pic_text).to_int64(), pic)
+    }
     Numeric => {
       // **三个投影必须自洽**（review16 L3）：`storage_digits` 决定字节数，
       // `digits`/`scale` 决定值域与报告印刷。手建的
@@ -823,24 +843,51 @@ fn check_redefine_parentage(
 ) -> Unit raise ParseError {
   let lower_count : Map[String, Int32] = Map([])
   let raw_count : Map[String, Int32] = Map([])
+  let level_count : Map[String, Int32] = Map([])
+  let raw_level_count : Map[String, Int32] = Map([])
   for other in siblings {
     let low = other.name.to_lower()
     lower_count[low] = lower_count.get(low).unwrap_or(0) + 1
     raw_count[other.name] = raw_count.get(other.name).unwrap_or(0) + 1
+    // 层号也进 key：IBM 要求 REDEFINES 的 target 与自己**同层同父**。
+    // 旧实现只数同名兄弟，`10 H` 下的 `08 Y REDEFINES H` 也会被接受
+    // （review18 L4）。
+    let lk = low + "|" + other.level.to_string()
+    level_count[lk] = level_count.get(lk).unwrap_or(0) + 1
+    let rk = other.name + "|" + other.level.to_string()
+    raw_level_count[rk] = raw_level_count.get(rk).unwrap_or(0) + 1
   }
   for spec in siblings {
     match spec.redefines {
       Some(target_name) => {
         let want = target_name.to_lower()
-        let hits = lower_count.get(want).unwrap_or(0)
+        let want_level = spec.level
+        let hits = level_count
+          .get(want + "|" + want_level.to_string())
+          .unwrap_or(0)
         // 原实现用 `other.name != spec.name` 排掉「本项自己」（以及任何
-        // 原始名完全相同的兄弟），这里减掉同样的量。
+        // 原始名完全相同的兄弟），这里减掉同样的量（限定在同一层）。
         let self_and_twins = if spec.name.to_lower() == want {
-          raw_count.get(spec.name).unwrap_or(0)
+          raw_level_count
+          .get(spec.name + "|" + want_level.to_string())
+          .unwrap_or(0)
         } else {
           0
         }
         if hits - self_and_twins <= 0 {
+          // 区分「同父同名但层号不同」与「根本没有同名兄弟」，诊断指向
+          // 真实原因而不是笼统的 not a sibling。
+          let self_raw = if spec.name.to_lower() == want {
+            raw_count.get(spec.name).unwrap_or(0)
+          } else {
+            0
+          }
+          let other_level_hits = lower_count.get(want).unwrap_or(0) - self_raw
+          if other_level_hits > 0 {
+            raise InvalidLayout(
+              "'\{spec.name}' (level \{spec.level}) REDEFINES '\{target_name}', but the sibling named '\{target_name}' has a different level number (line \{spec.line}): COBOL requires the redefined item to have the same level number, same parent",
+            )
+          }
           raise InvalidLayout(
             "'\{spec.name}' REDEFINES '\{target_name}', but '\{target_name}' is not a sibling under the same parent item (line \{spec.line}): COBOL requires the redefined item to be in the same group (same level, same parent); cross-01 and cross-group REDEFINES are invalid",
           )
@@ -1476,7 +1523,12 @@ fn compile_field(
       // 不补这一段的后果：第 2 个元素的 SYNC 字段落在与第 1 个不同的相位上，
       // 于是「只有第一份 OCCURS 能解、其余全错位」—— 单个元素看起来完全正常，
       // 这也是它比元素内部的 slack 更难发现的原因。
-      if occurs > 1 {
+      // 判据不只 `occurs > 1`（review18 L1）：ODO 的运行期 count=1 与显式
+      // `OCCURS 1 TIMES` 的组仍然「带 OCCURS」，每个 occurrence 末尾都要补
+      // 尾部 slack；只看运行时份数会把 count=1 的 SYNC 组算短、后续字段前移。
+      let group_has_occurs = occurs > 0 &&
+        (occurs > 1 || spec.has_occurs || is_odo)
+      if group_has_occurs {
         let mut max_m = 0
         // **D1（2026-12-04 验收修复）**：最大 m 必须取「组内**任一**基本项」，
         // FILLER 也是基本项（有 PIC、占字节）—— IBM「Slack bytes within
@@ -1732,7 +1784,52 @@ pub fn compile_layout_with_counts(
 }
 
 ///|
-/// 把手建 `FieldSpec` 树上的组级 `SYNC` 向下补齐（review17 L1）。
+/// 把 Int64 乘法饱和到 `limit + 1`：预算检查只需要知道「是否超限」。
+fn sat_mul_budget(a : Int64, b : Int64) -> Int64 {
+  if a == 0L || b == 0L {
+    return 0L
+  }
+  if a > OCCURS_EXPANSION_LIMIT / b {
+    OCCURS_EXPANSION_LIMIT + 1L
+  } else {
+    a * b
+  }
+}
+
+///|
+/// 递归统计展开后的基本项出现次数（含 FILLER），饱和于超限值。
+///
+/// `OCCURS_EXPANSION_LIMIT` 原先只按 `b.leaves`（可解码叶子）计，组内只有
+/// FILLER 时 `src_count == 0` 让预算被绕过（review18 L3）：
+/// `05 G OCCURS 2000001 TIMES. 10 FILLER PIC S9(4) COMP SYNC.` 编译成功，
+/// 随后 `sync_summary` 按 occurrence 物化 200 万份。这里把 FILLER 也按其
+/// 祖先组 OCCURS 的倍数计入同一预算。
+fn count_flattened_elementary(specs : Array[FieldSpec], mult : Int64) -> Int64 {
+  let mut total = 0L
+  for s in specs {
+    let occ = if s.occurs <= 0 { 1L } else { s.occurs.to_int64() }
+    let here = sat_mul_budget(mult, occ)
+    if total > OCCURS_EXPANSION_LIMIT {
+      return OCCURS_EXPANSION_LIMIT + 1L
+    }
+    if s.children.length() == 0 {
+      total = total + here
+      if total > OCCURS_EXPANSION_LIMIT {
+        return OCCURS_EXPANSION_LIMIT + 1L
+      }
+    } else {
+      let sub = count_flattened_elementary(s.children, here)
+      total = total + sub
+      if total > OCCURS_EXPANSION_LIMIT {
+        return OCCURS_EXPANSION_LIMIT + 1L
+      }
+    }
+  }
+  total
+}
+
+///|
+/// 将手建 `FieldSpec` 树的组级 `SYNC` 向下补齐（review17 L1）。
 ///
 /// parser 的 `build_children` 已把组级 `SYNC` 用 OR 下传到每个子项
 /// （parser.mbt 的 `down_sync = e.is_synced || inherited_sync`），所以对
@@ -1886,6 +1983,15 @@ pub fn compile_layout_with_counts_mode(
     } else if end > record_len_primary {
       record_len_primary = end
     }
+  }
+  // review18 L3：摊平预算必须把 FILLER 也计进去（含其祖先组 OCCURS 倍数）。
+  // 放在逐字段/逐组检查之后：既有的叶子/组超限诊断（带 field/group 名与
+  // 精确条数）先触发，这里只兜住 FILLER-only 组绕过叶子预算的形态。
+  let flattened_total = count_flattened_elementary(specs, 1L)
+  if flattened_total > OCCURS_EXPANSION_LIMIT {
+    raise InvalidLayout(
+      "copybook: OCCURS would flatten to at least \{flattened_total} field entries (including FILLER), exceeding the flattening limit \{OCCURS_EXPANSION_LIMIT}; reduce OCCURS counts or field sizes",
+    )
   }
   let record_len = if saw_primary { record_len_primary } else { record_len_77 }
   // 没有主项（全 77 copybook）时，报告名取第一个 77 的名字。

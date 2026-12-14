@@ -684,7 +684,12 @@ fn as_decimal(
       match parse_decimal_text(s) {
         Some(d) => align_scale(d, expected_scale, offset)
         None =>
-          Err(InvalidNumeric(offset, "cannot parse '\{s}' as a decimal number"))
+          Err(
+            InvalidNumeric(
+              offset,
+              "cannot parse '\{escape_control_string_for_message(s)}' as a decimal number",
+            ),
+          )
       }
     Null =>
       // 空值写 0（COBOL 字段没有 NULL，未赋值的数值就是 0）
@@ -1153,6 +1158,62 @@ fn encode_float_bytes(
     }
     _ => ()
   }
+  // **十进制源直接一次舍入到目标格式**（review18 C1）：Text / Decimal 若
+  // 走下面的 Double 路径再进 Float::from_double / hfp_encode_short/long，
+  // 就是「先舍到 binary64、再舍到 24/56 位」的二次舍入。目标为
+  // IEEE binary32、HFP short 或 HFP long 时改走 exact 路径；IEEE binary64
+  // 仍用 @string.parse_double（它本身就是一次正确舍入）。
+  let exact_parts : (Bool, String, Int64)? = match v {
+    Text(s) =>
+      // 文档化的非有限浮点文本载体保留给旧路径（HFP 会在 hfp_encode 里
+      // 拒绝；IEEE 写出规范的 NaN/Inf 位模式）。
+      if s == "Infinity" || s == "-Infinity" || s == "NaN" {
+        None
+      } else {
+        match parse_float_decimal_parts(s) {
+          Some(parts) =>
+            if parts.1.length() > 1000 {
+              // 极端长字面量：无法容忍超大 BigInt 时退回正确舍入的
+              // parse_double（binary64 一次舍入），仅在此超长输入上可能
+              // 出现目标精度二次舍入，属已声明的极端边界。
+              None
+            } else {
+              Some(parts)
+            }
+          None =>
+            return Err(
+              InvalidNumeric(
+                offset,
+                "cannot parse '\{escape_control_string_for_message(s)}' as a float",
+              ),
+            )
+        }
+      }
+    Decimal(dd) =>
+      Some((dd.negative, dd.magnitude_digits(), -dd.scale.to_int64()))
+    _ => None
+  }
+  match exact_parts {
+    Some(parts) if mode == Hfp || !double_precision =>
+      match
+        encode_decimal_float_exact(
+          offset,
+          parts.0,
+          parts.1,
+          parts.2,
+          double_precision,
+          mode,
+        ) {
+        Ok(bs) => {
+          for i, b in bs {
+            w.set(offset + i, b)
+          }
+          return Ok(())
+        }
+        Err(e) => return Err(e)
+      }
+    _ => ()
+  }
   // **字面量「非零」这件事必须在塌成 double 之前记下来**（C1，第十四轮评审）：
   //
   //     {"R.F1":1e-309}  → exit 1  smallest IBM HFP magnitude (2^-260)
@@ -1236,7 +1297,12 @@ fn encode_float_bytes(
               1.0 / 0.0
             }
           } else {
-            return Err(InvalidNumeric(offset, "cannot parse '\{s}' as a float"))
+            return Err(
+              InvalidNumeric(
+                offset,
+                "cannot parse '\{escape_control_string_for_message(s)}' as a float",
+              ),
+            )
           }
         }
       } noraise {

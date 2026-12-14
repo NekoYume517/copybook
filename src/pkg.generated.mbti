@@ -186,6 +186,7 @@ pub(all) struct FieldSpec {
   redefines : String?
   occurs : Int32
   occurs_min : Int32
+  has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
   children : Array[FieldSpec]

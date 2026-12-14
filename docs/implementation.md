@@ -400,4 +400,25 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 （手建 slot 与 PIC 不符先报 `FieldOutOfBounds`）。
 
 回归：`src/review17_*.mbt`（29 条，`moon test` 全绿）；文档计数锁见
-`cmd/copybook/doc_test_count_lock_wbtest.mbt`。
+`cmd/copybook/doc_count_lock_wbtest.mbt`。
+
+## 17. 第十八轮（第六轮评审）：解析边界、ODO 类型与精确浮点
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| 十进制 → IEEE32 / HFP short / HFP long | 直接从 `C×10^E` 的有理数用 BigInt 做一次最近偶数舍入（`src/float_exact.mbt`）；`16777217.000000001` → `4b800001`；HFP short `1.000000476837158204` → `41100001`；HFP long `8 + 2^-53 + tiny` → `4180000000000001` | 先转 binary64 再舍入，中点处错 1 ulp |
+| 浮点文本 | 只认十进制字面量（可选符号/指数/行首小数点）或 `Infinity` / `-Infinity` / `NaN`；`1_000` / `inf` / `nan` 拒绝 | `@string.parse_double` 的主机扩展拼写被接受，IEEE 静默写 Inf/NaN |
+| JSONL 字符串非有限值 | 仅 COMP-1/COMP-2 字段转换；numeric-edited 的 `"Infinity"` 保持文本，`verify` 与 encode 一致 | 任何字段都转 Float，edited 往返失败 |
+| 旁路裸名 | `__nibbles` / `__float_hex` 的裸名只服务摊平后的第一项（显式下标键优先） | 裸名被第二个 OCCURS 元素重复消费，静默写错字节 |
+| 解析期拒绝 | 裸 `SIGN` / `SIGN IS`；88 VALUE 列表未知 token；ODO 目标是非数值/编辑型/带小数/OCCURS/自身/表内项；REDEFINES 目标层号不同 | 接受后静默忽略/运行期报错 |
+| 解析期接受 | `VALUE .5` / `-.5`；自由格式行首 6 位以上数字字面量不再误判定长 | 词法/格式误判拒绝 |
+| SYNC 组 | 带 OCCURS（含 ODO count=1、显式 OCCURS 1）的组每 occurrence 补尾部 slack；`FieldSpec.has_occurs` 记录声明 | 只在运行时 `occurs > 1` 时补，count=1 后续字段前移 |
+| FILLER-only OCCURS | 摊平总预算计入 FILLER（含祖先组倍数）；`sync_summary` 用「代表 + 倍数」累计，不物化 occurrence | 绕过 2,000,000 条预算并按 occurrence 物化 |
+| 手建 PIC | `digits=0, scale<=0` 要求 `storage_digits=0`；Edited 空 `pic_text` 拒绝 | 接受 5 字节的 `9(0)` 与 0 字节的 EDITED |
+| 错误消息 | JSONL/encode 消息与 CLI 诊断转义 C0/DEL/C1 为 `\xNN` | ESC/换行原样进 stderr，可伪造诊断行 |
+| verify 结论 | 混合 ODO 覆盖长度报 `first A to B … trailing C to D` | 用最小覆盖长度声称固定尾字节都在 copybook 外 |
+| 表格 | U+3099/U+309A 与更多 Mn/零宽区间记 0；C1 控制字符转义 | 组合符记 2 列、C1 原样写出 |
+| `FieldSpec` | 新增 `has_occurs : Bool`（区分 `OCCURS 1` 与未写） | 两者数值同形 |
+
+回归：`src/review18_*`（16 条）+ `cmd/copybook/review18_cli_wbtest.mbt`（3 条），共 19 条；
+文档计数锁见 `cmd/copybook/doc_test_count_lock_wbtest.mbt`。

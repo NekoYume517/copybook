@@ -166,7 +166,9 @@
 - **`Decimal::from_parts` 的 scale 不受上面那些申报域限制**（0.1.17）：那是
   库层调用方自己造的值，判据是**二进制浮点的真实值域**——`|scale| <= 308` 按最近偶数
   一次正确舍入（第五轮评审：走规范十进制文本交给 `@string.parse_double`，不再用
-  `pow10` 循环累乘；`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，
+  `pow10` 循环累乘；第十八轮起，IEEE binary32 与 HFP short/long 直接从十进制
+  有理数用 BigInt 做一次正确舍入，避免先经 binary64 的二次舍入；
+  `Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，
   与 JSONL `1e-23` 同字节）；`scale = 309` 落成 IEEE binary64 的**真 denormal**（10^-309
   本来就可表示，最小 denormal 约 `4.94e-324`），不再按 `scale > 308` 短路成 `+0`；
   `|scale|` 超出 binary64 值域（`2000000000`、`-309`）报错，不再静默写 0 / `+Inf`。
@@ -210,11 +212,11 @@
 | 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | 解析期报错（0.1.17）：字符类没有符号位、隐含小数点与缩放位；旧实现静默丢弃，字段变窄、其后偏移整体前移 |
 | `OCCURS ... DEPENDING ON` 的目标名不存在（拼错） | 解析期报错（0.1.17）：报错点名最接近的可用名字；旧实现 layout 按上界静默展开 |
 | `SIGN` on `COMP` 族 | 接受并忽略（符号在表示内部，不加字节） |
-| 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` / `SIGN SEPARATE LEADING` | 解析期报错（0.1.18）：IBM 的语法是 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`，位置词必需；`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头，缺了它字节布局无从确定 |
+| 裸 `SIGN` / `SIGN IS` / `SIGN IS VALUE 1`、裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` / `SIGN SEPARATE LEADING` | 解析期报错（0.1.18 / 第十八轮补齐裸 SIGN）：IBM 的语法是 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`，位置词必需；`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头，缺了它字节布局无从确定 |
 | `SIGN` 写在**编辑型** PIC 上（`PIC 9(3)- SIGN IS TRAILING`） | 解析期报错（0.1.18）：编辑型的符号位置由模式串自身表达（`+` / `-` / `CR` / `DB`），独立 `SIGN` 没有落点。旧实现只拒 `SEPARATE` 一种，`LEADING` / `TRAILING` 照收后原地丢弃 |
 | `VALUE` / `VALUES` 写在**组项**上 | 解析期报错（0.1.18）：组项不占存储，没有位置承载它 |
 | `88` / `66` 条目缺句点、`88` 不写 `VALUE` | 解析期报错（0.1.18）：缺句点会被当成下一条的残留（旧实现静默吞掉整条，记录变短而 `encode` 照写）；`level-88` 必须用 `VALUE` / `VALUES` 列举取值 |
-| `DEPENDING ON` 的目标变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后）或同名无法唯一解析 | 解析期报错（0.1.18）：IBM 规定 object 不能变址；同名时要求写限定名，猜一个会让 `decode` 读错计数器 |
+| `DEPENDING ON` 的目标变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后）、目标是表项自身/表项内部/含 OCCURS 的项、目标不是无小数数值基本项（PIC X、编辑型、带小数、COMP-1/2）或同名无法唯一解析 | 解析期报错（0.1.18 / 第十八轮补齐类型与自身约束）：IBM 规定 object 是独立的整数基本项、不能变址；同名时要求写限定名，猜一个会让 `decode` 读错计数器 |
 | 重复字段路径（如两个同名 `01`、重复的 `OCCURS` 路径） | 布局阶段报 `duplicate field path`（数据面无法区分两个同路径值） |
 | 多个 `01` 并列拼接 | 不做：按 IBM 隐式重定义共享起点（见 2） |
 | 手工构造的 `PicClause` 超过 38 位 | decode/encode 显式报错（表示层上限，两侧对称） |
@@ -263,6 +265,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.21` | 2026-12-15 | 第六轮评审（四面并行）：解析期补齐裸 `SIGN` 拒绝、行首小数 `VALUE .5` 接受、自由格式数字字面量不再误判定长、88 未知 token 报错、ODO 目标必须是独立无小数数值基本项、REDEFINES 层号校验；布局补齐 count=1 SYNC 组尾部 slack、FILLER 摊平预算（含 `FieldSpec.has_occurs` 新字段）、手建 PIC 自洽漏口；数值补齐 IEEE32/HFP short/long 的十进制一次舍入（BigInt）、浮点文本文法收紧、非有限文本仅限浮点字段；JSONL 旁路裸名仅第一项、错误消息控制字符转义；verify 混合 ODO 覆盖区间；表格 C1 转义与组合符宽度。测试 1448 → 1467。 |
 | 未发版（第十七轮） | 2026-12-14 | 第五轮评审的文档收口。**数值桥**：`Decimal` → COMP-1/COMP-2 改走规范十进制文本一次正确舍入（`Decimal::from_parts(1,23)` = `3b282db34012b251`，与 JSONL `1e-23` 同字节）；38 位系数上限改到 scale 对齐之后判（`PIC 9(31) COMP-3` 收 `1.000…0`）；COMP-2 有限字面量上溢报 `value overflows COMP-2`。**编辑型 / BWZ / JUSTIFIED**：numeric-edited 只接受文本单元格（数值单元格报 `TextNotEncodable`）；带符号 BWZ 的 `-0` 写全 `0x40`（decode 的非空格零形态仍原样写回）；非字符项上 `JUSTIFIED LEFT` 解析期拒绝。**布局 / 渲染 / 索引**：手建 `FieldSpec` 的组级 SYNC 在 `compile_layout` 下传（`group_usage` 仍只供 parser）；`find` 查表全 miss 后线性扫描兜底；`render_jsonl` / `render_table` 跳过越界字段；`render_table` 对手建 `occurs > 1` 逐元素展开；`render_jsonl` 与 `__nibbles` / `__float_hex` 按 `PATH(i)` 逐元素。**解析 API**：`parse_pic_clause` 大小写不敏感并补录条目。**文档订正**：`InvalidNational` 的「奇数字节」触发不可达；EBCDIC `0x00..0x3F` 不是纯 C0；`JUSTIFIED RIGHT` 全空白 decode 返回 `""`；`decode_record_ordered` 列数措辞。 |
 | 未发版（第十六轮） | 2026-12-14 | 第四轮评审的文档收口。**公开 API**：`compile_layout_with_counts(_mode)` 公开、`LayoutIndex` + `RecordLayout.index`、`DecodeError::InvalidRecordLength`、`decode_records(..., whole_record_bytes?)`（默认只挂空洞载体）。**布局**：ODO 重编译保留 `float_mode`；多个 `01` 的第 2 个起登记为视图；手建 `PicClause` 的 `digits`/`scale`/`storage_digits` 必须自洽（负宽度同一条 `checked_pic_width`）；`find` 改查预存索引（四步判据不变）。**数据面**：`decode_record_ordered` 列数按静态 `layout.fields` 的 `occurs` 展开计（ODO 收缩时置 `Null`）；`roundtrip_check` 的 cover 用实际布局长度；空数据 → `RecordTooShort`；`hfp_decode_short/long` 短输入返回 0；NATIONAL 代理对在 encode 侧归 `InvalidNational`。**显示 / JSONL**：表格 `Null` 印 `<null>`、COMP-1/2 的 `Text` 与 JSONL 同形、ODO 富余键不再被 `render_jsonl` 删除、手建 `occurs>1` 的 `PATH(i)` 键可解析、坏 JSON 带行列位置、重复键改由 `@json.parse(reject_duplicate_keys=true)` 预筛（转义拼写仍判重）、超范围指数不再静默变 0、encode 第二阶段错误带行号、wasm-gc 上 `--record-length` 真丢字节时拒绝输出 |
 | `0.1.18` | 2026-12-13 | 第十五轮评审（深水第二轮，18 条代码缺陷 + 文档收口）。**解析期收窄**：`SIGN` 语法按 IBM 收窄到 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`（裸 `SEPARATE` 与错序写法拒绝）；编辑型 PIC 上写任何 `SIGN` 拒绝；`88` / `66` 条目缺句点拒绝并点名级别号；`88` 不写 `VALUE` 拒绝；组项上的 `VALUE` 拒绝；编辑型 PIC 的位置判据补齐（`P` 连续段 / 至少 1 个数字位 / 逗号在小数点左侧 / `+`- 一段同字符在最左或最右端）；`DEPENDING ON` 的目标必须唯一解析且不可变址。**合法面变宽**：限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`）可用。**数据面**：`decode_record_ordered` 与 `decode_record` 同语义（重定义视图解不出即 `Null`）；浮点 `-0` 在 `render_table` / `to_display` / `Show` 上保真；`RecordLayout::find` 的查询域写成四步规则；`FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 改存唯一绝对路径（值语义变更）；`SyncSummary` 新增 `inserted_slack`、新增 `layout_sync_warning_for`，SYNC 的 `NOTE:` 按「有没有真的插入 slack」分两支；组级 `OCCURS` 里 FILLER 的 SYNC 计数按祖先前缀的展开倍数。**JSONL / 报告**：重复 JSON 键解析期拒绝；`render_jsonl` 对同一行幂等、数值类字段再渲染仍是 JSON number、ODO 重编译失败时不编造 `null` 键；编辑型 TYPE 列回放源模式串。**CLI**：`--out` 补内容同一性判据；ODO 上 `--record-length` 的警告与 `verify` 的覆盖区间改用该记录的实际布局长度；`decode` 不再用记录级错误替换文件级错误；未知子命令带 `--help` 报 `unknown subcommand` |

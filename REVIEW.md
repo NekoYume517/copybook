@@ -370,3 +370,57 @@ wasm-gc 诊断落点、**新增 §6.1「同一行再渲染一次」与 §6.2「�
 新增拒绝项、`SIGN` 语法、`TO` 定长读法）、`README.md`（版本、轮次号、支持子集、编辑型位置判据）、
 `docs/implementation.md`（`SIGN … SEPARATE` 字节数、编辑型位置、§13/§14 两条新增）、
 `INVARIANTS.md`（P-12…P-18、C-10）、`PLAN.md` 与 `docs/DEMO.md`（测试条数 1324）。
+
+---
+
+## 11. 第十八轮（2026-12-15，第六轮评审 · 四面并行）
+
+评审对象 `0.1.20` → 修完发 `0.1.21`。四个独立副本、四个新面并行：真实世界面对面
+的 COBOL 语法/词法与解析器、数值与编码的 Python oracle 差分、布局几何/ODO/手建 API、
+CLI/JSONL/渲染与模糊测试。共修 17 条，测试 1448 → 1467。
+
+### 11.1 修掉的 17 条
+
+| # | 面 | 缺陷 | 修法 / 锁 |
+|---|---|---|---|
+| C1 | codec | 十进制 → IEEE32 / HFP short / HFP long 经 binary64 二次舍入，中点错 1 ulp | 新增 `src/float_exact.mbt`：BigInt 精确有理数一次最近偶数舍入；`review18_codec_jsonl_test` + 独立 Python oracle 1,934 例差分 |
+| C2 | codec | JSONL 把任何字段的 `"Infinity"`/`"NaN"` 转 Float，numeric-edited 往返失败 | 只在 COMP-1/COMP-2 字段转换 |
+| C3 | codec | 浮点文本接受 `1_000` / `inf` / `nan`（IEEE 静默写 Inf/NaN） | 十进制文法预校验，仅放行 `Infinity`/`-Infinity`/`NaN` |
+| P2 | parser | 裸 `SIGN` / `SIGN IS` 被接受并静默按 TRAILING | 位置词必需，解析期拒绝 |
+| P3 | lexer | 合法 `VALUE .5` / `-.5` 被拒 | `.` 后紧跟数字按小数开头 |
+| P4 | lexer | 自由格式行首 6 位以上数字字面量被误判定长格式 | 定长信号要求第 7 列是合法指示符 |
+| P6 | parser | 88 VALUE 列表遇未知 token 静默 break，`THUR 'Z'` 被吞 | 列表结束后意外 token 报语法错 |
+| P5/L2 | parser | ODO 目标可为自身/表内项/含 OCCURS 项/PIC X/编辑型/带小数/COMP-1/2 | 解析期要求独立、无 OCCURS、无小数数值基本项 |
+| L4 | layout | REDEFINES 不校验目标层号相同 | 同父 + 同层（O(n) 计数表），区分诊断 |
+| L1 | layout | OCCURS 组 count=1（ODO 或显式 OCCURS 1）丢尾部 SYNC slack | 按声明 OCCURS 判定；`FieldSpec.has_occurs` 新字段 |
+| L3 | layout | FILLER-only OCCURS 绕过摊平预算，`sync_summary` 按 occurrence 物化 | 总预算计入 FILLER；`sync_summary` 代表 + 倍数算术 |
+| L5 | layout | 手建 `digits=0,scale<=0,storage>0` 与空模式串 EDITED 自洽漏口 | 要求 storage=0 / 拒空 EDITED |
+| F1 | jsonl | `__nibbles`/`__float_hex` 裸名在首元素有下标键后落到第二元素，静默写错字节 | 裸名只服务 `only_first_indices` 的第一项 |
+| F2 | jsonl/CLI | 错误消息原样回显键名/数值里的 ESC、换行，stderr 可被注入 | `escape_control_string_for_message` + CLI 诊断出口转义 C0/DEL/C1 |
+| F3 | CLI | verify 用最小覆盖长度声称固定尾字节都在 copybook 外（混合 ODO 记录时撒谎） | 输出覆盖区间 `first A to B … trailing C to D` |
+| F4 | output | U+3099/U+309A 等组合符算 2 列，PIC N 表格错位 | 零宽区间补齐并先于宽区间判定 |
+| F5 | output | 表格漏转义 C1（U+0085/U+009B） | 转义判据扩到 U+007F..U+009F |
+
+### 11.2 排除 / 维持
+
+- **`REDEFINES` 必须紧邻前项**：子代理报为缺陷，但 `README.md` §「已声明的简化」明确
+  不做该校验，按项目自己的书面契约排除，不重复开单。
+- **HFP COMP-2 的 56 位尾数精度**：子代理给的第三条复现（1 + 2^-56 → 末位进一）本身算错了
+  —— HFP long 在 1.0 处规格化首十六进制位为 1，实际 ulp 是 2^-52（53 位精度），该字面量
+  正确舍入就是 1.0。真正需要 56 位精度的区间在首十六进制位 ≥ 2（如 8.0，ulp=2^-52）；
+  用 `8 + 2^-53 + tiny → 4180000000000001` 重写回归。
+- **超长十进制文本（>1000 有效位）**：精确路径退回 `parse_double`，避免无界 BigInt；
+  文档记为极端边界，常规 38 位定点与 ≤1000 位文本都走精确路径。
+- **ODD/文档中已声明的取舍**（重复 `01` 隐式重定义、`group_usage` 不继承、`occurrence` 列头
+  不带下标等）维持不变。
+
+### 11.3 验证
+
+- `moon test`：1467 / 1467（wasm 默认）；`moon check` / `moon fmt --check` / `moon info` 干净。
+- 新增独立差分：Python `fractions.Fraction` oracle 对 COMP-1 IEEE32 / COMP-1 HFP / COMP-2 HFP
+  的边界中点 + 随机值共 **1,934 例**逐字节一致（中点、紧邻中点上方、下溢、溢出附近）。
+- 修复项全部有回归：`src/review18_parser_test.mbt`（6）、`review18_layout_test.mbt`（3）、
+  `review18_codec_jsonl_test.mbt`（5）、`review18_output_wbtest.mbt`（2）、
+  `cmd/copybook/review18_cli_wbtest.mbt`（3），共 19 条。
+- API 变更：`FieldSpec` 新增 `has_occurs : Bool`（0.x 值语义变更，写入 CHANGELOG/API）；
+  `pkg.generated.mbti` 已重新生成。

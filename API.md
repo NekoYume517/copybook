@@ -108,6 +108,7 @@ pub(all) struct FieldSpec {
   redefines : String?
   occurs : Int           // 默认 1；OCCURS 1 TO 5 取上界 5
   occurs_min : Int       // OCCURS 1 TO 5 取下界 1；**无 TO 时也是 1**（IBM: "If integer-1 is omitted, a value of 1 is assumed"）
+  has_occurs : Bool      // 本项确实写了 OCCURS（区分 `OCCURS 1` 与未写；review18，手建时置 true 才能让 count=1 的组也补尾部 SYNC slack）
   occurs_depending_on : String?
   value_literal : String?
   children : Array[FieldSpec]
@@ -569,11 +570,14 @@ pub fn Decimal::as_int64(self : Decimal) -> Int64?          // 追加（0.1.11�
 > CLI 侧同一判据可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 > `00 00 B8 15 72 68 FD AF`（非零 denormal）。回归：`src/decimal_float_scale_test.mbt`。
 >
-> **`Decimal` → COMP-1/COMP-2 的舍入（第五轮评审）**：幅值先转成规范十进制文本，
-> 交给 `@string.parse_double` 做一次最近偶数舍入，不再用 `pow10` 循环累乘 `10.0`
-> （`scale >= 23` 曾差 1 ulp）。`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为
+> **`Decimal` → COMP-1/COMP-2 的舍入（第五轮评审，第十八轮补齐低精度目标）**：幅值先转成规范十进制文本。IEEE binary64 交给 `@string.parse_double` 做一次最近偶数舍入（不再用 `pow10` 循环累乘 `10.0`，`scale >= 23` 曾差 1 ulp）；**IEEE binary32、HFP short、HFP long** 目标精度低于 binary64，经 binary64 中转会构成二次舍入，第十八轮起改为直接从十进制有理数用 BigInt 做一次最近偶数舍入（`src/float_exact.mbt`）。`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为
 > `3b282db34012b251`，与 JSONL 文本 `1e-23` 同字节；`1e-308` → `000730d67819e8d2`、
-> `1e308` → `7fe1ccf385ebc8a0`。回归：`src/review17_n1_decimal_float_test.mbt`。
+> `1e308` → `7fe1ccf385ebc8a0`。回归：`src/review17_n1_decimal_float_test.mbt`、
+> `src/review18_codec_jsonl_test.mbt`。
+>
+> **浮点文本单元格只认十进制字面量（第十八轮）**：`"1_000"` / `"inf"` / `"nan"` 等
+> 主机 `parse_double` 扩展不再放行；文档化的 `"Infinity"` / `"-Infinity"` / `"NaN"`
+> 只对 COMP-1/COMP-2 字段生效（其他字段保留文本）。
 
 > **无符号字段上的符号半字节只有 10 / 12 / 14 / 15（0.1.17）**：`Decimal.sign_nibble`
 > 记录 decode 实际读到的半字节，但「可能读到哪些」按字段符号性收敛。无符号字段
@@ -775,6 +779,9 @@ pub fn roundtrip_check(layout : RecordLayout, record : BytesView) -> Result[Int3
 逐元素匹配（第一项仍可裸名）；`render_table` 每元素一列、列头为 `PATH(k)`。
 `parse_jsonl_row` 的逐元素键与旁路键因此能与 decode 的键集一致。回归：
 `src/review17_occurs_jsonl_bypass_test.mbt`、`src/review17_l4_table_occurs_test.mbt`。
+**裸名只服务第一项（第十八轮）**：`__nibbles` / `__float_hex` 的裸名回退现在只在
+摊平后下标全为 `(1)` 的元素上尝试，且显式下标键优先；此前首元素给出 `R.F(1)` 后
+裸名 `F` 又落到第二元素，exit 0 写出错误字节。回归：`src/review18_codec_jsonl_test.mbt`。
 
 > **`BLANK WHEN ZERO` 的零形态（第五轮评审）**：带符号字段的负零也按 BWZ 写全
 > `0x40`（`{"R.A":-0}` 在 `PIC S9(3) BLANK WHEN ZERO` 上 → `40 40 40`，以前是
@@ -791,8 +798,9 @@ pub fn render_jsonl(layout : RecordLayout, rows : Array[Map[String, CellValue]])
 /// 定宽文本表格（给人看）
 ///
 /// 列宽按**显示宽度**算（2026-12-13 第十一轮引入，第十二轮补齐）：East Asian
-/// Wide/Fullwidth 记 2 列、组合符/零宽记 0、其余 1。控制字符先转义成 `\xHH`
-/// 再参与宽度计算。
+/// Wide/Fullwidth 记 2 列、组合符/零宽记 0、其余 1。控制字符（C0 / DEL / C1，
+/// U+0000..U+001F、U+007F..U+009F）先转义成 `\xHH` 再参与宽度计算；组合符
+/// 零宽区间含 U+3099/U+309A（第十八轮）。
 /// 第十一轮只把**填充**改成了 display_width，列宽本身仍按码点数取 max，
 /// 于是 CJK 单元格比列宽还宽、表头与分隔线仍错位；0.1.16 把取 max 也换成
 /// display_width（回归：`src/review13_table_width_display_wbtest.mbt`）。
@@ -1433,6 +1441,9 @@ verify: 1 record(s) OK, first 6 byte(s) of each record roundtrip byte-identical;
 旧实现按静态上界 9 算，于是 decode 一个字都不警告（那 3 字节看起来在布局内），
 `verify` 反而报越界的 `byte mismatch at offset 9` —— 同一份数据两条命令互相矛盾。
 回归：`cmd/copybook/review15_c2_odo_record_length_wbtest.mbt`。
+**混合 ODO 长度（第十八轮）**：同一文件各条记录的实际布局长度不同时，结论句报告
+覆盖区间：`first A to B byte(s) … trailing C to D byte(s)`，不再用最小覆盖长度
+声称每条固定的尾部字节都在 copybook 之外。回归：`cmd/copybook/review18_cli_wbtest.mbt`。
 
 **`--record-length` 是权威，不给才自动推导**（2026-12-10 评审）：
 - 不给时，非 ODO 布局取 `layout.byte_length`；带 `OCCURS DEPENDING ON` 的

@@ -165,6 +165,13 @@ pub(all) struct FieldSpec {
   redefines : String?
   occurs : Int32 // 默认 1；OCCURS 1 TO 5 取上界 5
   occurs_min : Int32 // OCCURS 1 TO 5 取下界 1；**省略最小值时也是 1**（IBM：a value of 1 is assumed）
+  /// 本项**确实写了** OCCURS 子句（不区分上界是否为 1）。
+  ///
+  /// `occurs == 1` 与「没写 OCCURS」在数值上同形，但 IBM 的 SYNC 规则不同：
+  /// 带 OCCURS 的组每个 occurrence 末尾都要补尾部 slack，即使只展开 1 份
+  /// （review18 L1）。parser 如实置位；手建 FieldSpec 若写出 `occurs > 1`
+  /// 或 `occurs_depending_on`，布局层仍按「带 OCCURS」处理。
+  has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
   children : Array[FieldSpec]
@@ -213,6 +220,7 @@ priv struct RawEntry {
   redefines : String?
   occurs : Int32
   occurs_min : Int32
+  has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
   group_usage : Usage?
@@ -582,6 +590,7 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
       redefines: entry.redefines,
       occurs: entry.occurs,
       occurs_min: entry.occurs_min,
+      has_occurs: entry.saw_occurs,
       occurs_depending_on: entry.occurs_depending_on,
       value_literal: entry.value_literal,
       group_usage: entry.group_usage,
@@ -762,6 +771,65 @@ fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
             e.col,
             "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）是 level-77 stand-alone 项：77 级项不属于任何 01 记录，它的字节既不被 decode 读也不被 encode 写，元素个数也就无从从记录里得到。请把这个计数器放进记录（例如移到 01 之下、变长表之前）",
           )
+        }
+        // (a00) **不能是表项自身或它的下属项**（review18 L2）：IBM 要求
+        // DEPENDING ON 的对象是独立的整数基本项。目标等于表项、或目标位于
+        // 表项内部时，元素个数取决于表自己解出来的值（循环定义）。
+        if idx == k {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}' 就是 OCCURS 表项自身：IBM 规定 DEPENDING ON 的对象必须是另一个独立的整数基本项，不能是表项本身",
+          )
+        }
+        let mut inner_anc = parents[idx]
+        while inner_anc >= 0 {
+          if inner_anc == k {
+            raise SyntaxError(
+              e.line,
+              e.col,
+              "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）位于 OCCURS 表项自身之内：IBM 规定 DEPENDING ON 的对象不能变址，不能是表项自己的下属项",
+            )
+          }
+          inner_anc = parents[inner_anc]
+        }
+        // (a01) **对象必须是无小数的基本数值项**（review18 L2）。旧实现
+        // 接受 PIC X 计数器 / 带自身 OCCURS 的表 / 自引用表：parse 与
+        // layout 成功，decode 却把 EBCDIC 文本 "2" 当次数或到运行期才报
+        // 不相干的类型错。
+        if flat[idx].has_occurs ||
+          flat[idx].occurs > 1 ||
+          flat[idx].occurs_depending_on is Some(_) {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）是 OCCURS 表项（或含 ODO 的项）：IBM 规定 DEPENDING ON 的对象不能变址，必须是独立的标量数据项",
+          )
+        }
+        match flat[idx].pic {
+          Some(target_pic) => {
+            let integer_ok = match target_pic.category {
+              Numeric =>
+                match target_pic.usage {
+                  Comp1 | Comp2 => false
+                  _ => target_pic.scale == 0
+                }
+              _ => false
+            }
+            if !integer_ok {
+              raise SyntaxError(
+                e.line,
+                e.col,
+                "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）的 PIC 不是整数数值项（类别 \{target_pic.category.name()}，scale \{target_pic.scale}）：IBM 规定 DEPENDING ON 的对象必须是整数基本项（例如 PIC 9(2) / S9(2) DISPLAY、COMP、COMP-3 或 COMP-5；不能是字符、编辑型、带小数位或 COMP-1/COMP-2）",
+              )
+            }
+          }
+          None =>
+            raise SyntaxError(
+              e.line,
+              e.col,
+              "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标 '\{target}'（= '\{paths[idx]}'）是组项而不是基本项：IBM 规定 DEPENDING ON 的对象必须是整数基本项",
+            )
         }
         // (a) **不能是变址项**：上溯路径里不能有 OCCURS n>1 的祖先。
         let mut anc = parents[idx]
@@ -1410,6 +1478,7 @@ fn build_children(
       redefines: e.redefines,
       occurs: e.occurs,
       occurs_min: e.occurs_min,
+      has_occurs: e.has_occurs,
       occurs_depending_on: e.occurs_depending_on,
       value_literal: e.value_literal,
       children: kids,
@@ -1678,6 +1747,13 @@ fn parse_entry_clauses(
           tok.line,
           tok.column,
           "SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]，LEADING/TRAILING 是必需词（SEPARATE 只说明符号独占一个字节、不说明它在哪一头）。请写成 SIGN IS LEADING SEPARATE（符号字节在数字之前）或 SIGN IS TRAILING SEPARATE（符号字节在数字之后）",
+        )
+      }
+      if !saw_where {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "SIGN 子句缺少 LEADING 或 TRAILING：IBM 的语法是 SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]，位置词必需。请写成 SIGN IS LEADING、SIGN IS TRAILING、SIGN IS LEADING SEPARATE 或 SIGN IS TRAILING SEPARATE",
         )
       }
       continue
@@ -2512,6 +2588,18 @@ fn parse_condition_values(
         }
       _ => break
     }
+  }
+  // 没走到句点/EOF，也不是下一条数据项（那是缺句点的另一分支，交给
+  // skip_to_dot 报）：说明 88 的 VALUE 列表里出现了不认识的 token。
+  // 旧实现 `_ => break` 后由 skip_to_dot 静默吞掉剩余内容，拼错的
+  // `THRU`（如 `THUR 'Z'`）让 ConditionName.values 静默变窄、exit 0。
+  if !p.at_eof() && !p.at_dot() && !looks_like_entry_start(p) {
+    let t = p.peek()
+    raise SyntaxError(
+      t.line,
+      t.column,
+      "88 级条件名 '\{cond_name}' 的 VALUE 列表里出现意料之外的 \{t.kind.describe()}：取值只能是字面量、比喻常量或 THRU 范围；请检查拼写（例如 THRU）或补齐句点",
+    )
   }
   if out.length() == 0 {
     raise SyntaxError(

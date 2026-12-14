@@ -248,7 +248,7 @@ fn is_blank(c : Char) -> Bool {
 /// 其余字符原样返回 —— 净化只针对控制字符，既有消息文本不变。
 fn escape_control_for_message(c : Char) -> String {
   let code = c.to_int()
-  if code < 0x20 || code == 0x7F {
+  if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
     let digits = [
       "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e",
       "f",
@@ -258,6 +258,38 @@ fn escape_control_for_message(c : Char) -> String {
     return "\\x\{hi}\{lo}"
   }
   c.to_string()
+}
+
+///|
+/// 把整段用户输入里的控制字符（C0/DEL/C1）转义成 `\xNN`，用于错误消息回显。
+///
+/// review18 F2：JSONL 的重复键 / 未知键 / 非法数值原文会把 ESC 与换行原样
+/// 拼进诊断，stderr 因此可被数据注入（伪造第二条 `encode: ...` 行）。
+fn escape_control_string_for_message(s : String) -> String {
+  let mut sb : StringBuilder? = None
+  for c in s {
+    let code = c.to_int()
+    let is_control = code < 0x20 || (code >= 0x7F && code <= 0x9F)
+    if is_control {
+      match sb {
+        Some(b) => b.write_string(escape_control_for_message(c))
+        None => {
+          let b = StringBuilder()
+          b.write_string(escape_control_for_message(c))
+          sb = Some(b)
+        }
+      }
+    } else {
+      match sb {
+        Some(b) => b.write_char(c)
+        None => ()
+      }
+    }
+  }
+  match sb {
+    Some(b) => b.to_string()
+    None => s
+  }
 }
 
 ///|
@@ -372,7 +404,24 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
         }
       }
       if all_digits {
-        return (true, true, None)
+        // 「前 6 列全数字」只是序号区的信号，第 7 列还必须**是合法指示符**
+        // 或该行到第 6 列结束。否则自由格式里行首的 6 位以上数字字面量
+        // （如换行书写的 `123456789012.`）会把整份文件翻成定长格式：
+        // 第 7 列 '7' 被当序号后的指示符、列 8 起被截成代码（review18 P4）。
+        let indicator_ok = if cs.length() <= 6 {
+          true
+        } else {
+          let ind = cs[6]
+          is_blank(ind) ||
+          ind == '-' ||
+          ind == '*' ||
+          ind == '/' ||
+          ind == 'D' ||
+          ind == 'd'
+        }
+        if indicator_ok {
+          return (true, true, None)
+        }
       }
     }
     // 无序号定长格式的续行信号：1-6 列全空白 + 第 7 列是 `-`
@@ -510,7 +559,11 @@ fn collect_code_lines(
         // 仍是数字」→ 交回下面的字面量词法（`-5` / `-0.01`）；
         // `- `（后面是空格或行尾）仍按续行标记报错 —— 行首孤立的 `-` 在
         // 自由格式里没有任何合法含义。
-        let signed_literal = fnb + 1 < hi && is_digit_char(cs[fnb + 1])
+        let signed_literal = fnb + 1 < hi &&
+          (
+            is_digit_char(cs[fnb + 1]) ||
+            (cs[fnb + 1] == '.' && fnb + 2 < hi && is_digit_char(cs[fnb + 2]))
+          )
         if !signed_literal {
           raise LexError(
             line_no,
@@ -1078,6 +1131,26 @@ fn tokenize_lines(
 
       // 句点：语句终止
       if c == '.' {
+        // 以小数点开头的无符号数字字面量（`.5`、`-.5`）：COBOL 的语句
+        // 终止符 `.` 后面必须是空白或行尾，所以「点后紧跟数字」只可能是
+        // 小数点。旧实现把 `.` 无条件发成 Dot，`VALUE .5` 被当成空 VALUE
+        // 后接语句终止，解析期报「VALUE 后面期望字面量」（review18 P3）。
+        if i + 1 < hi && is_digit_char(cs[i + 1]) {
+          let mut j = i + 1
+          while j < hi && is_digit_char(cs[j]) {
+            j = j + 1
+          }
+          toks.push({
+            kind: StringLiteral(chars_sub(cs, i, j)),
+            line: line_no,
+            column: col,
+          })
+          stmt_start = false
+          i = j
+          last_line = line_no
+          last_col = col
+          continue
+        }
         toks.push({ kind: Dot, line: line_no, column: col, })
         stmt_start = true
         i = i + 1
@@ -1155,15 +1228,27 @@ fn tokenize_lines(
       // 旧实现把 '-' / '+' 当「无法识别的字符」：`VALUE -1` 整份 copybook
       // 直接报词法错。这里把「符号 + 数字[.数字]」收成一个字面量 token
       // （用 StringLiteral 承载原文，parse_value_literal / 88 条件值都接受它）。
-      if (c == '-' || c == '+') && i + 1 < hi && is_digit_char(cs[i + 1]) {
+      if (c == '-' || c == '+') &&
+        i + 1 < hi &&
+        (
+          is_digit_char(cs[i + 1]) ||
+          (cs[i + 1] == '.' && i + 2 < hi && is_digit_char(cs[i + 2]))
+        ) {
         let mut j = i + 1
-        while j < hi && is_digit_char(cs[j]) {
-          j = j + 1
-        }
-        if j < hi && cs[j] == '.' && j + 1 < hi && is_digit_char(cs[j + 1]) {
+        if cs[j] == '.' {
           j = j + 1
           while j < hi && is_digit_char(cs[j]) {
             j = j + 1
+          }
+        } else {
+          while j < hi && is_digit_char(cs[j]) {
+            j = j + 1
+          }
+          if j + 1 < hi && cs[j] == '.' && is_digit_char(cs[j + 1]) {
+            j = j + 1
+            while j < hi && is_digit_char(cs[j]) {
+              j = j + 1
+            }
           }
         }
         toks.push({

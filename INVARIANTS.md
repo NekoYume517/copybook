@@ -542,6 +542,13 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 
 **锁**：`src/review17_n1_decimal_float_test.mbt`、`src/decimal_float_scale_test.mbt`。
 
+**第十八轮补充**：IEEE binary32、HFP short、HFP long 的目标精度低于 binary64，
+Decimal / 十进制文本不再经 `Double` 中转，直接从精确十进制有理数做一次最近偶数
+舍入（`src/float_exact.mbt`）；`16777217.000000001` → `4b800001`、
+`1.000000476837158204` 的 HFP short → `41100001`、
+`8.00000000000000011102230246251565404237` 的 HFP long → `4180000000000001`。
+锁：`src/review18_codec_jsonl_test.mbt`。
+
 ### P-23 手建 `FieldSpec` 的组级继承只补 `is_synced`，不补 `group_usage`
 
 **陈述**：`compile_layout` 从顶层向下把 `is_synced` 的 OR 传给子项（对 parse 产物

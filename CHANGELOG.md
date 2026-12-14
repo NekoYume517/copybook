@@ -6,6 +6,89 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.21] — 2026-12-15（第六轮评审 · 四面并行）
+
+这一轮换了四个新面：真实世界 COBOL 语法 / 词法与解析器、数值与编码的 Python
+oracle 差分、布局几何与手建 API 一致性、CLI/JSONL/渲染的健壮性模糊测试。
+修掉 17 条，测试 1448 → 1467。`REDEFINES` 必须紧邻前项仍按 README 已声明的
+简化不做（该一条按契约排除）。
+
+### Fixed — 静默错值 / 丢字节
+
+- **十进制 → COMP-1 / COMP-2 的二次舍入**：`Text` / `Decimal` 原先先变成
+  `Double`，再交给 `Float::from_double`（binary32）或 `hfp_encode_short/long`
+  （HFP 24/56 位尾数），目标精度低于 binary64 时会错 1 ulp。现在这三种目标
+  直接从精确十进制有理数用 BigInt 做一次最近偶数舍入（IEEE binary64 仍走
+  `@string.parse_double`）。实测 `16777217.000000001` 进 IEEE COMP-1 现在是
+  `4b800001`（旧 `4b800000`）；HFP COMP-1 的
+  `1.000000476837158204` → `41100001`；HFP COMP-2 在 8 附近的 56 位尾数
+  `8.00000000000000011102230246251565404237` → `4180000000000001`。
+- **numeric-edited 的文本 `"Infinity"` / `"NaN"` 被不可逆地改判为 Float**：
+  JSONL 解析层曾对任何字段把这三个串转成 `CellValue::Float`，`PIC Z(8)` 上
+  `verify` 报 byte-identical，但 decode→JSONL→encode 报「只接受文本单元格」。
+  现在只在 COMP-1/COMP-2 字段上转，其余字段保留文本。
+- **COMP-1/COMP-2 文本接受主机扩展拼写**：`"1_000"` / `"inf"` / `"nan"` 经
+  `@string.parse_double` 被当作合法数（IEEE 模式还会静默写出 Inf/NaN）。现在
+  先按十进制字面量文法校验，只放行文档化的 `Infinity` / `-Infinity` / `NaN`。
+- **OCCURS 组 count=1 丢尾部 SYNC slack**：`compile_field` 原先只在 `occurs > 1`
+  时把组内最大对齐边界取整并补末尾 slack；ODO 运行时 count=1 与显式
+  `OCCURS 1 TIMES` 的组因此算短、后续字段前移。现在按「带 OCCURS（或 ODO）」
+  判定；`FieldSpec` 新增 `has_occurs` 记录是否真的写了 OCCURS，手建树仍可用
+  `occurs > 1` 或 `occurs_depending_on` 表达。
+
+### Fixed — 合法输入被拒 / 非法输入被接受
+
+- **裸 `SIGN` / `SIGN IS`**（以及 `SIGN IS VALUE 1`）被接受并静默按默认
+  TRAILING：现在与裸 `SEPARATE` 同口径解析期拒绝，`LEADING` / `TRAILING`
+  是必需词。
+- **合法的行首小数 `VALUE .5` / `VALUE -.5`** 被词法层拆成语句终止符与数字：
+  现在 `.` 后紧跟数字按小数开头，`-.5` / `+.5` 同样接受。
+- **自由格式行首 6 位以上数字字面量被误判为定长格式**：定长信号改为「前 6 列
+  全数字且第 7 列是合法指示符（空白 / `-` / `*` / `/` / `D`）」，换行书写的
+  `123456789012.` 不再把整份文件截成列 8 起。
+- **88 条件名的 VALUE 列表遇到未知 token 静默 break**：拼错的 `THUR 'Z'`
+  原先被 `skip_to_dot` 吞掉、`ConditionName.values` 静默只剩 `'Y'`；现在解析期
+  报出意外 token，正确的 `THRU` 仍解析成两个条目。
+- **ODO 目标校验缺口**：目标可以是表项自身、表项内部项、含自身 OCCURS 的表项、
+  `PIC X` 文本、编辑型、带小数或 COMP-1/2；parse 与 layout 接受，decode 却把
+  文本数字当计数或到运行期才报不相干的错。现在解析期要求目标是不带 OCCURS 的
+  无小数数值基本项。
+- **REDEFINES 未校验层号相同**：`10 H` 下的 `08 Y REDEFINES H` 被接受并共享
+  字节；现在按「同父 + 同层」判据拒绝，并区分「同名但层号不同」的诊断。
+- **FILLER-only OCCURS 组绕过摊平预算**：`OCCURS 2000001` + FILLER 因 `leaves`
+  不增长而通过，随后 `sync_summary` 按 occurrence 物化 200 万份。现在总预算把
+  FILLER（含祖先组倍数）计入，`sync_summary` 改为「代表 + 倍数」算术累计。
+- **手建 PicClause 自洽判据的漏口**：`digits=0, scale=0` 时不再跳过
+  `storage_digits` 检查；Edited 的空 `pic_text` 不再产出 0 字节字段。
+
+### Fixed — JSONL / CLI / 报表
+
+- **`__nibbles` / `__float_hex` 的裸名回退命中所有 OCCURS 元素**：解析层按
+  `field.name` 逐个查找，导致首个元素给出下标键后，裸名又被第二个元素消费，
+  exit 0 静默写出错误字节。现在裸名只在摊平后的第一项且没有显式下标键时作为
+  后备（与 `field_value` / `only_first_indices` 同源）。
+- **错误消息回显用户键名 / 数值原文未转义**：JSONL 违反键 / 重复键 / 非法数值
+  文本里的 ESC 与换行原本原样进 stderr，可伪造第二条诊断行。现在 JSONL/encode
+  的消息与 CLI 诊断出口都转义 C0 / DEL / C1 为 `\xNN`。
+- **`verify` 在混合 ODO 长度上谎报所有尾字节都在 copybook 之外**：结论句现在
+  按覆盖长度区间输出 `first A to B byte(s) … trailing C to D byte(s)`；等长时
+  保持原句。
+- **表格宽度把 U+3099/U+309A 等组合符算成 2 列**：补齐零宽区间（正好在宽区间
+  之前判定），并补齐 U+0EB4..0EBC、0x0F71..0F84、0x1160..11FF、0x1CD0..1CFF 等。
+- **表格漏转义 C1 控制字符**：`escape_cell_controls` 与 `escape_control_for_message`
+  的判据扩到 U+007F..U+009F，PIC N 里的 U+0085 / U+009B 不再以原始 UTF-8 写进
+  表格正文。
+
+### API / Docs
+
+- `FieldSpec` 新增 `has_occurs : Bool`（值语义变更，0.x 允许）：区分
+  `OCCURS 1` 与「未写 OCCURS」。既有 `FieldSpec` 字面量构造点需补该字段。
+- `README` / `API.md` / `SCOPE.md` / `FIDELITY.md` / `INVARIANTS.md` 同步
+  上述契约：精确舍入的适用范围、ODO 目标类型、浮点文本拼写、旁路裸名第一项、
+  `verify` 区间结论、表格 C1 转义、版本 0.1.21。
+- 新增 `src/float_exact.mbt`（BigInt 一次舍入）与 `src/review18_*.mbt` /
+  `cmd/copybook/review18_cli_wbtest.mbt` 回归 19 条；1448 → 1467。
+
 ## [0.1.20] — 2026-12-14（第五轮评审 · oracle 复核）
 
 这一轮首次用**外部 oracle** 复核数值与码表层（Python 的 `cp037` 编解码器、`utf-16-be`、

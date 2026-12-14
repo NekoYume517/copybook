@@ -986,7 +986,7 @@ fn escape_cell_controls(s : String) -> String {
   let mut has_control = false
   for ch in s {
     let code = ch.to_int()
-    if code < 0x20 || code == 0x7F {
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
       has_control = true
       break
     }
@@ -1000,7 +1000,7 @@ fn escape_cell_controls(s : String) -> String {
   let sb = StringBuilder()
   for ch in s {
     let code = ch.to_int()
-    if code < 0x20 || code == 0x7F {
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
       sb.write_string("\\x")
       sb.write_string(digits[(code >> 4) & 0xF])
       sb.write_string(digits[code & 0xF])
@@ -1075,8 +1075,14 @@ fn char_display_width(c : Char) -> Int32 {
     (u >= 0x06D6 && u <= 0x06DC) ||
     (u >= 0x0E31 && u <= 0x0E31) ||
     (u >= 0x0E34 && u <= 0x0E3A) ||
+    (u >= 0x0EB1 && u <= 0x0EB1) ||
+    (u >= 0x0EB4 && u <= 0x0EBC) ||
+    (u >= 0x0F71 && u <= 0x0F84) ||
+    (u >= 0x1160 && u <= 0x11FF) ||
     (u >= 0x1AB0 && u <= 0x1AFF) ||
+    (u >= 0x1CD0 && u <= 0x1CFF) ||
     (u >= 0x1DC0 && u <= 0x1DFF) ||
+    (u >= 0x3099 && u <= 0x309A) ||
     (u >= 0x200B && u <= 0x200F) ||
     (u >= 0x202A && u <= 0x202E) ||
     (u >= 0x2060 && u <= 0x206F) ||

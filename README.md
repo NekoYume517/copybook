@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.17`；本轮收窄的行为随下一次发布生效，发布前以本仓工作区为准）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.21`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -211,7 +211,10 @@ encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP 
 `--float-mode ieee` 上文案按字段宽度分两档：`COMP-1` 是 `...smallest IEEE binary32 magnitude (2^-149)...`、`COMP-2` 是 `...smallest IEEE binary64 magnitude (2^-1074)...`。
 判据同样覆盖库层的 `Decimal`：`Decimal::from_parts(coef, scale, neg)` 转
 COMP-1 / COMP-2 时走规范十进制文本做一次最近偶数舍入（第五轮评审；不再用
-`pow10` 循环累乘），`|scale| <= 308` 按 IEEE 正确舍入取值，`scale = 309`
+`pow10` 循环累乘）。IEEE binary64 用 `@string.parse_double`；**IEEE binary32 与
+HFP short/long 目标精度低于 binary64，第十八轮起直接从十进制有理数用 BigInt
+做一次正确舍入**，避免先经 binary64 的二次舍入（`src/float_exact.mbt`）。
+`|scale| <= 308` 按 IEEE 正确舍入取值，`scale = 309`
 落成 binary64 的**真 denormal**（10^-309 本来就是可表示的数，旧实现按
 `scale > 308` 短路成 +0），`|scale|` 超出 binary64 值域（如 `2000000000`、`-309`）
 报错，不再静默写 0 / `+Inf`。
@@ -251,13 +254,13 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
 | `REDEFINES` | ✅ 视图必须与目标**同层同父**；视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
-| `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节（`SIGN IS LEADING SEPARATE` 的符号字节在数字之前、`IS TRAILING SEPARATE` 在之后）；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项）。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE`、`SIGN IS SEPARATE`、`SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出 `SIGN IS LEADING SEPARATE` / `SIGN IS TRAILING SEPARATE` 两种正确写法 |
+| `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节（`SIGN IS LEADING SEPARATE` 的符号字节在数字之前、`IS TRAILING SEPARATE` 在之后）；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项）。**语法按 IBM 收窄（0.1.18；第十八轮补齐裸 `SIGN` / `SIGN IS`）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN`、`SIGN IS`、裸 `SIGN SEPARATE`、`SIGN IS SEPARATE`、`SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出 `SIGN IS LEADING SEPARATE` / `SIGN IS TRAILING SEPARATE` 两种正确写法 |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错。**行首的负数 `VALUE` 字面量是合法的**（0.1.17：`-5.` / `-0.01` / `+5.` 不再被当成续行符），只有 `-` 后面跟空格或行尾才是续行标记错误 |
 | 列 1-6 序号区 / 列 7 `/` | ✅ 序号区内容一律忽略（5 位、右对齐序号都合法，0.1.16）；列 7 `/` 按注释处理；这两类与「无序号 + 有标识区」一样走失败兜底，成功路径不受影响 |
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `66 RENAMES` / `88` 条件名 | 解析并保留在 AST，不参与布局。`88` 的取值写 `{VALUE\|VALUES} [IS\|ARE]`，三种形态等价；**完全不写 `VALUE`**（`88 F.`）是解析期拒绝（0.1.18）。**条目必须用句点收尾**：`88 FLAG VALUE 'Y'` 后面直接跟 `05 B PIC X(2).` 现在报「条目缺少句点」并点名级别号 —— 旧实现静默吞掉 `B` 整条，记录从 5 字节变 3 字节而 `encode` 照写 |
 | 限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`） | ✅ 接受点分名（0.1.18）；旧实现报「期望数据描述项」并把列号指到名的中间 |
-| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**重编译保留 `--float-mode`（2026-12-14）**：含 ODO 的 copybook 上 `ieee` 不再被悄悄换回 HFP。**目标必须唯一解析且不可变址（0.1.18）**：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名 |
+| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**重编译保留 `--float-mode`（2026-12-14）**：含 ODO 的 copybook 上 `ieee` 不再被悄悄换回 HFP。**目标必须唯一解析且不可变址（0.1.18）；第十八轮补齐：目标必须是不带 OCCURS 的无小数数值基本项**（表项自身、表项内部、`PIC X`、编辑型、带小数位或 COMP-1/2 都在解析期拒绝）：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名 |
 | 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
