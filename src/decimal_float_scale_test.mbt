@@ -41,21 +41,24 @@ test "COMP-2 preserves a legitimate Decimal scale of 19" {
 
 ///|
 test "COMP-2 retains finite values on both sides of the pow10 boundary" {
-  // pow10(308) 仍是有限 Double；308 不能直接走极端值短路。
+  // 1e±308 按正确舍入的十进制转换取值（与 Python struct.pack 一致）；
+  // 旧断言用的是循环乘 10.0 得到的近似 boundary，现已随正确舍入路径更新。
   let layout = compile_layout_with_float_mode(
     parse_copybook("01 R.\n  05 A USAGE COMP-2.\n"),
     FloatMode::Ieee754,
   )
-  let mut boundary = 1.0
-  for i = 0; i < 308; i = i + 1 {
-    boundary = boundary * 10.0
-  }
-  for (scale, expected) in [(308, 1.0 / boundary), (-308, boundary)] {
+  // (scale, expected Float bit pattern as Int64)
+  for
+    (scale, expected_bits) in [
+      (308, 2024022533073106L),
+      (-308, 9214871658872686752L),
+    ] {
     let row : Map[String, CellValue] = Map([])
     row["R.A"] = Decimal(Decimal::from_parts(1L, scale, false))
     let encoded = encode_record(layout, row).unwrap()
     match decode_record(layout, encoded).unwrap().get("R.A") {
-      Some(Float(actual)) => assert_eq(actual, expected)
+      Some(Float(actual)) =>
+        assert_eq(actual.reinterpret_as_int64(), expected_bits)
       _ => fail("finite boundary value must decode as Float")
     }
   }

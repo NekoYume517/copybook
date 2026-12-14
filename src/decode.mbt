@@ -863,10 +863,11 @@ fn decode_zoned(
   let magnitude = digits_buf.to_string()
   let zero = strip_leading_zeros(magnitude) == "0"
   // SIGN SEPARATE 的零：独立符号字节不含符号半字节，`sign_nib` 恒 None。
-  // 非空格写法（`F0 F0 F0 4E`）必须与全空格零区分，否则 encode 会把它
-  // 改写成全空格。用 F 作标记（"数字区确实写出来了"）；只在正零上设，
-  // 负零本来就因 `!negative` 不进入 BWZ 的空格分支。
-  if blank_when_zero && sign_separate && zero && !negative {
+  // 非空格写法（`F0 F0 F0 4E` / `F0 F0 F0 60`）必须与全空格零区分，否则
+  // encode 会把它改写成全空格。用 F 作标记（"数字区确实写出来了"），
+  // 正负零都设：负零的原始形态（含 0x60 符号字节）同样需要原样写回；
+  // encode 的空格分支只看「有没有原始零形态」，不看 negative。
+  if blank_when_zero && sign_separate && zero {
     sign_nib = Some(0xF)
   }
   Ok(decimal_from_magnitude(magnitude, scale, negative, sign_nib, None))

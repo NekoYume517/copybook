@@ -141,10 +141,7 @@ fn encode_zoned(
     None => false
     Some(_) => true
   }
-  if pic.blank_when_zero &&
-    d.is_zero() &&
-    !d.negative &&
-    !has_original_zero_form {
+  if pic.blank_when_zero && d.is_zero() && !has_original_zero_form {
     for i = 0; i < width; i = i + 1 {
       w.set(offset + i, 0x40)
     }
@@ -538,7 +535,19 @@ pub fn align_scale(
 ) -> Result[Decimal, DecodeError] {
   // Decimal 的公开值域不等于 PicClause 的 [-18,18] 子域：任意相同 scale
   // 都必须恒等返回，不能为了防循环拒绝合法的 1e-19 等值。
+  // scale 对齐之前的 38 位判定会误杀「多写尾随零」的合法字面量：
+  // 1.000…（39 位）对齐到 scale=0 后的系数是 1。位数上限改由 align_scale
+  // 在丢弃/补入十进制位之后判定；这里保留精确文本的 scale 与系数。
   if d.scale == expected {
+    let digits = d.magnitude_digits()
+    if digits.length() > max_decimal_coefficient_digits {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "decimal coefficient would need \{digits.length()} digits after scale alignment, at most \{max_decimal_coefficient_digits} are supported",
+        ),
+      )
+    }
     return Ok(d)
   }
   // 零在乘除任意次 10 后仍是零。先短路既保持旧结果，又避免极端 scale
@@ -601,14 +610,34 @@ pub fn align_scale(
     }
     let drop = drop64.to_int()
     let keep = digits.length() - drop
+    let mut dropped_nonzero = false
     for i = keep; i < digits.length(); i = i + 1 {
       if digits[i] != '0' {
+        dropped_nonzero = true
+      }
+    }
+    if dropped_nonzero {
+      if digits.length() > max_decimal_coefficient_digits {
         return Err(
           InvalidNumeric(
-            offset, "value has more fractional digits than the field allows",
+            offset,
+            "decimal coefficient would need \{digits.length()} digits after scale alignment, at most \{max_decimal_coefficient_digits} are supported",
           ),
         )
       }
+      return Err(
+        InvalidNumeric(
+          offset, "value has more fractional digits than the field allows",
+        ),
+      )
+    }
+    if keep > max_decimal_coefficient_digits {
+      return Err(
+        InvalidNumeric(
+          offset,
+          "decimal coefficient would need \{keep} digits after scale alignment, at most \{max_decimal_coefficient_digits} are supported",
+        ),
+      )
     }
     Ok(
       decimal_from_magnitude(
@@ -723,9 +752,6 @@ fn parse_decimal_text(s : StringView) -> Decimal? {
     return None
   }
   let digits = String::from_array(digits_arr)
-  if strip_leading_zeros(digits).length() > max_decimal_coefficient_digits {
-    return None
-  }
   Some(decimal_from_magnitude(digits, scale, negative, None, None))
 }
 
@@ -896,14 +922,30 @@ fn encode_field(
     // 右对齐只对**字符类**生效（CB-B5）：COBOL 的 JUSTIFIED 对数值与编辑型
     // 不产生对齐效果，两者按原样编码（编辑型是模式串展开的显示串，右对齐
     // 会破坏小数点/符号的位置）。
+    // 编辑型（numeric-edited）走纯文本路径：只有显式显示文本才能写。
+    // 数值单元格在这里若被 as_text 当普通字符串左对齐，会写出既不是调用方
+    // 文本、也不是该 PIC 编辑图像的字节（例如 ZZZ9 的 123 → "123 "）。
+    // 不在这里实现完整的 numeric-edited 格式化：要求调用方先把数值格式化成
+    // 显示文本。Null 仍按「未赋值存储 = 空白」处理。
     Edited =>
-      match as_text(v, offset, field.path) {
-        Ok(text) =>
+      match v {
+        Text(text) =>
           match encode_text(w, offset, length, text, false, field.path) {
             Ok(_) => Ok(())
             Err(e) => Err(e)
           }
-        Err(e) => Err(e)
+        Null =>
+          match encode_text(w, offset, length, "", false, field.path) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+          }
+        _ =>
+          Err(
+            TextNotEncodable(
+              offset,
+              "field '\{field.path}' is numeric-edited and accepts only a text cell (the edited display text); format the number as display text and pass a string instead",
+            ),
+          )
       }
     Alphanumeric | Alphabetic => {
       let jr = pic.justified_right
@@ -998,6 +1040,74 @@ fn float_text_is_nonzero(s : StringView) -> Bool {
 }
 
 ///|
+/// 检查十进制浮点文本的语法，并返回其首位有效数字的十进制指数。
+///
+/// 合法形态：可选符号 + 尾数（至少一位数字，可带一个小数点）+ 可选指数。
+/// 返回 `(valid, e10)`：`valid` 为 false 时第二个值无意义；合法且为零时
+/// `e10 = 0`。调用方只在 `@string.parse_double` 抛异常后使用它，以区分
+/// 「语法非法」与「语法合法但幅值超出 binary64」——例如 `1e309`。
+fn float_text_decimal_info(s : StringView) -> (Bool, Int64) {
+  let n = s.length()
+  let mut i = 0
+  if i < n && (s[i] == '-' || s[i] == '+') {
+    i = i + 1
+  }
+  let mut int_count : Int64 = 0L
+  let mut digits_count : Int64 = 0L
+  let mut first_nonzero : Int64 = -1L
+  while i < n && s[i] >= '0' && s[i] <= '9' {
+    if first_nonzero < 0L && s[i] != '0' {
+      first_nonzero = digits_count
+    }
+    digits_count = digits_count + 1L
+    int_count = int_count + 1L
+    i = i + 1
+  }
+  if i < n && s[i] == '.' {
+    i = i + 1
+    while i < n && s[i] >= '0' && s[i] <= '9' {
+      if first_nonzero < 0L && s[i] != '0' {
+        first_nonzero = digits_count
+      }
+      digits_count = digits_count + 1L
+      i = i + 1
+    }
+  }
+  if digits_count == 0L {
+    return (false, 0L)
+  }
+  let mut exp : Int64 = 0L
+  if i < n && (s[i] == 'e' || s[i] == 'E') {
+    i = i + 1
+    let mut eneg = false
+    if i < n && (s[i] == '+' || s[i] == '-') {
+      eneg = s[i] == '-'
+      i = i + 1
+    }
+    let mut edigits = 0
+    let mut eval : Int64 = 0L
+    while i < n && s[i] >= '0' && s[i] <= '9' {
+      edigits = edigits + 1
+      if eval < 1000000000L {
+        eval = eval * 10L + (s[i].to_int() - '0'.to_int()).to_int64()
+      }
+      i = i + 1
+    }
+    if edigits == 0 {
+      return (false, 0L)
+    }
+    exp = if eneg { -eval } else { eval }
+  }
+  if i != n {
+    return (false, 0L)
+  }
+  if first_nonzero < 0L {
+    return (true, 0L)
+  }
+  (true, int_count - first_nonzero - 1L + exp)
+}
+
+///|
 /// 编码 COMP-1 / COMP-2。
 ///
 /// `mode` 决定字节解释方式（与 `decode_float_bytes` 严格对称）：
@@ -1080,59 +1190,31 @@ fn encode_float_bytes(
     FloatRaw(f, _) => f
     Int(i) => i.to_double()
     Decimal(dd) => {
-      // Decimal 的值是 coefficient × 10^(-scale)：正 scale 要除，负 scale
-      // （与 PIC 尾随 P 同义）要乘。公开 Decimal 的合法 scale 不受 PicClause
-      // 的 [-18,18] 限制，scale=19 的 1e-19 等值必须照常编码。
-      //
-      // 系数幅值走**数字串**：宽系数（20..38 位）的 `.coefficient` 是占位 0，
-      // 直接读会把 10^30 静默写成 0.0 —— 浮点字段的精度损失是可接受的
-      // （目标类型就是 `Double`），把值丢掉不是。
-      let coefficient = match dd.as_int64() {
-        Some(v) => v.to_double().abs()
-        None =>
-          try @string.parse_double(dd.magnitude_digits()) catch {
-            _ => 0.0
+      // Decimal 的值是 coefficient × 10^(-scale)。把系数幅值串与指数
+      // 交给 @string.parse_double：它按最近偶数一次舍入，避免逐次乘 10.0
+      // 引入中间舍入（10^23、10^308 都不是精确 Double）。零单独处理以
+      // 保留 -0 的符号位；极端 scale 在构造文本前就按数量级归到 0 / Inf，
+      // 仍由下面的「非零字面量塌陷」守卫报错。
+      let digits = dd.magnitude_digits()
+      let magnitude = if digits == "0" {
+        0.0
+      } else {
+        let obs_exp = digits.length().to_int64() - 1L - dd.scale.to_int64()
+        if obs_exp > 309L {
+          1.0 / 0.0
+        } else if obs_exp < -326L {
+          0.0
+        } else {
+          let sb = StringBuilder()
+          sb.write_string(digits)
+          sb.write_char('e')
+          sb.write_string((-dd.scale.to_int64()).to_string())
+          try @string.parse_double(sb.to_string()) catch {
+            _ => if obs_exp >= 308L { 1.0 / 0.0 } else { 0.0 }
           } noraise {
             x => x
           }
-      }
-      // **分块缩放**（C1 第二半，第十四轮评审）：旧实现按
-      // ``scale > 308 → 0.0`` / ``scale < -308 → +Inf`` 短路，理由是
-      // `pow10(309)` 已经溢出。可这条路把**能表示的**值也一起塌掉了：
-      // ``Decimal(1, 309)`` 的真值是 10^-309，而 IEEE binary64 的 denormal
-      // 能一路表示到约 4.94e-324 —— 返回值 0 与输入不是同一个数，且
-      // `decimal_float_scale_test` 的旧断言（编成 +0）把这个错值锁住了。
-      //
-      // 现在按 300 一档分块除/乘：中间量永远有限，309..340 这一段正常落成
-      // denormal，只有真超出 binary64 值域（10^-341 以下 / 10^341 以上）才
-      // 归 0 / Inf。**|scale| <= 308 的单步路径一字未动**（那一段的舍入结果
-      // 被 `decimal_float_scale_test` 逐位锁定，分块会换一次舍入）。
-      let magnitude = if coefficient == 0.0 {
-        0.0
-      } else if dd.scale > 340 {
-        0.0
-      } else if dd.scale < -340 {
-        1.0 / 0.0
-      } else if dd.scale > 308 {
-        let m = coefficient / pow10(300)
-        let rst = dd.scale - 300
-        if rst == 0 {
-          m
-        } else {
-          m / pow10(rst)
         }
-      } else if dd.scale < -308 {
-        let m = coefficient * pow10(300)
-        let rst = -dd.scale - 300
-        if rst == 0 {
-          m
-        } else {
-          m * pow10(rst)
-        }
-      } else if dd.scale < 0 {
-        coefficient * pow10(-dd.scale)
-      } else {
-        coefficient / pow10(dd.scale)
       }
       // The coefficient is a magnitude; negative is the authoritative sign.
       // Negating zero explicitly retains its floating-point sign bit.
@@ -1144,8 +1226,19 @@ fn encode_float_bytes(
     }
     Text(s) =>
       try @string.parse_double(s) catch {
-        _ =>
-          return Err(InvalidNumeric(offset, "cannot parse '\{s}' as a float"))
+        _ => {
+          let (valid, e10) = float_text_decimal_info(s)
+          let neg = s.length() > 0 && s[0] == '-'
+          if valid && e10 >= 308L {
+            if neg {
+              -1.0 / 0.0
+            } else {
+              1.0 / 0.0
+            }
+          } else {
+            return Err(InvalidNumeric(offset, "cannot parse '\{s}' as a float"))
+          }
+        }
       } noraise {
         x => x
       }
@@ -1265,16 +1358,6 @@ fn encode_float_bytes(
       Ok(())
     }
   }
-}
-
-///|
-/// 10 的 scale 次幂（把 Decimal 语义值换算成 Double 用）
-fn pow10(scale : Int32) -> Double {
-  let mut r : Double = 1.0
-  for i = 0; i < scale; i = i + 1 {
-    r = r * 10.0
-  }
-  r
 }
 
 ///|

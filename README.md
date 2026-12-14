@@ -209,13 +209,17 @@ encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP 
 ```
 
 `--float-mode ieee` 上文案按字段宽度分两档：`COMP-1` 是 `...smallest IEEE binary32 magnitude (2^-149)...`、`COMP-2` 是 `...smallest IEEE binary64 magnitude (2^-1074)...`。
-判据同样覆盖库层的 `Decimal`：`Decimal::from_parts(coef, scale, neg)` 在
-`|scale| <= 308` 上舍入结果不变，`scale = 309` 落成 binary64 的**真 denormal**
-（10^-309 本来就是可表示的数，旧实现按 `scale > 308` 短路成 +0），`|scale|`
-超出 binary64 值域（如 `2000000000`、`-309`）报错，不再静默写 0 / `+Inf`。
+判据同样覆盖库层的 `Decimal`：`Decimal::from_parts(coef, scale, neg)` 转
+COMP-1 / COMP-2 时走规范十进制文本做一次最近偶数舍入（第五轮评审；不再用
+`pow10` 循环累乘），`|scale| <= 308` 按 IEEE 正确舍入取值，`scale = 309`
+落成 binary64 的**真 denormal**（10^-309 本来就是可表示的数，旧实现按
+`scale > 308` 短路成 +0），`|scale|` 超出 binary64 值域（如 `2000000000`、`-309`）
+报错，不再静默写 0 / `+Inf`。
+`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 是 `3b282db34012b251`，与 JSONL
+文本 `1e-23` 同字节；`1e-308` → `000730d67819e8d2`、`1e308` → `7fe1ccf385ebc8a0`。
 CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 `00 00 B8 15 72 68 FD AF`（非零 denormal），`1e-400` 报错。
-回归：`src/decimal_float_scale_test.mbt`、`src/review14_c1_float_literal_collapse_test.mbt`。
+回归：`src/decimal_float_scale_test.mbt`、`src/review14_c1_float_literal_collapse_test.mbt`、`src/review17_n1_decimal_float_test.mbt`。
 
 ### 兼容范围速查
 
@@ -257,7 +261,7 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
-| `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 字符类右对齐：`X` / `A` 左侧补 `0x40`、`N` 左侧补 `00 20`；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致；数值与编辑型不受影响 |
+| `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST RIGHT` | ✅ 仅基本字符项（`X` / `A` / `N`）：`X` / `A` 左补 `0x40`、`N` 左补 `00 20` 表示右对齐，`JUSTIFIED LEFT` 接受且按左对齐；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致。**全空白例外**：整个字段都是 `0x40` / `00 20` 时 decode 归一为 `""`（decode 有意为之）。数值项、编辑型、`COMP-1` / `COMP-2`、组项上写 `JUSTIFIED`（LEFT 或 RIGHT）解析期拒绝（第五轮评审补上 LEFT） |
 | 重复子句（`PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`，以及 0.1.17 补齐的 `JUSTIFIED` / `BLANK WHEN ZERO`） | ❌ 解析期拒绝：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者：`05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0、零提示 |
 | 残缺的 `BLANK` / `BLANK WHEN` | ❌ 解析期拒绝（0.1.17）：`BLANK` 少写 `WHEN ZERO` 不能被当成完整子句 —— 否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
 | 数值 `USAGE` 配 numeric-edited `PIC`（`PIC Z(3) COMP-3`） | ❌ 解析期拒绝（0.1.17）：编辑型的宽度是「模式串占多少位」，没有数字位可编码成二进制/打包格式。旧实现静默忽略 `USAGE`，而报告的 TYPE 列照印 `COMP-3` |
@@ -284,6 +288,11 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 19 位边界、31 位带小数、32 位拒收）、`src/packed_standard_test.mbt`、
 `src/comp5_range_test.mbt`、`src/manual_numeric_overflow_test.mbt`。
 
+**38 位判定在 scale 对齐之后**（第五轮评审）：`PIC 9(31) COMP-3` 收
+`1.000…0`（原文 1+38 个 0、39 位；对齐后系数只剩 1 位），number 与 string
+两种输入结论与文案一致；真正对齐后超过 38 位的系数仍拒收。回归：
+`src/review17_n2_decimal_scale_test.mbt`。
+
 **PIC 声明的 scale 域按类别推导，不是一刀切 18**（0.1.16）。数据面守卫
 （`src/decode.mbt` 的 `check_pic_scale`）与报告面守卫（`src/layout.mbt` 的
 `pic_is_reportable`）现在用同一条推导：普通 `Numeric` 18、`Numeric + COMP-3` 31、
@@ -303,12 +312,12 @@ PicClause …」—— 把 parser 自己读出来的东西诬称为手建，而 
 同一个数写指数记法与写完整十进制落盘的字节完全一致。
 回归：`src/review10_exponent_decimal_wbtest.mbt`。
 
-**有效数字超过 38 位的定点字面量现在被拒收，不再经 `Double` 舍入**（0.1.16）。
+**scale 对齐后系数超过 38 位的定点字面量现在被拒收，不再经 `Double` 舍入**（0.1.16）。
 `{"A":1.234567890123456789012345678901234567890}`（40 位有效数字）此前
 `parse_decimal_text` 因超 38 位失败、调用方分不清「不是十进制字面量」与
 「是十进制但超域」，于是**回落到 `Double`**：落盘值尾部 `…678901` 变成
 `…670000`、exit 0、零提示。现在改报
-`decimal coefficient would need N digits, at most 38 are supported` 并拒绝该行。
+`decimal coefficient would need N digits after scale alignment, at most 38 are supported` 并拒绝该行。
 回归：`src/review13_decimal_literal_digits_wbtest.mbt`。
 
 **这条守卫只作用于走定点十进制的字段**（0.1.17，第十四轮评审）：`PIC X(45)` /
@@ -316,8 +325,16 @@ PicClause …」—— 把 parser 自己读出来的东西诬称为手建，而 
 存储就是文本、根本不经过 `Decimal`。旧实现按「`Decimal` 装不下」一刀切拒收，
 那个理由对字符字段不成立。实测 `{"R.X45":1234…678901}`（41 位）→ exit 0、
 45 字节、前 41 字节是 `F1 F2 … F1`、尾部 4 字节 `40`。定点数值字段上 39/40/41 位
-仍然拒收（`decimal coefficient would need 40 digits, at most 38 are supported`）。
+仍然拒收（`decimal coefficient would need 40 digits after scale alignment, at most 38 are supported`）。
 回归：`src/review14_c3_decimal_literal_domain_test.mbt`。
+
+**编辑型只接受文本单元格**（第五轮评审）：numeric-edited 的存储就是编辑后的显示
+字符，`encode_record` 对 `Int` / `Decimal` / `Float` / `Bool` 单元格报
+`TextNotEncodable`（`field '<path>' is numeric-edited and accepts only a text cell
+(the edited display text)...`）；JSONL 里 `{"R.A":123}` 同样在 encode 报错，
+`{"R.A":" 123"}` 才写成 `40 F1 F2 F3`。旧实现把 `123` 当普通字符串左对齐写出
+`F1 F2 F3 40`（不是合法的编辑图像）。`Null` 按未赋值写空白。回归：
+`src/review17_n4_edited_numeric_test.mbt`。
 
 **编辑型 PIC 的边界**（2026-11-11 审计）：numeric-edited 的存储宽度按
 IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
@@ -348,7 +365,10 @@ IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
 BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、声明不生效。
 组级 `USAGE` / `SIGN` 是合法继承，行为不变。`VALUE` / `VALUES` 同理只允许
 出现在基本项上（0.1.18：`05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项」——
-组项不占存储，没有位置承载这个值，编解码路径也都不会读它）。
+组项不占存储，没有位置承载这个值，编解码路径也都不会读它）。**第五轮评审补齐
+`JUSTIFIED LEFT`**：数值项、编辑型、`COMP-1` / `COMP-2` 与组项上写 `JUSTIFIED LEFT`
+现在与 `JUSTIFIED RIGHT` 同族解析期拒绝（旧实现接受且静默忽略）；`X` / `A` / `N`
+的 LEFT / RIGHT 都接受。
 **字符项（`X`/`A`/`N`）上写 `BLANK WHEN ZERO` 同样解析期报错**（0.1.16）：
 字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受之后
 一个字节都不改 —— 正是上面那句「接受了一个永远不会生效的声明」。
@@ -362,6 +382,12 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 编辑型上的 `BLANK WHEN ZERO` 被接受、**不产生任何效果**——已声明的
 限制（与「COMP 族上的 `SIGN` 被忽略」同族：IBM 语义在文本往返模型下
 没有忠实落点）。zoned 上的 BWZ 行为见 `src/blank_when_zero_test.mbt`。
+
+**`BLANK WHEN ZERO` 对负零（第五轮评审）**：带符号字段的 `-0` 现在也写全 `0x40`
+（`{"R.A":-0}` 在 `PIC S9(3) BLANK WHEN ZERO` 上 → `40 40 40`，旧实现
+`F0 F0 D0`）；但从记录里 decode 出来的非空格零形态（`F0 F0 D0` / `F0 F0 F0` /
+`F0 F0 F0 60` 等）仍按 `sign_nibble` 原样写回。回归：
+`src/review17_n5_bwz_signed_zero_test.mbt`。
 
 **`PIC N(n)` 的容量单位是 UTF-16 码元，不是「字符个数」**：`N(n)` 占 `2n` 字节，
 每个码元 2 字节，不足补 `00 20`（U+0020）。基本平面（BMP）字符占 1 码元，

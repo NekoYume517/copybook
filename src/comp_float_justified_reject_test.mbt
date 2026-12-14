@@ -48,21 +48,20 @@ test "CB-20-2: COMP-1 / COMP-2 上的 JUSTIFIED 在解析期拒绝" {
 }
 
 ///|
-/// `JUSTIFIED LEFT` **不算声明**：它是默认值（无操作），对任何类别都不改变
-/// 一个字节。CB-20-2 只拒绝「声明了一个编码器不实现的属性」那种形态；
-/// 把 LEFT 也拒掉会把一份合法 copybook 打成语法错误（实测 `COMP-1
-/// JUSTIFIED LEFT` 与字符类上的 LEFT 都应当照常编译）。这条是**反向**
-/// 判据：确认收紧没有过头。
-test "CB-20-2: JUSTIFIED LEFT 是默认值，不拒绝" {
-  let ok = try {
+/// 第十七轮评审 P2：`JUSTIFIED LEFT` 同样是一次声明，COMP-1 上必须拒绝
+/// （与 RIGHT 同口径；LEFT 在数值/编辑型/组项上同样没有可生效的填充方向）。
+/// 字符类上的 LEFT 是默认行为，继续接受。
+test "CB-20-2: JUSTIFIED LEFT 在 COMP-1 上拒绝，在字符类上接受" {
+  let comp1_left = try {
     let _ = parse_copybook("01 R.\n    05 A COMP-1 JUSTIFIED LEFT.\n")
-    true
+    "ok"
   } catch {
-    _ => false
+    e => e.to_display()
   } noraise {
-    _ => true
+    _ => "ok"
   }
-  assert_true(ok)
+  assert_true(comp1_left != "ok")
+  assert_true(comp1_left.contains("JUSTIFIED"))
   let ok2 = try {
     let _ = parse_copybook("01 R.\n    05 A PIC X(4) JUSTIFIED LEFT.\n")
     true

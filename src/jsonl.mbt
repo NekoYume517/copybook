@@ -39,28 +39,6 @@ fn decimal_literal_digit_count(s : StringView) -> Int32? {
 }
 
 ///|
-/// 一个**语法合法**的定点十进制字面量若超过 38 位有效数字，返回显式错误文案；
-/// 否则 `None`。
-///
-/// E3（第十二轮评审）：`parse_decimal_text` 对 >38 位返回 `None`，但调用方
-/// 把它和「不是十进制字面量」混成一个失败原因，于是回落到
-/// `format_json_number(Double)` —— 40 位金额被静默舍入成 17 位。这里在回落
-/// 之前先看原文：位数超域必须报错，不能让 Double 接手。
-fn decimal_literal_overflow_detail(s : String) -> String? {
-  match decimal_literal_digit_count(s) {
-    Some(n) =>
-      if n > max_decimal_coefficient_digits {
-        Some(
-          "decimal coefficient would need \{n} digits, at most \{max_decimal_coefficient_digits} are supported: the literal has more significant digits than a Decimal can carry, so it is refused instead of being rounded through Double",
-        )
-      } else {
-        None
-      }
-    None => None
-  }
-}
-
-///|
 /// 该键是否是 API.md §6 表格里文档化的保留键（C3，2026-11-17 审计）。
 ///
 /// 白名单就是那张表的 6 行 —— 新增保留键必须先写进文档，否则手写 JSONL 的
@@ -535,6 +513,13 @@ fn jsonl_cell_from_json(
         Ok(Text(s))
       }
     Json::Number(d, repr~) => {
+      // 编辑型是纯文本路径：JSON 数字不是显示文本，保留成数值单元格交给
+      // encode_field 显式拒绝（TextNotEncodable），不能在这里先转成 Text
+      // 后被当普通字符串左对齐补齐。
+      match field.pic.category {
+        Edited => return Ok(Float(d))
+        _ => ()
+      }
       // **原文优先，但不能收窄既有输入**（CB-44 配套）：解析器现在对
       // 每个数字都带 `repr`，于是指数写法（`1e7` / `1.5E+2`）也拿到
       // 原文。指数不是 COBOL 十进制字面量（`parse_decimal_text` 只认
@@ -573,12 +558,11 @@ fn jsonl_cell_from_json(
                 Edited => true
                 _ => false
               }
-              if is_fixed_decimal {
-                match decimal_literal_overflow_detail(r) {
-                  Some(detail) => return Err(detail)
-                  None => ()
-                }
-              }
+              // 38 位判定不在这里按原始位数做：`parse_decimal_text` 保留
+              // 精确文本，encode 的 align_scale 会在丢弃/补入十进制位之后
+              // 判定。多写的尾随零（1.000… 对齐后系数 1）因此合法，而真超过
+              // 38 位有效数字的字面量仍在 encode 报同一句 "after scale
+              // alignment" 错误，number/string 两入口结论与文案一致。
               // **超出 38 位但落在字符/浮点字段上：原文就是值**（C3）。
               //
               // `parse_decimal_text` 唯一的失败原因若是「位数超 38」，
@@ -767,6 +751,36 @@ fn row_key_index(layout : RecordLayout) -> RowKeyIndex {
 
 ///|
 /// 单行解析的实体：索引由调用方提供（单行入口自己建，批量入口建一次）。
+
+///|
+/// **手建 `occurs > 1` 的逐元素展开**（第五轮评审）：`decode_record` 对这类
+/// 布局产出 `R.A(1)…R.A(n)` 键；`__nibbles` / `__float_hex` 旁路键与末尾
+/// 的键对账也都按这个形态走。第一项保留裸名（`R.A`/`A` 仍可命中它）。
+fn jsonl_expanded_fields(layout : RecordLayout) -> Array[FieldLayout] {
+  let out : Array[FieldLayout] = []
+  for f in layout.fields {
+    if f.occurs > 1 {
+      let mut k = 1
+      while k <= f.occurs {
+        let key = "\{f.path}(\{k})"
+        let name = if k == 1 { f.name } else { f.name + "(\{k})" }
+        out.push({
+          ..f,
+          path: key,
+          name,
+          occurs: 1,
+          total_length: f.byte_length,
+        })
+        k = k + 1
+      }
+    } else {
+      out.push(f)
+    }
+  }
+  out
+}
+
+///|
 fn parse_jsonl_row_indexed(
   layout : RecordLayout,
   index : RowKeyIndex,
@@ -1101,7 +1115,7 @@ fn parse_jsonl_row_indexed(
           )
         None => ()
       }
-      for field in layout.fields {
+      for field in jsonl_expanded_fields(layout) {
         // __float_hex 只服务浮点字段：decode 只为 COMP-1/COMP-2 写这个键
         // （output.mbt 只在 FloatRaw 时发出）。其他字段上的条目保持未消费，
         // 由键对账统一报错，而不是给一条误导性的长度报错。
@@ -1356,7 +1370,7 @@ fn parse_jsonl_row_indexed(
       // 保留）或下游系统的显式规范化，编辑必须生效（RJ-3a 补遗，
       // 2026-11-08 审计：旧豁免把 `"-0"` 与 `"0"` 一起豁免，编辑后的
       // 正零被静默翻回负零 `00 0D`）。
-      for field in layout.fields {
+      for field in jsonl_expanded_fields(layout) {
         // 只有 zoned / packed 十进制有符号半字节与填充半字节。其它字段上的
         // `__nibbles` 保持未消费，交给末尾的键对账报错 —— 否则文本会被
         // 强行解析成 Decimal 并改写（2026-11-11 审计）。
@@ -1527,7 +1541,7 @@ fn parse_jsonl_row_indexed(
       //   - 指向**真实字段**但被同字段的路径键遮蔽（CB-5：裸名与路径
       //     同时出现时路径优先）→ 合法冗余，沿用字段值同键双写的宽容。
       let nib_known = fn(k : String) -> Bool {
-        for f in layout.fields {
+        for f in jsonl_expanded_fields(layout) {
           if (f.path == k || f.name == k) && field_accepts_nibbles(f) {
             return true
           }
@@ -1535,7 +1549,7 @@ fn parse_jsonl_row_indexed(
         false
       }
       let float_known = fn(k : String) -> Bool {
-        for f in layout.fields {
+        for f in jsonl_expanded_fields(layout) {
           let is_float = match f.pic.usage {
             Comp1 => true
             Comp2 => true

@@ -112,17 +112,41 @@ pub(all) struct FieldSpec {
   value_literal : String?
   children : Array[FieldSpec]
   line : Int
-  group_usage : Usage?   // 组项上写的 USAGE，供子项继承
+  group_usage : Usage?   // 组项上写的 USAGE，只供 parser 继承；compile_layout 不读它（手建请写进各叶子的 pic.usage）
   is_synced : Bool       // 该数据项声明了 SYNC / SYNCHRONIZED
 }
 
 pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
+
+/// 独立解析一个 PIC 模式串（大小写不敏感；text 只含 PIC 模式串语法）
+pub fn parse_pic_clause(text : String, line : Int32, column : Int32) -> PicClause raise ParseError
 ```
 
 要求：
 - 支持 `OCCURS n TIMES`、`OCCURS n TO m TIMES`（后者取上界并记录）、`REDEFINES`、`VALUE`、`USAGE`/`COMP`/`COMP-3`。
 - 层级号 `01` 到 `49` 建树；`66`（RENAMES）和 `88`（条件名）单独收集或忽略（文档说明）。
 - 错误要带行列号。
+
+> **独立 PIC 解析入口 `parse_pic_clause`（第五轮评审补录）**：三参数 `(text, line, column)`——
+> `text` 是 PIC 模式串语法（不是整份 copybook），`line` / `column` **仅**作为
+> `SyntaxError` 的位置前缀（如 `5:7`），不在模式串内做偏移；返回 `PicClause`；
+> 错误类别 `SyntaxError`（签名仍为 `raise ParseError`）。解析对 ASCII 大小写不敏感
+> （先转大写再解析，`pic_text` 与 `parse_copybook` 一致）：
+> `parse_pic_clause("x(3)", 5, 7)` 与 `parse_pic_clause("9(3)v99", 5, 7)` 成功；
+> 非 ASCII 字符保持原样并照旧报非法字符。回归：`src/review17_p1_pic_case_test.mbt`。
+
+> **手建 `FieldSpec` 的组级继承（第五轮评审）**：`compile_layout` 现在从顶层向下把
+> 组级 `is_synced` 传给子项（parse 产物已预填，重复做是幂等的）。手建树只把组项的
+> `is_synced` 置真、子项保持 false，也会得到与 parse 树一致的 `byte_length` /
+> `offset` / `is_synced`。`group_usage` **仍不被 `compile_layout` 读取**：它是 parser 的
+> 继承来源，parse 产物已把继承值填进每个叶子的 `pic.usage`；手建现场无法区分
+> 「子项显式 Display」与「默认 Display」，所以手建时请把实际使用的 `USAGE` 直接写在
+> 各叶子的 `pic.usage` 上。回归：`src/review17_l1_sync_inherit_test.mbt`。
+
+> **第五轮评审：`JUSTIFIED LEFT` 在非字符项上也解析期拒绝**：数值项、编辑型、
+> `COMP-1` / `COMP-2` 与组项上写 `JUSTIFIED LEFT` 现在与 `JUSTIFIED RIGHT` 同族报错
+> （旧实现接受 LEFT 且静默忽略）；`X` / `A` / `N` 的 LEFT / RIGHT 仍接受。
+> 回归：`src/review17_p2_justified_left_test.mbt`。
 
 > **解析期拒绝的五类形态（0.1.17，第十四轮评审）**：这几条的旧行为都是
 > 「静默取一个值」，而坏掉的是**布局**或**字节**，`verify` 这种自洽判据照样绿，
@@ -341,6 +365,11 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 > 就退回逐字段线性扫描，语义与四步规则逐字相同。因此手建布局不必自己拼索引，
 > 直接留 `index: LayoutIndex::{ by_path: Map([]), ... }` 也能正确查询；能沿用
 > 编译产物的 `index` 时查询走查表路径。
+>
+> **过期索引的假 `None`（第五轮评审）**：指纹只看长度 + 首/中/末路径，替换**中间字段**
+> （改 path / name）时仍可能判「新鲜」，查表全部 miss 后旧实现直接返回 `None`。
+> 现在所有查表 miss 后回退到逐字段线性扫描（`find_linear`），新名字/新路径都能命中；
+> 命中路径仍走 O(1)，四步语义不变。回归：`src/review17_l2_stale_index_test.mbt`。
 
 > **`find` 此前两处不对称**（0.1.18 修）：旧实现只扫 `all_fields`，于是组级
 > `OCCURS 3` 上 `find("R.T.A(1)")` 返回 `None` 而 `find("R.T.A")` 有值，叶级
@@ -353,7 +382,8 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 > **第十六轮（2026-12-14）只换数据结构，判据一个字不动**：第 1/2/3 步从
 > 「逐字段 `to_lower()` / `strip_all_subscripts` / 再扫一遍」改成查编译期建好的
 > `LayoutIndex`；第 4 步仍扫描，但读预存的小写串。手建布局替换数组导致索引过期时
-> 回退到原实现。回归：`src/review16_l5_find_index_test.mbt`。
+> 回退到逐字段线性扫描（第五轮评审补齐中间字段替换的兜底）。回归：
+> `src/review16_l5_find_index_test.mbt`、`src/review17_l2_stale_index_test.mbt`。
 
 > **手建 `PicClause` 的宽度必须自洽（第十六轮，2026-12-14）**：`PicClause` 是
 > `pub(all)`，手建是项目承认的用法。`pic_byte_length` 只读 `storage_digits`，
@@ -532,12 +562,18 @@ pub fn Decimal::as_int64(self : Decimal) -> Int64?          // 追加（0.1.11�
 
 > **`Decimal::from_parts` 的 scale 域（0.1.17）**：`coefficient × 10^(-scale)`
 > 的数学语义在转 COMP-1 / COMP-2 时逐档保留，没有「极端 scale 一律归零」的短路。
-> `|scale| <= 308` 的舍入结果与之前一致；`scale = 309` 落成 IEEE binary64 的
+> `|scale| <= 308` 按最近偶数一次正确舍入；`scale = 309` 落成 IEEE binary64 的
 > **真 denormal**（10^-309 本来就可表示，最小 denormal 约 `4.94e-324`），不再
 > 塌成 `+0`；`|scale|` 超出 binary64 值域（`2000000000`、`-309`、`Int32::MIN`）
 > 报错，不再静默写 0 / `+Inf`。系数为 0 时任意 scale 仍是 ±0（不产生 NaN）。
 > CLI 侧同一判据可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 > `00 00 B8 15 72 68 FD AF`（非零 denormal）。回归：`src/decimal_float_scale_test.mbt`。
+>
+> **`Decimal` → COMP-1/COMP-2 的舍入（第五轮评审）**：幅值先转成规范十进制文本，
+> 交给 `@string.parse_double` 做一次最近偶数舍入，不再用 `pow10` 循环累乘 `10.0`
+> （`scale >= 23` 曾差 1 ulp）。`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为
+> `3b282db34012b251`，与 JSONL 文本 `1e-23` 同字节；`1e-308` → `000730d67819e8d2`、
+> `1e308` → `7fe1ccf385ebc8a0`。回归：`src/review17_n1_decimal_float_test.mbt`。
 
 > **无符号字段上的符号半字节只有 10 / 12 / 14 / 15（0.1.17）**：`Decimal.sign_nibble`
 > 记录 decode 实际读到的半字节，但「可能读到哪些」按字段符号性收敛。无符号字段
@@ -552,7 +588,8 @@ pub(all) enum DecodeError {
   RecordRemainder(total : Int, record_length : Int, trailing : Int)  // 追加（CB-5）
   InvalidNumeric(offset : Int, detail : String)
   InvalidEbcdic(offset : Int32, byte : Int32)
-  InvalidNational(offset : Int, detail : String)   // 追加（0.1.12）：NATIONAL 码元结构非法（奇数字节/代理对/容量）
+  InvalidNational(offset : Int, detail : String)   // 追加（0.1.12）：NATIONAL 码元结构非法（孤立/错序代理对/码元容量）
+                                                  //   「奇数字节」不可达：PIC N 宽度恒为偶数，手建 slot 与 PIC 不符先报 FieldOutOfBounds
   FieldOutOfBounds(field : String, offset : Int, length : Int)
   EncodeFailed(detail : String)            // 追加（CB-19）：自检的编码阶段失败
   InvalidBypass(detail : String)           // 追加（CB-A2）：旁路键字节数与空洞几何不符
@@ -572,11 +609,13 @@ pub impl Show for DecodeError
 /// 解码一条记录为 Map[字段路径, 值]
 pub fn decode_record(layout : RecordLayout, record : BytesView) -> Result[Map[String, CellValue], DecodeError]
 
-/// 解码为有序数组（顺序同 layout.fields）。语义与 decode_record **相同**（0.1.18）：
+/// 解码为有序数组（顺序同 layout.fields；手建未展开的 occurs > 1 按元素展开，每元素一列）。
+/// 语义与 decode_record **相同**（0.1.18）：
 /// 主视图失败 → 整条报错；REDEFINES / 隐式重定义视图失败 → 该列置 Null（不是把
-/// 整条记录报成 invalid EBCDIC byte）。**列数恒等于静态 `layout.fields` 的列数**
-/// （第十六轮）：ODO 收缩时运行期不存在的元素也占一列、值为 `Null`，不会把后面的
-/// 列整体前移。严格语义只在 decode_record_strict。
+/// 整条记录报成 invalid EBCDIC byte）。**列数 = 静态 `layout.fields` 按 `occurs`
+/// 展开后的元素数**（parser 产物已展开，通常就是 `layout.fields.length()`）：ODO
+/// 收缩时运行期不存在的元素也占一列、值为 `Null`，不会把后面的列整体前移。
+/// 严格语义只在 decode_record_strict。
 pub fn decode_record_ordered(layout : RecordLayout, record : BytesView) -> Result[Array[CellValue], DecodeError]
 
 /// 批量解码
@@ -601,8 +640,9 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
   走严格字节校验，于是同一份数据 `decode_record` 报 `Ok`、`decode_record_ordered`
   报 `invalid EBCDIC byte 0x01 at offset 0` —— 连项目自己的 `examples/redefines.cpy`
   都解不动（`RAW-BYTE` 视图撞上 packed 数字节）。严格语义只留在 `decode_record_strict`。
-  **列数恒等于静态 `layout.fields`（第十六轮补）**：ODO 收缩时运行期不存在的
-  元素显式置 `Null`，后面的 `TAIL` 不会前移。实测 `CNT PIC 9(1)` +
+  **列数按静态 `layout.fields` 的 `occurs` 展开计**（第十六轮补，第五轮评审改措辞）：
+  parser 产物已展开，故通常等于 `layout.fields.length()`；手建未展开的 `occurs > 1`
+  每元素占一列。ODO 收缩时运行期不存在的元素显式置 `Null`，后面的 `TAIL` 不会前移。实测 `CNT PIC 9(1)` +
   `T OCCURS 0 TO 3 TIMES DEPENDING ON CNT` + `TAIL PIC X(1)`：`CNT=1`、记录
   `F1 C1 E3` → 5 列 `[1, "A", Null, Null, "T"]`（旧实现 3 列 `[1,"A","T"]`，
   按下标 zip 时 `TAIL` 被读成 `R.T.X(2)`）。回归：
@@ -640,9 +680,14 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
   `RecordLayout` 的跨度不变量（`total_length == byte_length * occurs`、非负
   偏移、元素跨度落在记录内、PIC 写入宽度与槽位一致）。手建布局越界时五条
   入口给同一个 `FieldOutOfBounds`，不会出现"某条入口放行"（2026-11-21 审计）。
-- 字符类字段（`X` / `A` / `N` / 编辑型）的值必须是文本/数值单元格；
-  `CellValue::Bytes` 是旁路键（`__record_bytes` / `__tail_hex` /
-  `__filler_hex`）的载体，喂给字段会报 `TextNotEncodable`，不会静默写成空白。
+- `X` / `A` / `N` 字符类字段的值可以是文本/数值单元格；**编辑型（numeric-edited）
+  只接受文本单元格**（编辑后的显示文本，如 `" 123"` / `"123CR"`）：`Int` / `Decimal` /
+  `Float` / `Bool` 单元格报 `TextNotEncodable`，消息为 `field '<path>' is
+  numeric-edited and accepts only a text cell (the edited display text) ...`（第五轮
+  评审）；`Null` 按未赋值写空白。旧实现把 `123` 当普通字符串左对齐写成非法编辑
+  图像（`F1 F2 F3 40`）且 `exit 0`。`CellValue::Bytes` 是旁路键（`__record_bytes` /
+  `__tail_hex` / `__filler_hex`）的载体，喂给字段会报 `TextNotEncodable`，不会静默
+  写成空白。
 - `PIC X/A` 的**三条**写出失败都归 `TextNotEncodable`（0.1.13）：cp037 表外字符、
   **宽度越界**（`text length 7 exceeds field width 4`）、decode 会拒收的可打印码点。
   宽度越界此前走 `InvalidNumeric`，于是 CLI 把一个纯文本字段报成
@@ -681,6 +726,9 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
 - NATIONAL：UTF-16BE；`PIC N(n)` 容纳 n 个 UTF-16 码元（**不是 n 个字符**），补充平面字符占两个码元。尾部 U+0020 是填充，编码不足部分写 `00 20`。非法代理项报带绝对字节偏移的 `InvalidNational`，不替换字符。**encode 侧同类别同文案**（第十六轮）：`encode_record` 对孤立/错序代理项报 `invalid national text at offset N: … UTF-16BE … surrogate`，不再落进 `InvalidNumeric`；偏移按码元位置 × 2 给出（第二个码元 → offset 2）。回归：`src/review16_h2_national_surrogate_test.mbt`。
   容量按码元数校验：`PIC N(1)` 只有 1 码元容量，存 emoji（U+1F600，代理对 `D8 3D DE 00`）会报 `InvalidNational`（`text exceeds NATIONAL code-unit capacity`）；要存 emoji 必须声明 `PIC N(2)`。锁定测试见 `src/national_capacity_test.mbt`。
   （`InvalidNational` 是 0.1.12 追加的独立类别：NATIONAL 的错都是「码元结构/容量」错，与数值半字节无关，旧实现复用 `InvalidNumeric` 会把排查方向指错。）
+  **「奇数字节」触发不可达**（第五轮评审）：`PIC N(n)` 宽度恒为 `digits×2`（偶数），
+  宽度守卫先于解码校验；手建 `FieldLayout` 的 slot 与 PIC 不符时先报
+  `FieldOutOfBounds`，不会落到 `InvalidNational`。
 - P 缩放位（`PIC PP9(3)` / `PIC 9(3)PP`）不占存储：存储宽度按
   `storage_digits`；数值语义折算进 `scale`（前导 P 增大 scale，
   尾随 P 使 scale 为负）。值 = coefficient × 10^(-scale)。
@@ -722,6 +770,17 @@ pub fn roundtrip_check(layout : RecordLayout, record : BytesView) -> Result[Int3
 「建议」的写法正是它自己拒收的），仍认裸路径 `R.A` / 裸名 `A`（只写第一项）；
 超出 `occurs` 的下标（`R.A(4)`）照旧报未知键。回归：
 `src/review16_j1_occurs_jsonl_test.mbt`。
+**导出与旁路也对齐（第五轮评审）**：`render_jsonl` 对手建 `occurs > 1` 按
+`PATH(1)…PATH(n)` 逐元素写出，`__nibbles` / `__float_hex` 旁路键同样按 `PATH(i)`
+逐元素匹配（第一项仍可裸名）；`render_table` 每元素一列、列头为 `PATH(k)`。
+`parse_jsonl_row` 的逐元素键与旁路键因此能与 decode 的键集一致。回归：
+`src/review17_occurs_jsonl_bypass_test.mbt`、`src/review17_l4_table_occurs_test.mbt`。
+
+> **`BLANK WHEN ZERO` 的零形态（第五轮评审）**：带符号字段的负零也按 BWZ 写全
+> `0x40`（`{"R.A":-0}` 在 `PIC S9(3) BLANK WHEN ZERO` 上 → `40 40 40`，以前是
+> `F0 F0 D0`）；decode 读到的非空格零形态（`F0 F0 F0` / `F0 F0 C0` / `F0 F0 D0` /
+> `F0 F0 F0 60` 等）仍按 `sign_nibble` 原样写回。回归：
+> `src/review17_n5_bwz_signed_zero_test.mbt`。
 
 ## 6. 输出格式 `src/output.mbt`
 
@@ -752,6 +811,16 @@ pub fn render_table(layout : RecordLayout, rows : Array[Map[String, CellValue]])
 /// 16 不变，既有输出逐字符不变。回归：`src/review14_layout_test.mbt`。
 pub fn render_layout(layout : RecordLayout) -> String
 ```
+
+> **render 无错误通道：越界字段跳过（第五轮评审）**：手建布局的 `occurs = 0`、越界
+> 偏移/跨度或 PIC 写入宽度与槽位不符时，`render_jsonl` 不写该字段的键、
+> `render_table` 不生成该列（判据与五条 codec 入口的 `FieldOutOfBounds` 同源）。
+> 调用方应以 decode/encode 的 `FieldOutOfBounds` 为准。
+>
+> **手建 `FieldLayout.occurs > 1` 按元素展开（第五轮评审）**：`render_table` 第 k 列
+> 键为 `PATH(k)`、列头带下标、值用 `field_value(elem, row)`；`render_jsonl` 同键集，
+> 旁路键逐元素。parser 产物已展开成 `occurs == 1`，输出不变。回归：
+> `src/review17_l3_render_bounds_test.mbt`、`src/review17_l4_table_occurs_test.mbt`。
 
 `render_jsonl` 的数值表示：`Int` / `Decimal` / 有限 `Float` 输出 JSON
 number（带十进制 repr 原文）。**COMP-1 / COMP-2 的 ±Inf / NaN 不是合法
@@ -1034,6 +1103,14 @@ $ copybook encode --copybook r.cpy --json exp_float.jsonl --out out.dat --float-
 encode: line 1: record 0: invalid numeric at offset 5: value is smaller than the smallest IEEE binary32 magnitude (2^-149): the literal is nonzero but rounds to zero before IEEE encoding   # exit 1
 ```
 
+**COMP-2 的有限字面量上溢改报 overflows（第五轮评审）**：`{"R.A":1e309}` 是合法十进制
+文本、只是超出 binary64 指数域，以前被 `@string.parse_double` 的异常兜成
+`cannot parse '1e309' as a float`；现在报 `value overflows COMP-2 (|v| >
+1.7976931348623157e308 is not representable in IEEE binary64): the literal is finite
+but exceeds the exponent range`。number 与 string 两种输入同结论；`COMP-1` 同理报
+`value overflows COMP-1`；真正的语法错误仍报 `cannot parse`。回归：
+`src/review17_n3_float_overflow_test.mbt`。
+
 **字符字段（`PIC X`）不经过 Decimal**：`{"R.C":1e-4096}` 保留原文
 `1e-4096`（旧实现落成 `0`），`encoded 1 record(s), 19 bytes`、`exit 0`，
 decode 回来仍是 `{"R.C":"1e-4096"}`。与 C1 的 HFP 文案同族：非零字面量不得在
@@ -1044,9 +1121,14 @@ decode 回来仍是 `{"R.C":"1e-4096"}`。与 C1 的 HFP 文案同族：非零�
 **>38 位数字字面量的拒收只作用于定点字段（C3，0.1.17）**：字符类（`PIC X(45)` /
 `PIC N(n)`）与编辑型走纯文本路径、不经过 `Decimal`，所以 41 位 JSON 数字照原样
 落盘：`{"R.X45":<41 位>}` → `encoded 1 record(s), 45 bytes`、`exit 0`。定点数值
-字段仍拒绝该行（`decimal coefficient would need 40 digits, at most 38 are
+字段仍拒绝该行（`decimal coefficient would need 40 digits after scale alignment, at most 38 are
 supported`）。旧实现对字符字段也按「`Decimal` 装不下」拒收 —— 那个理由对该字段
 不成立。回归：`src/review14_c3_decimal_literal_domain_test.mbt`。
+
+**38 位判定在 scale 对齐之后（第五轮评审）**：多写的尾随零不算超限——
+`PIC 9(31) COMP-3` 收 `1.000…0`（原文 1+38 个 0、39 位；对齐后系数只有 1 位），
+number 与 string 两种 JSONL 输入结论与文案一致；真正对齐后超过 38 位的系数仍拒收。
+回归：`src/review17_n2_decimal_scale_test.mbt`。
 
 `render_layout` 示例输出（**必须长这样，数字是权威答案**）：
 

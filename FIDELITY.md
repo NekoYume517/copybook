@@ -117,7 +117,7 @@ IBM HFP 没有 IEEE 那种「负零是特殊值」的语义，但**符号位仍�
 | **REDEFINES 尾部空洞**（只有重定义视图覆盖、且该视图解不出的字节） | `__tail_hex` + `__tail_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | 这一行被**拒绝**（`InvalidBypass`，`exit 1`，不产出文件）；编辑后快照被写到错误偏移 |
 | **FILLER 中部空洞**（FILLER 区与叶子字段之间的裂缝） | `__filler_hex` + `__filler_gap`（JSONL 旁路）/ `__record_bytes`（内存路径） | 同上：拒绝，而不是把 `C3 C4` 补成 `40 40`（CB-20-3 之前才是静默补空格） |
 | **`JUSTIFIED RIGHT` 的对齐方向** | `PicClause.justified_right` | 右对齐字段被写成左对齐：`"AB"` 落盘成 `C1 C2 40 40 40`（应 `40 40 40 C1 C2`），主机读出的值变成 `"AB   "` |
-| **`JUSTIFIED RIGHT` 的尾随空格**（补齐在左侧，尾随 0x40 / `00 20` 是数据） | 右侧 `FieldLayout` 不裁切：`decode` 对 JR 字段不 trim | `40 C1 C2 40 40` 被读成 `" AB"` 再右对齐重排成 `40 40 40 C1 C2`（L1 违约，2026-11-21 修复）；NATIONAL 同形 |
+| **`JUSTIFIED RIGHT` 的尾随空格**（补齐在左侧，尾随 0x40 / `00 20` 是数据） | 右侧 `FieldLayout` 不裁切：`decode` 对 JR 字段不 trim；**全空白例外**：整个字段都是 `0x40` / `00 20` 时 `decode` 归一为 `""`（decode 有意为之） | `40 C1 C2 40 40` 被读成 `" AB"` 再右对齐重排成 `40 40 40 C1 C2`（L1 违约，2026-11-21 修复）；NATIONAL 同形 |
 | **旁路键在 JSONL 文本里的存活** | `render_jsonl` 对同一行**幂等**（0.1.18） | `render(parse(render(decode(x))))` 把 `__*_hex` / `__*_gap` 整块丢掉，第二次输出再喂 `encode` 被 CB-20-3 判成「数据缺失」并 `exit 1` —— 同一份数据两次导出不再逐字节相同 |
 
 **批量入口的载体只带空洞字节（2026-12-14）**：`decode_records` 默认
@@ -178,6 +178,12 @@ __nibbles['R.B'].sign 11 (B, negative) applies only to signed fields: decode nev
 （带原始零形态走普通 zoned 编码）。只按「系数为 0」写空格会让
 `decode → JSONL → encode` 静默改字节，并让 `verify` 报 mismatch。
 回归：`src/blank_when_zero_zero_form_test.mbt`。
+
+**`BLANK WHEN ZERO` 对负零（第五轮评审）**：手写的 `{"R.A":-0}` 现在同样写全
+`0x40`（`PIC S9(3) BLANK WHEN ZERO` → `40 40 40`，旧实现在带符号字段上写
+`F0 F0 D0`）；decode 读到的非空格零形态（`F0 F0 D0` / `F0 F0 F0` /
+`F0 F0 F0 60` 等）仍按 `sign_nibble` 原样写回。回归：
+`src/review17_n5_bwz_signed_zero_test.mbt`。
 
 **视图编辑与空洞几何旁路**：`__tail_hex` / `__filler_hex` 是 decode 时的
 字节快照，配套的 `__tail_gap` / `__filler_gap` 是这些字节**原来在记录的哪个
@@ -330,12 +336,14 @@ encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP 
 $ copybook encode ... --float-mode ieee                                 # 文案换成 smallest IEEE binary64 magnitude (2^-1074)
 ```
 
-同一判据覆盖库层的 `Decimal`（`Decimal::from_parts`）：`|scale| <= 308` 的舍入
-结果不变，`scale = 309` 落成 binary64 的**真 denormal**（`--float-mode ieee` 下
+同一判据覆盖库层的 `Decimal`（`Decimal::from_parts`）：`|scale| <= 308` 按最近偶数
+一次正确舍入（第五轮评审改为走规范十进制文本交给 `@string.parse_double`，不再用
+`pow10` 循环累乘；`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，
+与 JSONL `1e-23` 同字节），`scale = 309` 落成 binary64 的**真 denormal**（`--float-mode ieee` 下
 `{"R.D":1e-309}` → `00 00 B8 15 72 68 FD AF`），`|scale|` 超出 binary64 值域
 （`2000000000`、`-309`）报错，不再静默写 0 / `+Inf`；系数为 0 时任意 scale 仍是
 ±0（不产生 NaN）。回归：`src/review14_c1_float_literal_collapse_test.mbt`、
-`src/decimal_float_scale_test.mbt`。
+`src/decimal_float_scale_test.mbt`、`src/review17_n1_decimal_float_test.mbt`。
 
 ### 5.4 严格性选择
 
@@ -368,10 +376,13 @@ $ copybook encode ... --float-mode ieee                                 # 文案
   数字串照样建出宽表示，`encode_packed` 直接按数字串写半字节。
 - 唯一的浮点桥是**写进 `COMP-1` / `COMP-2` 字段**时（目标类型本身就是浮点）：
   宽系数按数字串转 `Double`，量级正确、精度按目标类型丢失，不会把 10^30
-  读成占位的 0。
+  读成占位的 0。其中 `Decimal` 走规范十进制文本一次最近偶数舍入（第五轮评审），
+  与 JSONL 文本路径逐位一致（`Decimal::from_parts(1, 23)` 与 `1e-23` 同为
+  `3b282db34012b251`；`1e-308` → `000730d67819e8d2`、`1e308` → `7fe1ccf385ebc8a0`）。
 
 回归：`src/wide_decimal_test.mbt` 的「31 位值在 JSONL 路径上逐字节恒等」
-与「32 位进 31 位字段被拒」两条。
+与「32 位进 31 位字段被拒」两条；`src/review17_n1_decimal_float_test.mbt`、
+`src/review17_n2_decimal_scale_test.mbt`。
 
 
 ## 6. 怎么自己验证

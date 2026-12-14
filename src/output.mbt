@@ -518,6 +518,41 @@ fn gap_bytes_through_spec(
 }
 
 ///|
+/// 单个 `FieldLayout` 在 `record_length` 内是否可渲染（review17 L3）。
+///
+/// 判据与 `check_layout_encode_bounds`（encode.mbt）逐条同源：
+///   - 记录长度非负；
+///   - `offset` / `byte_length` 非负，`offset + byte_length <= record_length`；
+///   - 数值类按 PIC 算出的写入宽度（`pic_write_width`）等于槽位 `byte_length`；
+///   - `occurs >= 1` 且 `total_length == byte_length * occurs`，
+///     `offset + total_length <= record_length`。
+///
+/// render_jsonl / render_table 返回 `String`、没有错误通道，所以越界的字段
+/// 在渲染时被跳过（不写它的 JSONL 键、不生成它的表格列）。同一条布局在
+/// 五个 codec 入口（decode / decode_strict / decode_ordered / encode /
+/// roundtrip_check）的结论仍是 `FieldOutOfBounds`。
+fn render_field_in_bounds(f : FieldLayout, record_length : Int64) -> Bool {
+  if record_length < 0L {
+    return false
+  }
+  let start = f.offset.to_int64()
+  let elem = f.byte_length.to_int64()
+  if start < 0L || elem < 0L || start + elem > record_length {
+    return false
+  }
+  match pic_write_width(f.pic) {
+    Some(w) => if w != elem { return false }
+    None => ()
+  }
+  let span = f.total_length.to_int64()
+  let expanded = f.occurs.to_int64() * elem
+  if f.occurs < 1 || span != expanded || start + span > record_length {
+    return false
+  }
+  true
+}
+
+///|
 /// JSONL：每行一个 JSON 对象，键是字段路径。
 ///
 /// 每行以 `\n` 结尾（包括最后一行）—— 这是 JSONL 的通行约定，也是
@@ -525,6 +560,10 @@ fn gap_bytes_through_spec(
 ///
 /// **键的顺序**按 `layout.fields` 的偏移顺序，而不是 `Map` 的插入序：
 /// 稳定顺序让 diff 有意义，也让"同一份数据两次导出"可逐字节比较。
+///
+/// **render 无错误通道：越界字段被跳过；调用方应以 decode/encode 的
+/// FieldOutOfBounds 为准**（review17 L3）。判据与 codec 入口同源
+/// （`render_field_in_bounds`），越界的字段不写出它的键。
 pub fn render_jsonl(
   layout : RecordLayout,
   rows : Array[Map[String, CellValue]],
@@ -567,28 +606,17 @@ pub fn render_jsonl(
     // 键的插入顺序保持不变（先全部字段，再按 __nibbles / __float_hex /
     // __tail_hex / __tail_gap / __filler_hex / __filler_gap 追加），
     // 输出与旧实现逐字节相同。
-    for field in actual_layout.fields {
-      // 取值口径与 encode_field / parse_jsonl_row / field_will_write 同一个
-      // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
-      let v = match field_value(field, row) {
-        Some(x) => x
-        None => {
-          // **不编造 null**（review15 O3）：ODO 重编译失败时 `actual_layout`
-          // 是静态上界布局，它多出来的元素在这一行里根本不存在。写成 null
-          // 会让「记录里没有的键」出现在导出结果里，并且把这一行喂回
-          // `encode` 时直接报错（`OCCURS DEPENDING ON … missing from the row`）。
-          // 只写这一行真有的键，其余跳过。
-          if !odo_resolved {
-            continue
-          }
-          Null
-        }
-      }
+    // **手建 `occurs > 1` 的元素按 `PATH(i)` 逐项写出**（第五轮评审）：
+    // `decode_record` 对这类布局产出 `R.A(1)…R.A(n)` 键，而旧实现只查
+    // `field.path`（`R.A`）—— 一次导出就把值换成 `{"R.A":null}`，再喂回
+    // `encode` 写出一堆空格（`C1 C2 C3` → `40 40 40`）。解析侧已经按
+    // `PATH(i)` 收（0.1.19 J1），导出侧没跟。
+    let emit = fn(key : String, f : FieldLayout, v : CellValue) -> Unit {
       // **数值字段写回 JSON number**（review15 O2）：`parse_jsonl_row` 把
       // JSON number 存成 `Text`，若这里一律按单元格类型输出，第二次导出会把
       // `123` 变成 `"123"`。判据在 `numeric_text_json`。
-      obj[field.path] = match v {
-        Text(s) => numeric_text_json(field.pic, s)
+      obj[key] = match v {
+        Text(s) => numeric_text_json(f.pic, s)
         _ => cell_to_json(v)
       }
       match v {
@@ -605,13 +633,54 @@ pub fn render_jsonl(
                 Some(n) => entry["pad"] = Json::number(n.to_double())
                 None => ()
               }
-              nib[field.path] = Json::object(entry)
+              nib[key] = Json::object(entry)
             }
           }
-        FloatRaw(_, raw) =>
-          floats[field.path] = Json::string(bytes_to_hex_lower(raw))
+        FloatRaw(_, raw) => floats[key] = Json::string(bytes_to_hex_lower(raw))
         _ => ()
       }
+    }
+    for field in actual_layout.fields {
+      // review17 L3：越界字段跳过（render 无错误通道；与 codec 的
+      // FieldOutOfBounds 同一份判据）。
+      if !render_field_in_bounds(field, actual_layout.byte_length.to_int64()) {
+        continue
+      }
+      if field.occurs > 1 {
+        let mut k = 1
+        while k <= field.occurs {
+          let key = "\{field.path}(\{k})"
+          let elem : FieldLayout = {
+            ..field,
+            path: key,
+            occurs: 1,
+            total_length: field.byte_length,
+          }
+          match field_value(elem, row) {
+            Some(v) => emit(key, elem, v)
+            None => if odo_resolved { emit(key, elem, Null) }
+          }
+          k = k + 1
+        }
+        continue
+      }
+      // 取值口径与 encode_field / parse_jsonl_row / field_will_write 同一个
+      // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
+      let v = match field_value(field, row) {
+        Some(x) => x
+        None => {
+          // **不编造 null**（review15 O3）：ODO 重编译失败时 `actual_layout`
+          // 是静态上界布局，它多出来的元素在这一行里根本不存在。写成 null
+          // 会让「记录里没有的键」出现在导出结果里，并且把这一行喂回
+          // `encode` 时直接报错（`OCCURS DEPENDING ON … missing from the row`）。
+          // 只写这一行真有的键，其余跳过。
+          if !odo_resolved {
+            continue
+          }
+          Null
+        }
+      }
+      emit(field.path, field, v)
     }
     // **ODO 富余元素键必须显式带出**（review16 D5）。
     //
@@ -637,7 +706,10 @@ pub fn render_jsonl(
       }
       let static_pics : Map[String, PicClause] = Map([])
       for f in layout.fields {
-        static_pics[f.path] = f.pic
+        // 越界字段连旁路（ODO 富余键）也不产出，保持「越界字段跳过」一致。
+        if render_field_in_bounds(f, layout.byte_length.to_int64()) {
+          static_pics[f.path] = f.pic
+        }
       }
       for k in row.keys() {
         // 保留键（`__tail_hex` 等）由空洞逻辑自己处理。
@@ -742,12 +814,47 @@ pub fn render_jsonl(
 /// ```
 ///
 /// 结尾不带多余空行（最后一行的 `\n` 保留）。
+///
+/// **render 无错误通道：越界字段被跳过；调用方应以 decode/encode 的
+/// FieldOutOfBounds 为准**（review17 L3）。判据与 codec 入口同源
+/// （`render_field_in_bounds`），越界字段不生成列。
+///
+/// 手建 `FieldLayout` 的 `occurs > 1` 按元素展开为一列一个元素
+/// （review17 L4）：第 k 列取 `PATH(k)` 键、列头带下标、值用
+/// `field_value(elem, row)`，与 `decode_record` 的键集一致。
 pub fn render_table(
   layout : RecordLayout,
   rows : Array[Map[String, CellValue]],
 ) -> String {
-  let fields = layout.fields
-  let ncol = fields.length()
+  // 越界字段跳过；手建 occurs>1 按元素展开成列（正常 compile_layout 的
+  // 叶子已经摊平为 occurs==1，走 else 分支，输出与旧版逐字节相同）。
+  let col_fields : Array[FieldLayout] = []
+  let col_headers : Array[String] = []
+  let record_length = layout.byte_length.to_int64()
+  for field in layout.fields {
+    if !render_field_in_bounds(field, record_length) {
+      continue
+    }
+    if field.occurs > 1 {
+      let mut k = 1
+      while k <= field.occurs {
+        let elem : FieldLayout = {
+          ..field,
+          path: "\{field.path}(\{k})",
+          offset: field.offset + (k - 1) * field.byte_length,
+          occurs: 1,
+          total_length: field.byte_length,
+        }
+        col_fields.push(elem)
+        col_headers.push(elem.path)
+        k = k + 1
+      }
+    } else {
+      col_fields.push(field)
+      col_headers.push(field.name)
+    }
+  }
+  let ncol = col_fields.length()
   if ncol == 0 {
     // **全 FILLER 布局要能辨识**（C12，2026-11-17 审计）：`01 R. 05 FILLER
     // PIC X(4).` 是合法布局（`byte_length = 4`、`fields` 为空），JSONL 路径由
@@ -759,15 +866,15 @@ pub fn render_table(
   let sb = StringBuilder()
   // 列宽：表头 vs 所有单元格
   let widths : Array[Int32] = []
-  for field in fields {
-    widths.push(display_width(field.name))
+  for i = 0; i < ncol; i = i + 1 {
+    widths.push(display_width(col_headers[i]))
   }
   // 先算每列内容最大宽度
   let cell_texts : Array[Array[String]] = []
   for row in rows {
     let texts : Array[String] = []
     for i = 0; i < ncol; i = i + 1 {
-      let field = fields[i]
+      let field = col_fields[i]
       // 取值口径与 encode_field / parse_jsonl_row / render_jsonl /
       // field_will_write 同一个 `field_value`（C4 + 2026-11-17-b 审计）：
       // 完整路径 → 裸路径 → 裸名，且裸键只服务第一项。
@@ -829,7 +936,7 @@ pub fn render_table(
     if i > 0 {
       sb.write_string("  ")
     }
-    sb.write_string(pad_right(fields[i].name, widths[i]))
+    sb.write_string(pad_right(col_headers[i], widths[i]))
   }
   sb.write_char('\n')
   // 分隔线
@@ -849,7 +956,7 @@ pub fn render_table(
       if i > 0 {
         sb.write_string("  ")
       }
-      let field = fields[i]
+      let field = col_fields[i]
       let numeric = match field.pic.category {
         Numeric => true
         _ => false

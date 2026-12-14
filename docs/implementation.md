@@ -115,7 +115,7 @@ cursor = 0
 
 ## 6. EBCDIC 的坑
 
-`cp037` 是**全定义单射表**：256 个字节映射到 256 个互不相同的码点，**没有"未映射字节"**。`0x00`..`0x3F` 是 C0 控制符，`0xFF` → U+009F。
+`cp037` 是**全定义单射表**：256 个字节映射到 256 个互不相同的码点，**没有"未映射字节"**。`0x00`..`0x3F` **不全是 C0**：32 个 C0（U+0000..U+001F）+ 31 个 C1（U+0080..U+009F）+ 1 个 DEL（U+007F）；`0xFF` → U+009F（C1）。
 
 所以 `ebcdic_to_unicode` 对 0..255 恒返回真实码点，U+FFFD 只用于越界防御（< 0 或 > 255）。这意味着「非法 EBCDIC 字节」这个检查**用映射表查不出来**——需要额外提供 `ebcdic_is_printable` 供 decode 层判断。
 
@@ -357,7 +357,7 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 手建 `PicClause` | `digits` / `scale` / `storage_digits` 必须自洽，否则 `InvalidLayout` 并点名期望值；字符类负宽度同样拒 | 接受 `digits:5, storage_digits:0` 成 0 字节（COMP-3 算 1 字节）；`Alphanumeric` 负宽度给 `-1` 字节 |
 | `RecordLayout::find` | 四步判据不变，第 1/2/3 步查编译期 `LayoutIndex`；索引过期回退线性扫描 | 每趟逐字段 `to_lower()` / 剥下标 / 再扫字段表 |
 | ODO 计数越界消息 | 行号指向对象声明行（`object 'R.CNT', line 2`） | 指向表项行（`line 4`），那行只有引用没有对象 |
-| `decode_record_ordered` | 列数恒等于静态 `layout.fields`；ODO 收缩时缺的元素置 `Null` | 按运行期布局返回短数组，后续列整体前移 |
+| `decode_record_ordered` | 列数按静态 `layout.fields` 的 `occurs` 展开计（parser 产物已展开，通常等于 `layout.fields.length()`）；ODO 收缩时缺的元素置 `Null` | 按运行期布局返回短数组，后续列整体前移 |
 | `decode_records` 的载体 | 默认只挂 `__tail_hex` / `__filler_hex` + 几何；单条入口仍挂整条 `__record_bytes`；`whole_record_bytes=true` 回旧行为 | 每行复制整条记录（40004 B × 5000 行多 201 MB） |
 | `decode_records` 的空输入 | `b""` → `RecordTooShort(n, 0)`；`record_length <= 0` → `InvalidRecordLength` | 空缓冲 `Ok([])`；非正记录长度借 `RecordTooShort` 说成数据太短 |
 | `roundtrip_check` 的 cover | 用 `record_length_for_data` 的实际布局长度；ODO 9 字节静态 / 6 字节实际 → `Ok(None)` | 用静态 `byte_length` 返回 `Ok(Some(9))`，偏移越界 |
@@ -378,3 +378,26 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 （85 条，`moon test` 全绿）；文档计数锁见 `cmd/copybook/doc_test_count_lock_wbtest.mbt`。
 
 
+
+## 16. 第十七轮（第五轮评审）：数值桥、编辑型与手建布局
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| Decimal → COMP-1/2 | 规范十进制文本一次正确舍入；`from_parts(1,23)` + IEEE COMP-2 → `3b282db34012b251`（= JSONL `1e-23`）；`1e-308` = `000730d67819e8d2`、`1e308` = `7fe1ccf385ebc8a0` | `pow10` 循环累乘，scale ≥ 23 差 1 ulp |
+| 38 位系数上限 | scale 对齐后判：`PIC 9(31) COMP-3` 收 `1.000…0`（39 位原文，对齐后系数 1 位），number/string 同结论同文案 | scale 对齐前按原文位数拒收 |
+| COMP-2 有限字面量上溢 | `{"R.A":1e309}` 报 `value overflows COMP-2 (… IEEE binary64): the literal is finite but exceeds the exponent range`；string 同 | `cannot parse '1e309' as a float` |
+| 编辑型输入 | 只接受文本单元格；数值单元格报 `TextNotEncodable`（`field 'R.A' is numeric-edited and accepts only a text cell…`）；`{"R.A":" 123"}` → `40 F1 F2 F3` | `123` 当普通字符串左对齐写成 `F1 F2 F3 40` |
+| BWZ 负零 | `{"R.A":-0}`（`PIC S9(3) BLANK WHEN ZERO`）→ `40 40 40`；decode 的非空格零形态（`F0 F0 D0` / `F0 F0 F0 60`）仍原样写回 | 带符号字段的 `-0` 写 `F0 F0 D0` |
+| JUSTIFIED LEFT | 数值 / 编辑型 / COMP-1/2 / 组项上解析期拒绝；X/A/N 的 LEFT/RIGHT 接受 | LEFT 被接受且静默忽略 |
+| 手建 FieldSpec 组级 SYNC | `compile_layout` 从顶向下下传（parse 产物幂等）；`group_usage` 仍不被 `compile_layout` 读 | 手建树组级 `is_synced` 被吞，长度/偏移与 parse 树不同 |
+| 过期索引 `find` | 查表全 miss 后 `find_linear` 兜底 | 中间字段改名后返回假 `None` |
+| render 越界字段 | `render_jsonl` 无键、`render_table` 无列；五条 codec 入口仍 `FieldOutOfBounds` | render 照常输出越界字段 |
+| 手建 `occurs > 1` | `render_table` 逐元素列（列头 `PATH(k)`）；`render_jsonl` / `__nibbles` / `__float_hex` 按 `PATH(i)` | 只印一列 `<null>` / 只查 `field.path` |
+| `parse_pic_clause` | ASCII 大小写不敏感：`parse_pic_clause("x(3)", 5, 7)` 成功、`pic_text` 大写；`line` / `column` 仅报错位置前缀 | 小写 PIC 报非法字符 |
+
+本轮还订正三处文档事实：EBCDIC `0x00..0x3F` 不是纯 C0（32 C0 + 31 C1 + DEL，Python cp037 实测）；
+`JUSTIFIED RIGHT` 全空白字段 decode 返回 `""`；`InvalidNational` 的「奇数字节」触发不可达
+（手建 slot 与 PIC 不符先报 `FieldOutOfBounds`）。
+
+回归：`src/review17_*.mbt`（29 条，`moon test` 全绿）；文档计数锁见
+`cmd/copybook/doc_test_count_lock_wbtest.mbt`。

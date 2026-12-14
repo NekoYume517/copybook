@@ -1993,22 +1993,22 @@ fn parse_entry_clauses(
               "编辑型 PIC '\{pc.pic_text}' 不允许 SIGN 子句：edited item 的符号位置由模式串自身表达（+ / - 浮动插入符号、CR / DB 后缀），独立的 SIGN [IS] {LEADING | TRAILING | SEPARATE} 在模式串里没有落点 —— 加了不会多一个字节、也不会改变符号处理，声明会被静默忽略。请把符号写进 PIC（如 `PIC 9(3)-` 或 `PIC 9(3)CR`），或去掉 SIGN 子句（IBM 规则）",
             )
           }
-          if is_justified_right {
+          if justified_declared {
             raise SyntaxError(
               justified_line,
               justified_col,
-              "编辑型 PIC '\{pc.pic_text}' 不允许 JUSTIFIED RIGHT：edited item 的每个字符位置由模式串（Z 9 美元符 + - CR DB 与插入字符）固定，右对齐会破坏小数点与符号位置；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
+              "编辑型 PIC '\{pc.pic_text}' 不允许 JUSTIFIED 子句（无论 RIGHT 还是 LEFT）：edited item 的每个字符位置由模式串（Z 9 美元符 + - CR DB 与插入字符）固定，右对齐会破坏小数点与符号位置；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
             )
           }
         }
         // 数值项（zoned / COMP / COMP-3 / COMP-1 / COMP-2）没有「填充方向」：
         // 存储是数字位与符号半字节。照收后编码按左对齐意味着子句被静默丢弃。
         Numeric =>
-          if is_justified_right {
+          if justified_declared {
             raise SyntaxError(
               justified_line,
               justified_col,
-              "数值项 PIC '\{pc.pic_text}' 不允许 JUSTIFIED RIGHT：数值的存储是数字位与符号半字节，没有字符类的填充方向；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
+              "数值项 PIC '\{pc.pic_text}' 不允许 JUSTIFIED 子句（无论 RIGHT 还是 LEFT）：数值的存储是数字位与符号半字节，没有字符类的填充方向；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
             )
           }
         // **字符项上不能写 SIGN**（2026-11-13 审计）：COBOL 的 SIGN 子句只能
@@ -2111,9 +2111,9 @@ fn parse_entry_clauses(
           // 用户以为右对齐生效，编码器一个字节都不看它（实测与非 JUSTIFIED
           // 版本的输出逐字节相同）。COMP-1/COMP-2 存的是浮点位模式，更没有
           // 「填充方向」可言（理由同 Numeric 支路）。
-          if is_justified_right {
+          if justified_declared {
             raise SyntaxError(
-              justified_line, justified_col, "COMP-1 / COMP-2 不允许 JUSTIFIED RIGHT：浮点字段存储的是位模式，没有字符类的填充方向；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
+              justified_line, justified_col, "COMP-1 / COMP-2 不允许 JUSTIFIED 子句（无论 RIGHT 还是 LEFT）：浮点字段存储的是位模式，没有字符类的填充方向；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
             )
           }
           Some({
@@ -2155,7 +2155,7 @@ fn parse_entry_clauses(
   // 实际布局与编码完全不变。按「绝不静默修正」在解析期点名拒绝。
   // 组级 USAGE / SIGN 是合法继承，不受影响。
   if final_pic is None {
-    if is_justified_right {
+    if justified_declared {
       raise SyntaxError(
         justified_line,
         justified_col,
@@ -2691,6 +2691,22 @@ fn reject_char_class_scale_symbols(
 }
 
 ///|
+/// 仅把 ASCII 小写字母 `a`..`z` 转成大写，非 ASCII 字符原样保留。
+/// `parse_copybook` 的词法层已把 PIC 串转大写；公开的 `parse_pic_clause`
+/// 必须给出同一结论（大小写不敏感），同时不能顺手改写非 ASCII 字母。
+fn ascii_upper(text : String) -> String {
+  let out : Array[Char] = []
+  for c in text {
+    if c >= 'a' && c <= 'z' {
+      out.push(Char::from_int(c.to_int() - 32))
+    } else {
+      out.push(c)
+    }
+  }
+  String::from_array(out)
+}
+
+///|
 /// 解析 PIC 模式串，得到类别、位数、scale、符号。
 ///
 /// 算法：先展开 `(n)` 重复，再逐字符分类统计。
@@ -2708,6 +2724,7 @@ pub fn parse_pic_clause(
   line : Int32,
   column : Int32,
 ) -> PicClause raise ParseError {
+  let text = ascii_upper(text)
   let chars = expand_pic(text, line, column)
   if chars.length() == 0 {
     raise SyntaxError(line, column, "PIC 模式串为空")

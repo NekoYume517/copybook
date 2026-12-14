@@ -333,7 +333,9 @@ SYNC 同一形状：错得很稳定。
 
 **陈述**：`Decimal`（含 `from_parts` 造的极端 scale）与 JSONL 浮点字面量在转成
 HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非零而结果为 0 或 ±Inf，一律报错。`|scale| <= 308`
-的舍入结果不变；`scale = 309` 落成真 denormal（10^-309 在 binary64 里可表示）。
+按最近偶数一次正确舍入（第五轮评审：`Decimal` 走规范十进制文本，
+`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，与 JSONL
+`1e-23` 同字节）；`scale = 309` 落成真 denormal（10^-309 在 binary64 里可表示）。
 
 **为什么需要**：`00 00 00 00` 是**合法**的 +0，所以「非零值塌成 0」产出的记录在
 字节层面完全正常，`verify` 也发现不了（这一行根本没进过 decode）。与 CB-20-3
@@ -342,7 +344,7 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 **判据**：IEEE 754 的值域 —— `COMP-1`（binary32）最小非零 `2^-149`、`COMP-2`（binary64）最小非零 `2^-1074`（denormal 下界约 `4.94e-324`）—— 与 IBM HFP 的下界 `2^-260`。
 
 **锁**：`src/review14_c1_float_literal_collapse_test.mbt`（7 条）、
-`src/decimal_float_scale_test.mbt`。
+`src/decimal_float_scale_test.mbt`、`src/review17_n1_decimal_float_test.mbt`。
 
 ### C-9 「`0xF` 是 zoned 正号」这条错误在文档里活了很久 —— 反例就在同一份文档里
 
@@ -488,11 +490,12 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 
 ## 2026-12-14 第十六轮：三条可测的等价
 
-### P-19 `decode_record_ordered` 的列数等于静态 `layout.fields`
+### P-19 `decode_record_ordered` 的列数等于按 `occurs` 展开后的静态元素数
 
 **陈述**：无论 ODO 运行期收缩到几个元素，`decode_record_ordered(layout, rec)`
-返回的数组长度都等于 `layout.fields.length()`，顺序同静态布局；运行期不存在
-的元素是 `Null`，后面的列不前移。
+返回的数组长度都等于静态 `layout.fields` 按 `occurs` 展开后的元素数，顺序同静态
+布局；parser 产物已展开，故通常等于 `layout.fields.length()`；手建未展开的
+`occurs > 1` 每元素一列。运行期不存在的元素是 `Null`，后面的列不前移。
 
 **为什么需要**：按静态列号 zip 的消费者（表格、导出器）此前会读到错位的值：
 `CNT=1` 的记录 `F1 C1 E3` 返回 3 列 `[1,"A","T"]`，`TAIL` 被读成
@@ -524,3 +527,43 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 坏字节会再越界一次。
 
 **锁**：`src/review16_h3_odo_roundtrip_test.mbt`（4 条，含上界形态与短记录拒绝）。
+
+## 2026-12-14 第十七轮（第五轮评审）：数值桥、编辑型与手建布局
+
+### P-22 `Decimal` → `COMP-1` / `COMP-2` 与 JSONL 文本同一次舍入
+
+**陈述**：`Decimal` 的 `coefficient × 10^(-scale)` 编成浮点时，先把系数幅值与
+`-scale` 拼成规范十进制文本，再交给 `@string.parse_double`（最近偶数一次舍入）；
+`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，与 JSONL
+`1e-23` 的字节相同；`1e-308` → `000730d67819e8d2`、`1e308` → `7fe1ccf385ebc8a0`。
+
+**为什么需要**：旧实现用 `pow10` 循环累乘 `10.0`，`scale >= 23` 时差 1 ulp，同一个
+数经 `Decimal` 与经 JSONL 文本落盘不一致。
+
+**锁**：`src/review17_n1_decimal_float_test.mbt`、`src/decimal_float_scale_test.mbt`。
+
+### P-23 手建 `FieldSpec` 的组级继承只补 `is_synced`，不补 `group_usage`
+
+**陈述**：`compile_layout` 从顶层向下把 `is_synced` 的 OR 传给子项（对 parse 产物
+幂等），因此手建树只标组项 `is_synced` 也与 parse 树有相同 `byte_length` /
+`offset` / `is_synced`。`group_usage` 只在 parser 构造叶子 `pic.usage` 时读取，
+`compile_layout` 不读它。
+
+**为什么需要**：手建树与 parse 树是两条入口，长度/偏移必须同源；但「叶子显式
+Display」与「缺省 Display」在 `PicClause` 里不可区分，布局层不能猜。
+
+**锁**：`src/review17_l1_sync_inherit_test.mbt`。
+
+### P-24 render 无错误通道时越界字段跳过，五条 codec 入口仍报 `FieldOutOfBounds`
+
+**陈述**：`render_jsonl` / `render_table` 对 `occurs = 0`、越界偏移/跨度、PIC 写入
+宽度与槽位不符的字段不写键/不生成列；同一条布局在 `decode_record` /
+`decode_record_strict` / `decode_record_ordered` / `encode_record` /
+`roundtrip_check` 上仍是 `FieldOutOfBounds`。手建 `occurs > 1` 在 `render_jsonl`
+按 `PATH(1)…PATH(n)` 写出（旁路键同键），`render_table` 每元素一列、列头 `PATH(k)`。
+
+**为什么需要**：render 返回 `String`，没有错误通道；不能把 codec 会拒绝的布局
+渲染成看似正常的行。
+
+**锁**：`src/review17_l3_render_bounds_test.mbt`、
+`src/review17_l4_table_occurs_test.mbt`、`src/review17_occurs_jsonl_bypass_test.mbt`。

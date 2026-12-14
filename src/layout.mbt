@@ -1732,6 +1732,35 @@ pub fn compile_layout_with_counts(
 }
 
 ///|
+/// 把手建 `FieldSpec` 树上的组级 `SYNC` 向下补齐（review17 L1）。
+///
+/// parser 的 `build_children` 已把组级 `SYNC` 用 OR 下传到每个子项
+/// （parser.mbt 的 `down_sync = e.is_synced || inherited_sync`），所以对
+/// parse 出来的树重复做是恒等的（OR 幂等）。手建树只把组项的 `is_synced`
+/// 置真、子项保持 false 时，compile_field 只看 `spec.is_synced`，组级声明
+/// 会被静默吞掉，导致对齐后的偏移/长度与 parse 版不同。
+///
+/// 规则与 parser 同形：每一层的下传值 = 本项声明 OR 上层下传；子项拿到它。
+/// 返回归一化后的新数组，不修改调用方传入的 specs（`FieldSpec` 不可变，
+/// 但 `children` 数组是共享引用）。
+fn inherit_group_sync(
+  specs : Array[FieldSpec],
+  inherited : Bool,
+) -> Array[FieldSpec] {
+  let out : Array[FieldSpec] = []
+  for s in specs {
+    let sync = s.is_synced || inherited
+    let kids = if s.children.length() > 0 {
+      inherit_group_sync(s.children, sync)
+    } else {
+      s.children
+    }
+    out.push({ ..s, children: kids, is_synced: sync, })
+  }
+  out
+}
+
+///|
 /// 按运行时 `OCCURS ... DEPENDING ON` 实际次数 + 指定浮点表示重新编译布局。
 ///
 /// **为什么 mode 必须进来**（第十六轮评审 L1，静默错值）：旧的重编译收尾
@@ -1755,6 +1784,8 @@ pub fn compile_layout_with_counts_mode(
   if specs.length() == 0 {
     raise InvalidLayout("empty copybook: no fields")
   }
+  // review17 L1：手建树的组级 SYNC 也要向下继承（与 parser 幂等）。
+  let specs = inherit_group_sync(specs, false)
   let groups = collect_redefine_groups(specs)
   // REDEFINES 形态校验（CB-B10）：父项约束在编译前就能判（纯结构问题），
   // 长度/重叠约束要等偏移算完才判。两者都报 InvalidLayout，与既有的
@@ -2078,7 +2109,11 @@ pub fn RecordLayout::find(
     }
     i = i + 1
   }
-  None
+  // **过期索引的兜底**（review17 L2）：`is_fresh` 只比长度 + 首/中/末原始路径，
+  // 手建布局替换数组里的**中间字段**（改 path / 改 name）时指纹仍可能判「新鲜」，
+  // 于是上面所有查表都 miss，而新名字根本没进任何表 —— 返回假 None。
+  // 查表全部 miss 是冷路径，再走一次逐字段实现确认；命中路径仍 O(1)。
+  find_linear(self, needle)
 }
 
 ///|

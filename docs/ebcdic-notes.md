@@ -6,8 +6,9 @@ to work like ASCII. Each one has its own regression test.
 ## 1. There are no unmapped bytes
 
 cp037 is a **fully defined, injective** table: all 256 byte values map to 256
-distinct Unicode code points. `0x00`..`0x3F` are C0 control characters,
-`0xFF` maps to U+009F.
+distinct Unicode code points. `0x00`..`0x3F` are **not all C0**: 32 C0 controls
+(U+0000..U+001F), 31 C1 controls (U+0080..U+009F) and DEL (U+007F).
+`0xFF` maps to U+009F (a C1 code point).
 
 This matters because it means **"invalid EBCDIC byte" cannot be detected by
 table lookup**. `ebcdic_to_unicode` returns a real code point for every input

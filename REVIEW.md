@@ -10,8 +10,10 @@
 > 又找出 7 条「修复自己的边上」的洞（§3.7）。
 > **第四轮**（次日）**换面**：首次审公开 API 表面、错误体系、性能与资源、跨后端差异、
 > 字段级文档、入口一致性矩阵，再修 24 条（§3.8）。
-> 合计 **46 + 24 = 70 条代码级修复**、3 条记录项收口、7 条文档契约，测试 **1095 → 1419**，
-> 版本 `0.1.17` / `0.1.18` / `0.1.19`。
+> **第五轮**（同日）：外部 oracle 复核（Python cp037 / utf-16-be / struct / Fraction）+ 手建布局
+> 与 `parse_pic_clause` 收口，再修 13 条（§4.6）。
+> 合计 **70 + 13 = 83 条代码级修复**、3 条记录项收口、7 条文档契约，测试 **1095 → 1448**，
+> 版本 `0.1.17` / `0.1.18` / `0.1.19` / `0.1.20`。
 
 ---
 
@@ -230,6 +232,21 @@ wasm-gc 上 `decode --format jsonl --record-length` 把「尾部字节被丢弃�
 压掉了 —— 而它丢的字节没有任何承载键。修法是把「丢字节」从「可压的提示」里拆出来：
 闸关着且真有字节会丢时直接拒绝（exit 2）。
 
+### 4.6 第五轮：外部 oracle 与手建布局（13 条）
+
+| 面 | 用法 | 结果 |
+|---|---|---|
+| EBCDIC cp037 | Python `bytes([b]).decode('cp037')` 与 `chr(cp).encode('cp037')` 双向 256 项 | **0 差异**（正向与反向都 0）；文本字段双向可接受集合也 0 diff |
+| NATIONAL | Python `utf-16-be` 对全 65536 码元 + 4096 组代理对 | 0 异常（2048 个代理项单码元拒绝是正确行为） |
+| HFP | Python `Fraction` 手写 16 进制浮点 oracle，短/长各档 | 0 位差 |
+| IEEE | Python `struct`，含 ±0 / denormal / NaN / tie | 0 位差 |
+| Decimal→double | 同一 oracle | **抓到 1 ulp 偏差**（scale ≥ 23 时 `pow10` 循环引入，与 JSONL 文本入口不一致） |
+| 编辑型 | 组合矩阵（Z * $ , . + - CR DB B / 0、JR、BWZ、SIGN） | **抓到三处**：数值单元格被左对齐当字符串、BWZ 负零、JR 全空白 |
+
+这一轮最有价值的收获不是 13 条修复本身，而是**验证了「前三轮已经用随机往返打过的地方」
+仍然能被外部 oracle 抓到错**：随机往返只能证明「自洽」，证明不了「与标准一致」。
+HFP / cp037 两处 0 差异是好消息；IEEE 的 1 ulp 偏差则恰好落在「自洽但不对」的盲区里。
+
 ## 5. 第一轮「记录不改」的四条，怎么裁决的
 
 | 记录项 | 裁决依据 | 结果 |
@@ -262,9 +279,9 @@ wasm-gc 上 `decode --format jsonl --record-length` 把「尾部字节被丢弃�
 
 | 门 | 结果 |
 |---|---|
-| `moon test`（默认 wasm） | 1419 / 1419 |
-| `moon test --target wasm-gc` | 1419 / 1419 |
-| `moon test --target js` | 1419 / 1419 |
+| `moon test`（默认 wasm） | 1448 / 1448 |
+| `moon test --target wasm-gc` | 1448 / 1448 |
+| `moon test --target js` | 1448 / 1448 |
 | `moon check`（wasm / wasm-gc / js） | 0 错误 |
 | `moon fmt --check` | 干净 |
 | `moon build --target wasm` | 通过 |
@@ -274,7 +291,7 @@ wasm-gc 上 `decode --format jsonl --record-length` 把「尾部字节被丢弃�
 新增 `pub fn layout_sync_warning_for(SyncSummary) -> String`。另有**值语义**变更（签名不变）：
 `FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 现在存唯一绝对路径。
 
-新增测试 324 条（1095 → 1419），分四批：
+新增测试 353 条（1095 → 1448），分五批：
 
 | 批 | 文件 | 条数 |
 |---|---|---|
@@ -282,6 +299,7 @@ wasm-gc 上 `decode --format jsonl --record-length` 把「尾部字节被丢弃�
 | 第二轮 | `review15_pa1..pa9`（9 个）、`review15_o1..o6`（6 个）、`review15_d1..d3`（3 个）、`review15_r1..r4`（4 个）、`cmd/copybook/review15_c1..c4`（4 个） | 137 |
 | 收敛复核 | `review15_confirm_test.mbt`（5 条）、`cmd/copybook/review15_confirm_wbtest.mbt`（3 条） | 8 |
 | 第四轮 | `review16_l1..l5`（6 个）、`review16_d1..d7`（7 个）、`review16_j1..j3`（3 个）、`review16_h1..h3`（3 个）、`review16_api_f3`、`cmd/copybook/review16_b1_*` | 87 |
+| 第五轮 | `review17_n1..n5`（5 个）、`review17_p1/p2`（2 个）、`review17_l1..l4`（4 个）、`review17_occurs_jsonl_bypass` | 29 |
 
 其中 12 条既有测试的**断言值**因契约变更而更新（`SIGN` 的合法拼写、`EDITED(n)` → 模式串、
 JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语义意图未变。
@@ -312,6 +330,12 @@ JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语
    JSONL 侧另有 `unknown field key` 收口，判据该落在哪一层没有成文依据。
 6. **`77` 夹在 `01` 下属项中间**、**空组静默零宽消失**、**`OCCURS 1 TO 5` 之外的 `TO` 变体**：
    输入本身非法或零字节影响，正确行为（拒 vs 保留）无判据。
+7. **手建 `FieldSpec.group_usage` 不被 `compile_layout` 读取**（第五轮）：parse 产物已把继承后的
+   usage 填进每个叶子的 `pic.usage`，手建现场无法区分「子项显式 Display」与「默认 Display」
+   —— 无条件继承会打破「子项显式 USAGE 优先」。选择在 API.md 写明「`group_usage` 供 parser 用，
+   手建请把 USAGE 写在叶子上」，而不是改公开类型加 `explicit_usage` 标记。
+8. **手建 `FieldLayout` 的 `occurs > 1` 与 `occurs = 0`**：第五轮补齐了 render / 旁路键 /
+   越界字段的处置；仍保留的是 `compile_layout` 对 `FieldSpec.occurs <= 0` 静默按 1（有一条测试锁着）。
 
 ---
 
@@ -330,7 +354,7 @@ JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语
 
 ## 10. 状态
 
-`0.1.17` / `0.1.18` / `0.1.19` 均已发布到 mooncakes.io。第四轮新增的文档同步：`API.md`（`compile_layout_with_counts(_mode)`、
+`0.1.17` / `0.1.18` / `0.1.19` / `0.1.20` 均已发布到 mooncakes.io。第四轮新增的文档同步：`API.md`（`compile_layout_with_counts(_mode)`、
 `LayoutIndex` / `RecordLayout.index`、`DecodeError::InvalidRecordLength`、
 `decode_records` 的 `whole_record_bytes?` 与「批量入口只挂空洞字节」、`decode_record_ordered`
 的静态列数、表格 `<null>`、`<Decimal scale … out of range>`、wasm-gc 上「丢字节」拒绝输出、

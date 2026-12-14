@@ -6,6 +6,67 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.20] — 2026-12-14（第五轮评审 · oracle 复核）
+
+这一轮首次用**外部 oracle** 复核数值与码表层（Python 的 `cp037` 编解码器、`utf-16-be`、
+`struct` 与 `fractions.Fraction`），并把上一轮列进「无法裁决」的手建布局与 `parse_pic_clause`
+一项项收口。cp037 全表 256 项双向 0 差异、HFP 抽样 0 差异；修掉 13 条，测试 1419 → 1448。
+
+### Fixed — 静默错值（都是外部 oracle 抓出来的）
+
+**`Decimal → COMP-1/COMP-2` 的转换偏差 1 ulp**：旧实现用 `pow10` 循环累乘 `10.0`，
+scale ≥ 23 起引入中间舍入：
+
+```
+Decimal::from_parts(1, 23) + IEEE COMP-2  →  3b282db34012b252（旧）
+JSONL 文本 "1e-23"                         →  3b282db34012b251（对，Python Fraction 也是这个）
+```
+
+同一数值走「Decimal 单元格」与「JSONL 数字」两个入口字节不同。现在转成规范十进制
+文本交给 `@string.parse_double`（正确舍入），`decimal_float_scale_test` 的边界断言同步更新。
+
+**`numeric-edited` 字段收到数值单元格时按普通字符串左对齐**：`PIC ZZZ9` + `{"R.A":123}` →
+`F1 F2 F3 40`（"123 "）；合法的编辑图像是 `40 F1 F2 F3`（" 123"）。`PIC +9(3)` + 123 → 缺 `+`；
+`PIC 9(3)CR` + -123 → 缺 `CR`。编辑型是**纯文本路径**，现在数值单元格报 `TextNotEncodable`
+（`field 'R.A' is numeric-edited and accepts only a text cell`），往返不受影响（decode 产出 Text）。
+
+**`BLANK WHEN ZERO` 有符号字段收到负零写 `F0 F0 D0` 而不是全空格**：`{"R.A":-0}` →
+`F0 F0 D0`；无符号字段同值 → `40 40 40`，两个入口相反。现在手写/API 的 -0 一律写空格；
+decode 得到的非空格零形态（`F0F0D0`/`F0F0F0`/`F0F0F060`）仍原样写回（SIGN SEPARATE 的零
+不论正负都置哨兵）。
+
+### Fixed — 拒绝合法 / 报告撒谎
+
+- **38 位系数上限改到 scale 对齐之后判**：`PIC 9(31) COMP-3` 收 `1.000…0`（39 位，数值是 1）
+  被拒；`align_scale` 自己都能丢掉全零低位。现在 number 与 string 两种输入同结论。
+- **COMP-2 的 IEEE 有限字面量上溢**报 `cannot parse '1e309' as a float`（number 形态还把
+  310 位原文整个印出来）；COMP-1 上同样的输入报的是 `overflows COMP-1`。现在
+  `value overflows COMP-2 (|v| > 1.7976931348623157e308 …)`。
+- **`JUSTIFIED LEFT` 在数值/编辑型/组项/COMP-1 上被接受且静默忽略**，而 `JUSTIFIED RIGHT`
+  解析期拒绝 —— 同一条 IBM 规则只修了一半。现在两边同判据拒绝。
+- **`parse_pic_clause`（pub）拒绝小写 PIC**，而 `parse_copybook` 接受（COBOL 的 PIC 大小写
+  不敏感）：`parse_pic_clause("x(3)", …)` 报非法字符。现在转 ASCII 大写后解析；API.md 补了
+  它的三参数语义（`line`/`column` 只是 SyntaxError 位置前缀）。
+- **过期 `LayoutIndex` 的假 None**：指纹只看首/中/末，换掉中间字段的 path/name 后
+  `find("R.ZZ")` 返回 `None`（清空索引则 `Some`）。现在所有查表 miss 后回退 `find_linear`。
+
+### Fixed — 手建布局（上一轮「无法裁决」中可判定的部分）
+
+- **`FieldSpec` 组级 `SYNC` 在 `compile_layout` 里继承**：手建树与 parse 树 len/offset 一致。
+  `group_usage` 仍不被 `compile_layout` 读取 —— parse 产物已把继承值填进每个叶子，手建现场
+  无法区分「显式 Display」与「默认 Display」；API.md 写明了这一边界。
+- **手建 `occurs > 1` 的渲染与旁路键**：`render_jsonl` / `render_table` 按 `PATH(i)` 逐元素
+  展开（原来只查 `field.path`，值全丢成 `<null>`），`__nibbles` / `__float_hex` 也按元素键
+  匹配。
+- **render 跳过越界字段**：`occurs = 0` 的手建布局上五条 codec 入口报 `FieldOutOfBounds`，
+  两个 renderer 却渲染出值。现在越界字段不写键、不生成列（render 无错误通道，docstring 写明）。
+
+### Docs
+
+`InvalidNational` 的「奇数字节」触发不可达（PIC N 宽度恒偶、宽度守卫先报 `FieldOutOfBounds`）；
+EBCDIC `0x00..0x3F` 是 C0(32) + C1(31) + DEL(1) 不是纯 C0；`JUSTIFIED RIGHT` 全空白字段 decode
+返回 `""`（「不 trim」的全空白例外）；`decode_record_ordered` 的列数按 `occurs` 展开后计。
+
 ## [0.1.19] — 2026-12-14（第四轮评审 · 换面）
 
 前三轮审的是「同一份布局在两个入口上给出相反结论」。这一轮**换面**：审那些从未被
