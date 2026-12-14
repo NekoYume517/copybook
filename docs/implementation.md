@@ -344,3 +344,37 @@ moon run cmd/copybook -- layout --copybook probe.cpy
 `o2_number_reexport`（5）、`o3_odo_reexport`（3）、`o4_find_domain`（5）、
 `o5_sync_note`（3）、`o6_edited_type`（4）、`r2_occurs_filler_count`（5）。
 
+## 15. 第十六轮：公开 API、载体与三处显示口径
+
+第四轮评审的修复集中在「同一件事有两个说法」：库与自己的 CLI、表格与
+JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。判据仍然
+是先把两边跑出来对撞，再决定哪一边是契约。
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| ODO 重编译的浮点模式 | decode / encode / render_jsonl 按对象值重编译时带 `layout.float_mode`（`compile_layout_with_counts_mode`）；`--float-mode ieee` + ODO 的 COMP-1 字段写出 `3F C0 00 00` | 重编译固定 Hfp，写出 `41 18 00 00`、decode 读回 `0.046875`，`verify` 两侧同错还报 byte-identical |
+| 多个 `01` | 第 2 个及以后登记为视图（共享 `redefine_group`、子树 `is_redefining`）；`encode {"R1.A":"AB"}` → `C1 C2`、`decode C1 C2` → `{"R1.A":"AB","R2.N":null}` | 当普通字段写默认值，`C1 C2` 被 `F0 F0` 覆盖；decode 整条报 invalid numeric |
+| 手建 `PicClause` | `digits` / `scale` / `storage_digits` 必须自洽，否则 `InvalidLayout` 并点名期望值；字符类负宽度同样拒 | 接受 `digits:5, storage_digits:0` 成 0 字节（COMP-3 算 1 字节）；`Alphanumeric` 负宽度给 `-1` 字节 |
+| `RecordLayout::find` | 四步判据不变，第 1/2/3 步查编译期 `LayoutIndex`；索引过期回退线性扫描 | 每趟逐字段 `to_lower()` / 剥下标 / 再扫字段表 |
+| ODO 计数越界消息 | 行号指向对象声明行（`object 'R.CNT', line 2`） | 指向表项行（`line 4`），那行只有引用没有对象 |
+| `decode_record_ordered` | 列数恒等于静态 `layout.fields`；ODO 收缩时缺的元素置 `Null` | 按运行期布局返回短数组，后续列整体前移 |
+| `decode_records` 的载体 | 默认只挂 `__tail_hex` / `__filler_hex` + 几何；单条入口仍挂整条 `__record_bytes`；`whole_record_bytes=true` 回旧行为 | 每行复制整条记录（40004 B × 5000 行多 201 MB） |
+| `decode_records` 的空输入 | `b""` → `RecordTooShort(n, 0)`；`record_length <= 0` → `InvalidRecordLength` | 空缓冲 `Ok([])`；非正记录长度借 `RecordTooShort` 说成数据太短 |
+| `roundtrip_check` 的 cover | 用 `record_length_for_data` 的实际布局长度；ODO 9 字节静态 / 6 字节实际 → `Ok(None)` | 用静态 `byte_length` 返回 `Ok(Some(9))`，偏移越界 |
+| 表格 `Null` | `render_table` 印 `<null>`，空串仍空白 | 两者都空白，但在 encode 上一个写默认零、一个报数据错误 |
+| COMP-1/2 的 `Text` 单元格 | 表格与 JSONL 都走 `format_json_number` | 表格印展开式 `0.000000000000000208…`、JSONL 印 `2.08…e-16`，同一行两次导出列宽不同 |
+| ODO 富余键 | `render_jsonl` 按原值写出，让 encode 用既有 surplus 报错拒绝 | 静默删键，把会被拒收的行洗成能接受的行 |
+| 手建 `occurs > 1` 的 JSONL | `parse_jsonl_row(s)` 接受 `R.A(1)` / `R.A(2)` / …；裸路径 / 裸名仍是第一项后备 | 报 `unknown field key 'R.A(1)'`，而它建议的写法正是自己拒收的 |
+| 坏 JSON | detail 带底层行列：`invalid JSON: Invalid character '"' at line 1, column 12` | 三种坏法一律 `invalid JSON` |
+| 重复键判重 | `@json.parse(reject_duplicate_keys=true)` 预筛；行为不变（两处位置、转义拼写判重） | 每行额外整行扫描，5000×20 端到端 +29.9% |
+| 超范围指数 | `1e-4096` 在定点 / COMP-1 上报错；字符字段保留原文 | 静默写 0 |
+| NATIONAL 代理对（encode） | `InvalidNational`，文案与 decode 同前缀 | `InvalidNumeric`，把代理对报成数值错 |
+| `hfp_decode_short/long` | 短输入返回 `+0.0`，不 trap | 越界读，wasm 上直接 RuntimeError |
+| `layout_sync_inert_warning([])` | 返回 `""` | 印 `WARNING: 0 group item(s) … : .` |
+| CLI encode 第二阶段 | `encode: line 2: record 1: invalid numeric at offset 0: …` | 只有 offset，没有行号/记录号 |
+| wasm-gc + `--record-length` 丢字节 | 拒绝输出（exit 2），不写任何 JSONL 行 | 提示被压掉，exit 0、文件被悄悄截短 |
+
+回归：`src/review16_*.mbt` 与 `cmd/copybook/review16_b1_record_length_gate_wbtest.mbt`
+（85 条，`moon test` 全绿）；文档计数锁见 `cmd/copybook/doc_test_count_lock_wbtest.mbt`。
+
+

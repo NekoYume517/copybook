@@ -841,25 +841,36 @@ fn encode_field(
           InvalidNational(offset, "text exceeds NATIONAL code-unit capacity"),
         )
       }
+      // **码元结构错误走 `InvalidNational`，不走 `InvalidNumeric`**（第十六轮
+      // 评审 H2）。decode 侧 2026-12-12 已经把 NATIONAL 的代理对/奇数字节
+      // 错误从 `InvalidNumeric` 拆到独立类别（见 `InvalidNational` 的枚举
+      // 注释：那个类别会把一个根本没有数字的 `PIC N` 字段指到「查数值半字节」
+      // 的方向），encode 侧这三处当时漏改，于是同一份坏数据「读」和「写」
+      // 给出两个类别两套文案。现在两边同源，detail 也同名
+      // （`… UTF-16BE … surrogate`），`to_display()` 对齐成
+      // `invalid national text at offset N: …`。
       let mut i = 0
       while i < text.length() {
         let unit = text[i].to_int()
         if unit >= 0xD800 && unit <= 0xDBFF {
           if i + 1 >= text.length() {
             return Err(
-              InvalidNumeric(offset + i * 2, "unpaired UTF-16 high surrogate"),
+              InvalidNational(
+                offset + i * 2,
+                "unpaired UTF-16BE high surrogate",
+              ),
             )
           }
           let low = text[i + 1].to_int()
           if low < 0xDC00 || low > 0xDFFF {
             return Err(
-              InvalidNumeric(offset + i * 2, "invalid UTF-16 surrogate pair"),
+              InvalidNational(offset + i * 2, "invalid UTF-16BE surrogate pair"),
             )
           }
           i = i + 2
         } else if unit >= 0xDC00 && unit <= 0xDFFF {
           return Err(
-            InvalidNumeric(offset + i * 2, "unpaired UTF-16 low surrogate"),
+            InvalidNational(offset + i * 2, "unpaired UTF-16BE low surrogate"),
           )
         } else {
           i = i + 1
@@ -2997,7 +3008,7 @@ pub fn roundtrip_check(
     // CLI 会把编码失败说成 "decode failed"，把归因指错方向。
     Err(e) => return Err(EncodeFailed(e.to_display()))
   }
-  // **只比较布局覆盖的前 `byte_length` 字节**（C13，2026-11-17 审计）。
+  // **只比较布局覆盖的前 `cover` 字节**（C13，2026-11-17 审计；`cover` 见下）。
   //
   // `decode_record` 接受长于布局的输入（只查过短），因为真实文件里每条记录可能
   // 带 RDW/BDW 头或自定义尾部填充（API.md §7 的 `--record-length` 语义）。旧实现
@@ -3006,8 +3017,26 @@ pub fn roundtrip_check(
   // CLI 早就自己按 `check_len = min(rec_len, byte_length)` 切片绕开（见
   // `main.mbt` 的注释），也就是说那条隐含前提只在 CLI 里成立，库级调用方一脚
   // 就踩进去。现在两边口径一致：布局之外不参与往返比较，调用方需自行切片。
+  // **cover 用记录的「实际」布局长度，不是静态上界**（第十六轮评审 H3）。
+  //
+  // ODO 让静态 `byte_length` 只是**上界**：`05 CNT PIC 9(1).` +
+  // `05 T OCCURS 1 TO 4 TIMES DEPENDING ON CNT.` + `05 Z PIC 9(4).` 静态是
+  // 9 字节，而记录里 `CNT=1` 时实际布局只有 6 字节。`encode_record_with` 写
+  // 出的正是**实际**布局长度（`Writer::new(actual_layout.byte_length)`），
+  // 旧实现却拿静态 `byte_length` 当 cover，于是 9 字节记录走到下面的长度
+  // 不等分支，返回 `Some(9)` —— 一个记录里根本不存在的偏移（记录只有
+  // 0..8），而 `Some` 的契约是「**第一个不同字节的偏移**」。
+  //
+  // CLI 侧第十五轮 C2 已经自己按 `record_length_for_data` 的实际长度夹取，
+  // 所以命令行看不出问题；库级调用方按返回值定位坏字节会再越界一次。现在
+  // 两边同源：`record_length_for_data` → `layout_with_odo_counts_from_bytes`，
+  // 与 decode / encode 用的是同一份重编译逻辑。非 ODO 布局它恒等于
+  // `byte_length`，行为不变。
+  let cover = match layout.record_length_for_data(record) {
+    Ok(l) => l
+    Err(e) => return Err(e)
+  }
   let n = record.length()
-  let cover = layout.byte_length
   let check = if n < cover { n } else { cover }
   for i = 0; i < check && i < reencoded.length(); i = i + 1 {
     if record[i].to_int() != reencoded[i].to_int() {
@@ -3015,9 +3044,11 @@ pub fn roundtrip_check(
     }
   }
   if reencoded.length() != check {
-    // encode 恒写 `byte_length` 字节，所以这里只有在记录短于布局时才可能触发
-    // （decode 已经挡过 `record.length() < byte_length`，属防御性分支）。
-    // 无论谁长，第一个不一致的位置都是公共前缀的长度。
+    // encode 写出的字节数 = **本次记录的实际布局长度**（非 ODO 时等于静态
+    // `byte_length`；ODO 时由记录里的对象值决定，见上面的 cover 说明）。
+    // 因此这里只有在记录短于实际布局时才可能触发（decode 已经挡过
+    // `record.length() < 实际布局`，属防御性分支）。无论谁长，第一个不一致
+    // 的位置都是公共前缀的长度。
     return Ok(Some(check))
   }
   Ok(None)

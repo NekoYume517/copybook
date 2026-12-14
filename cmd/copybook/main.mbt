@@ -920,6 +920,21 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   // 各条记录的实际长度一致时口径与旧文案逐字相同（`layout length 6` + 单个数字）；
   // 不一致时给区间，绝不让「each record 的 trailing N 字节」这句话变成假的。
   let (min_trailing, max_trailing) = record_trailing_span(layout, data, rec_len)
+  // **被压掉的「丢弃字节」提示 = 静默丢字节**（第四轮评审 B1）。
+  //
+  // 空洞字节有 `__tail_hex` / `__filler_hex` / `__record_bytes` 承载，提示被
+  // 压掉只是少一句话；而 `--record-length` 超出实际布局的那几字节**没有任何
+  // 承载键**、encode 也还原不了。wasm-gc 没有独立 stderr，`decode --format
+  // jsonl` 又会把 advisory 整条压掉 —— 实测同一条命令 wasm/js 有 179 B 警告、
+  // wasm-gc 0 B，exit 0、正文里什么都没有，调用方拿到的 16 字节文件被悄悄写成
+  // 10 字节。这是「把失败伪装成什么都没发生」，按 CB-41 的口径不许压：
+  // 在这里直接拒绝输出（Fatal 恒发），而不是让它变成无痕的 exit 0。
+  if max_trailing > 0 && !diag_enabled.val {
+    diag(
+      "decode: --record-length \{rec_len} exceeds the layout length (\{trailing_phrase(min_trailing, max_trailing)} of each record are outside the copybook and would be silently dropped, and this backend has no stderr for the advisory while writing machine-readable JSONL); refusing to write output (use --record-length equal to the actual record length, or --format table)",
+    )
+    return EXIT_USAGE
+  }
   if max_trailing > 0 {
     if min_trailing == max_trailing {
       advisory(
@@ -1149,7 +1164,31 @@ fn cmd_encode(opts : Options, _out : (String) -> Unit) -> Int32 {
   let bytes = match @lib.encode_records(layout, rows) {
     Ok(b) => b
     Err(e) => {
-      diag("encode: " + e.to_display())
+      // **编码阶段的错误也要带行号**（第四轮评审 E2）。
+      //
+      // 解析阶段（上面那个循环）把行号与原因一起报（`encode: line N: …`），
+      // 而编码阶段只拿到批量入口的一个 `Err` —— 一万行的文件里
+      // `encode: invalid numeric at offset 0: value 9999 has 4 digits, field holds 3`
+      // 既没有行号也没有记录号，用户无从定位（`verify` 那边反而会说
+      // `record N`）。这里只在**出错路径**上逐条重编码一次找第一条失败记录，
+      // 代价是一次 O(n) 重算，与批量编码同量级且不影响成功路径。
+      let mut bad : Int32? = None
+      for k = 0; k < rows.length(); k = k + 1 {
+        match @lib.encode_record(layout, rows[k]) {
+          Ok(_) => ()
+          Err(_) => {
+            bad = Some(k)
+            break
+          }
+        }
+      }
+      match bad {
+        Some(k) =>
+          diag(
+            "encode: line \{kept_line_no[k]}: record \{k}: \{e.to_display()}",
+          )
+        None => diag("encode: " + e.to_display())
+      }
       return EXIT_DATA
     }
   }

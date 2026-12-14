@@ -177,7 +177,7 @@ fn jsonl_json_string_end(line : String, start : Int32) -> Int32? {
 /// 一行 JSONL 里**同一个对象内**重复的键 —— 返回可定位的错误详情，否则
 /// `None`（silent-wrong 修复，2026-12-13 第十五轮评审，R1）。
 ///
-/// ## 为什么要自己扫
+/// ## 为什么要拒绝
 ///
 /// `core/json` 把重复键解析成「后写覆盖先写」。于是
 ///
@@ -188,25 +188,35 @@ fn jsonl_json_string_end(line : String, start : Int32) -> Int32? {
 /// JSONL 的生产者与消费者，重复键只可能是输入损坏（RFC 8259 §4 明确说这类
 /// 输入行为不可移植，实现可以任选一种或拒绝）。选择拒绝。
 ///
+/// ## 它现在只跑在**错误路径**上（J3，2026-12-14 第十六轮评审）
+///
+/// 判重本身由 `@json.parse(reject_duplicate_keys=true)` 在解析时顺手做掉
+/// （建对象 map 时一次 `map.contains`，零额外分配）。本函数负责的是**诊断**：
+/// 键名、两处字符位置、按解码后名字比较的说明。因此它只在解析器真的报
+/// `DuplicateKey` 时才被调用 —— 早期版本把它放在每行入口，正常行也要付
+/// 「每个键一次 `to_owned` + 一次 Map 写」，实测 5000 行 × 20 键
+/// +49.8%（见 `parse_jsonl_row_indexed` 里的注释）。
+///
 /// ## 判据
 ///
 /// - **同一个对象内**同一个键出现两次即重复；嵌套对象/数组各自一张键表，
 ///   所以 `[{"k":1},{"k":2}]` 里两个 `k` 不算重复；
-/// - 键按**原文**比较（`"a\"b"` 与 `"a\"b"` 相同 ⇒ 重复；`"\u0061"` 与
-///   `"a"` 视为不同键，不做转义归一化）—— 归一化不在本条要求内，而原文
-///   比较不会把两个真正相同的转义串漏掉；
+/// - 键名按**解码后**的名字比较（第十五轮复核 D1）：`\u0061` 与 `a` 是同一个
+///   JSON member name，`core/json` 会归一化，诊断必须与它同源，否则
+///   `{"a":1,"\u0061":2}` 的第二份会静默覆盖第一份；转义串按
+///   `jsonl_unescape_key` 解开，非法转义原样返回（语法错误仍由
+///   `@json.parse` 报）；
 /// - 顶层不是对象时**直接返回 `None`，一个字符都不扫**：数组 / 标量 / 坏
 ///   JSON 一律照旧走既有错误路径（`invalid JSON` / `JSONL line must be an
 ///   object`），扫描器不许抢在它们前面报一个别的错；
 /// - 遇到任何它不认识的结构（截断、坏字面量）同样返回 `None`，把裁决权交回
-///   `@json.parse`。
+///   调用方（`parse_jsonl_row_indexed` 用解析器给的名字与位置兜底报错）。
 ///
 /// ## 复杂度与分配
 ///
-/// 单指针前移的状态机：每个字符最多被看一次，无回溯、无二次复杂度，每行
-/// 一次 O(n)。键表用 `Map[StringView, Int32]`，键直接切片自入参、不复制
-/// （只在报错那一行才 `to_owned()`），因此正常行上除每个对象的键表本身之外
-/// 没有额外分配。`parse_jsonl_rows` 走同一个入口，多行路径同样生效。
+/// 单指针前移的状态机：每个字符最多被看一次，无回溯、无二次复杂度，每次
+/// O(n)。每个键 `to_owned()` 后插进当前对象的键表 —— 正是这份分配让它在
+/// 热路径上付不起，所以只在报错行上执行。
 
 ///|
 /// 把 JSON 字符串里的转义按 RFC 8259 解开，供**键去重**用（第十五轮复核 D1）。
@@ -316,15 +326,31 @@ fn jsonl_hex4(raw : StringView, at : Int32) -> Int32 {
 }
 
 ///|
-fn jsonl_duplicate_key_error(line : String) -> String? {
+/// 行首（跳过 RFC 8259 空白）是不是 `{` —— 重复键判据只对**顶层对象**生效。
+///
+/// 两处要用：`jsonl_duplicate_key_error` 的入口守卫，以及
+/// `parse_jsonl_row_indexed` 决定要不要把 `reject_duplicate_keys` 交给
+/// `@json.parse`（J3）。`[{"k":1,"k":2}]` 的既有裁决是
+/// `JSONL line must be an object`，判重不许抢在它前面。
+fn jsonl_top_level_is_object(line : String) -> Bool {
   let n = line.length()
-  // 顶层必须是对象
   let mut i = 0
   while i < n && jsonl_json_ws(line[i].to_int()) {
     i = i + 1
   }
-  if i >= n || line[i].to_int() != jsonl_c_lbrace {
+  i < n && line[i].to_int() == jsonl_c_lbrace
+}
+
+///|
+fn jsonl_duplicate_key_error(line : String) -> String? {
+  let n = line.length()
+  // 顶层必须是对象
+  if !jsonl_top_level_is_object(line) {
     return None
+  }
+  let mut i = 0
+  while i < n && jsonl_json_ws(line[i].to_int()) {
+    i = i + 1
   }
   // 容器栈（码点：`{` 或 `[`）与每个容器的键表。数组也给一张空表，这样
   // 栈与表按下标对齐，出栈时不必分情况。
@@ -485,6 +511,135 @@ fn jsonl_duplicate_key_error(line : String) -> String? {
 }
 
 ///|
+/// 把一个 JSON 值按**字段语义**折成 `CellValue`（`parse_jsonl_row` 的取值单元）。
+///
+/// 从取值循环里搬出来的唯一理由是 J1（2026-12-14 第十六轮评审）：手工未展开
+/// 的 `occurs > 1` 布局要按 `PATH(i)` **逐元素**折值，而元素与普通字段的折算
+/// 规则必须逐字相同（同一套十进制原文优先、同一套 `Infinity`/`NaN` 特例、
+/// 同一套错误文案与 38 位溢出错）。复制一份是这类「同一语义两条路径」缺陷的
+/// 温床，所以只留一份。
+fn jsonl_cell_from_json(
+  field : FieldLayout,
+  j : Json,
+) -> Result[CellValue, String] {
+  match j {
+    Json::String(s) =>
+      // 非有限浮点的字符串表示（IEEE 754 文本约定）优先于 Text
+      if s == "Infinity" {
+        Ok(Float(1.0 / 0.0))
+      } else if s == "-Infinity" {
+        Ok(Float(-1.0 / 0.0))
+      } else if s == "NaN" {
+        Ok(Float(0.0 / 0.0))
+      } else {
+        Ok(Text(s))
+      }
+    Json::Number(d, repr~) => {
+      // **原文优先，但不能收窄既有输入**（CB-44 配套）：解析器现在对
+      // 每个数字都带 `repr`，于是指数写法（`1e7` / `1.5E+2`）也拿到
+      // 原文。指数不是 COBOL 十进制字面量（`parse_decimal_text` 只认
+      // `-?\d+(\.\d+)?`），直接当文本会把它从"可用"变成"encode 报
+      // invalid numeric"——修复一个静默损坏，不能顺手打掉一条既有
+      // 能力。判据因此是「这段原文是不是一个能解析的十进制字面量」：
+      // 是就用它（无损，正是 `Decimal::to_string` 写出的形态），
+      // 不是就回落到旧行为（double → `format_json_number`）。
+      let text = match repr {
+        Some(r) =>
+          match parse_decimal_text(r) {
+            Some(_) => r
+            None => {
+              // **只有走定点十进制编码的字段拒绝 38 位以上的字面量**
+              // （E3；C3 把域收窄回它的本意）：
+              //   - `Numeric` 类的 zoned / COMP-3 / COMP / COMP-5 走
+              //     `as_decimal`，系数装不进 38 位就必须报错；
+              //   - `Edited`（`encode_text` 展开模式串）同属定点显示，
+              //     一并保护；
+              //   - **字符类（X / A / N）不在域内**：它们的编码路径是
+              //     `as_text` + `encode_text`，从不涉及 `Decimal`。
+              //     「Decimal 装不下」这句话对 `PIC X(45)` 是假的，
+              //     而 38 位对 45 字节的容量没有任何依据 —— 修复前
+              //     `{"R.T":<41 位数字>}` 报错、`{"R.T":"<同一串>"}`
+              //     通过，同一份值两个结论（C3，第十四轮评审）；
+              //   - COMP-1 / COMP-2 的值本来就是 double，长十进制字面量
+              //     的正确语义是 round-to-nearest（`1e+300` 这类指数
+              //     形态也一样），保留旧回落，不把 float 输入变成错误。
+              let is_float = match field.pic.usage {
+                Comp1 => true
+                Comp2 => true
+                _ => false
+              }
+              let is_fixed_decimal = match field.pic.category {
+                Numeric => !is_float
+                Edited => true
+                _ => false
+              }
+              if is_fixed_decimal {
+                match decimal_literal_overflow_detail(r) {
+                  Some(detail) => return Err(detail)
+                  None => ()
+                }
+              }
+              // **超出 38 位但落在字符/浮点字段上：原文就是值**（C3）。
+              //
+              // `parse_decimal_text` 唯一的失败原因若是「位数超 38」，
+              // 那对字符类字段毫无意义 —— 而落到下面的
+              // `format_json_number(d)` 回落会把 41 位数字**静默舍入成
+              // 17 位有效数字**（`12345678901234568` + 空格），与
+              // `{"R.T":"<同一串>"}` 那条路径的逐字节原文再次分叉。
+              // 浮点字段同理：`parse_double` 读同一个 double，经过
+              // 十进制串不会更差。
+              let is_plain_literal = match decimal_literal_digit_count(r) {
+                Some(_) => true
+                None => false
+              }
+              if is_plain_literal && !is_fixed_decimal {
+                r
+              } else {
+                match expand_exponent_decimal(r) {
+                  // **展开后的串不再做 38 位判定**：指数形态 `1e+300`
+                  // 展开成 301 位是 float 字段的合法输入（`parse_double`
+                  // 读回同一个 double）；Decimal 字段若装不下，会在
+                  // encode 侧显式报 "cannot parse"，同样不经过 Double。
+                  Some(x) => x
+                  None =>
+                    // **展开失败时不许回落到 Double 的文本**（第四轮评审
+                    // F1）：`1e-4096` 的指数超过 `max_expand_digits`，
+                    // 旧回落把 `parse_double` 的 0.0 写成 `"0"` —— 一个
+                    // 非零字面量静默变成 0，`exit 0`、落盘 `F0 F0 F0 F0 F0`，
+                    // 而 `1e-4095` 反而被正确拒收（同一族输入两个结论）。
+                    // 保原文交回 encode：定点字段会在 `parse_decimal_text`
+                    // 报 "cannot parse"，浮点字段会命中 C1 的
+                    // 「非零字面量塌成 0」守卫 —— 两条都是显式错误。
+                    r
+                }
+              }
+            }
+          }
+        None =>
+          match expand_exponent_decimal(format_json_number(d)) {
+            Some(x) => x
+            None => format_json_number(d)
+          }
+      }
+      Ok(Text(text))
+    }
+    Json::Null => Ok(Null)
+    Json::True => Ok(Bool(true))
+    Json::False => Ok(Bool(false))
+    // **已知字段收到对象/数组：报错而不是静默跳过**（NEW-5，2026-11-04 审计）。
+    //
+    // 旧实现是 `Some(_) => ()`，于是 `{"R.NAME":{"evil":1}}` 让该字段
+    // 从 map 里消失，`encode` 按「未赋值存储」写一整片 0x40 空格，
+    // exit 0、零提示 —— 手写 JSON 的嵌套错误变成整字段空白，正是
+    // 「绝不静默修正」要拒绝的形态。
+    other =>
+      Err(
+        "field '\{field.path}': expected a string/number/null, got \{json_kind_name(other)}",
+      )
+  }
+}
+
+///|
 /// 从 JSONL 行解析出一个记录的值映射。
 ///
 /// 接受两种数值形态：
@@ -561,7 +716,8 @@ pub fn parse_jsonl_rows(
 /// 三张表的含义见 `parse_jsonl_row_indexed` 里的注释。它是 `priv`，因为它是
 /// 实现细节：调用方要么用单行入口（自己建），要么用批量入口（建一次）。
 priv struct RowKeyIndex {
-  /// 精确的完整字段路径集合（`R.A(1)`）
+  /// 精确的完整字段路径集合（`R.A(1)`；手工未展开的 `occurs > 1` 里
+  /// 每个元素各占一个键，`R.A` 自己也在集合里 —— 它是第一项的后备）
   field_paths : Map[String, Bool]
   /// 裸名 → 它归属的**基路径**（去下标），多于一个即歧义
   name_owners : Map[String, Array[String]]
@@ -577,6 +733,19 @@ fn row_key_index(layout : RecordLayout) -> RowKeyIndex {
   let base_paths : Map[String, Bool] = Map([])
   for field in layout.fields {
     field_paths[field.path] = true
+    // **手工未展开 OCCURS 的逐元素键**（J1，2026-12-14 第十六轮评审）：
+    // `decode` 对 `occurs > 1` 写出的键是 `PATH(i)`（见 decode 的同名分支），
+    // `encode` 也只认这一套（`occurs_element_values`）。键集合里没有它们，
+    // 等于「decode 的输出被 parse 自己拒收」，而报错文案推荐的
+    // `G.A(1)` 正是它拒收的写法。`field.path` 本身保留为合法键：它是
+    // **第一个元素的后备**（既有兼容形态，见 `field_value`）。
+    if field.occurs > 1 {
+      let mut k = 1
+      while k <= field.occurs {
+        field_paths["\{field.path}(\{k})"] = true
+        k = k + 1
+      }
+    }
     let (base, _) = split_index_suffix(field.path)
     if field.path != base {
       base_paths[base] = true
@@ -603,16 +772,47 @@ fn parse_jsonl_row_indexed(
   index : RowKeyIndex,
   line : String,
 ) -> Result[Map[String, CellValue], String] {
-  // **重复键在解析前就拒绝**（2026-12-13 第十五轮评审，R1）：`@json.parse`
-  // 对同一对象里的重复键取「后写覆盖先写」，损坏的声明会凭空消失、exit 0。
-  // 扫描器只看原文（见 `jsonl_duplicate_key_error`），因此放在这里对单行
-  // 入口与批量入口**同时**生效，且与键白名单/字段校验的先后无关。
-  match jsonl_duplicate_key_error(line) {
-    Some(detail) => return Err(detail)
-    None => ()
-  }
-  let parsed = try @json.parse(line, preserve_number_repr=true) catch {
-    _ => return Err("invalid JSON")
+  // **重复键必须拒绝**（2026-12-13 第十五轮评审 R1）：`@json.parse` 对同一
+  // 对象里的重复键取「后写覆盖先写」，损坏的声明会凭空消失、exit 0。
+  //
+  // **判据交给解析器自己**（J3，2026-12-14 第十六轮评审）：R1 的修法是在入口前
+  // 对整行做一遍 `jsonl_duplicate_key_error`，正常（无重复键）行也要付
+  // 「每个键一次 `to_owned` + 一次 Map 写」—— 第十六轮的量化是 5000 行 × 20
+  // 字段（220 B/行）124.5 ms → 186.5 ms（+49.8%），成本随「行数 × 键数」而
+  // 不是字节数增长，说明它付的是分配，不是扫描。`reject_duplicate_keys=true` 让
+  // core/json 在建对象 map 时顺手 `map.contains(name)`：一次哈希查询、零额外
+  // 分配，判重融进解析器本来就要走的那一趟。
+  //
+  // **只有**它真报 `DuplicateKey` 时才回头跑带位置与解码后键名的诊断扫描，
+  // 因此 R1 的消息（键名 + 两处字符位置 + 按解码后名字比较）逐字不变。
+  //
+  // 顶层不是对象时不启用判重：R1 的契约是「数组 / 标量 / 坏 JSON 照旧走既有
+  // 错误路径」，`[{"k":1,"k":2}]` 必须报 `JSONL line must be an object`，
+  // 判重不许抢在它前面。
+  let top_is_object = jsonl_top_level_is_object(line)
+  let parsed = try
+    @json.parse(
+      line,
+      preserve_number_repr=true,
+      reject_duplicate_keys=top_is_object,
+    )
+  catch {
+    // **位置信息不许扔**（J2，2026-12-14 第十六轮评审）：三种坏 JSON（缺逗号
+    // / 未闭合 / 前导零）曾输出逐字相同的 `invalid JSON`，而底层 `ParseError`
+    // 自带 `Invalid character '…' at line 1, column 7` / `Unexpected end of
+    // file` / `Invalid number 012 at line 1, column N` —— 信息本来就有，被
+    // 这里的 catch 扔了。CLI 的前缀仍是 `encode: line N:`。
+    DuplicateKey(_, key) =>
+      match jsonl_duplicate_key_error(line) {
+        Some(detail) => return Err(detail)
+        // 诊断扫描器不认识的形态（R1 里它主动放权给 `@json.parse`）：判重是
+        // 解析器给的结论，仍然要报错，只是位置改由解析器提供。
+        None =>
+          return Err(
+            "duplicate key '\{key}': the same key is declared twice in one JSON object of this row (the later value would silently replace the earlier one)",
+          )
+      }
+    e => return Err("invalid JSON: \{e.to_string()}")
   } noraise {
     v => v
   }
@@ -822,118 +1022,49 @@ fn parse_jsonl_row_indexed(
       // 只服务第一个元素。节编码 / 渲染 / 空洞判定共用同一个函数。
       let out : Map[String, CellValue] = Map([])
       for field in layout.fields {
-        let raw = field_value(field, obj)
-        match raw {
-          None => ()
-          Some(Json::String(s)) =>
-            // 非有限浮点的字符串表示（IEEE 754 文本约定）优先于 Text
-            if s == "Infinity" {
-              out[field.path] = Float(1.0 / 0.0)
-            } else if s == "-Infinity" {
-              out[field.path] = Float(-1.0 / 0.0)
-            } else if s == "NaN" {
-              out[field.path] = Float(0.0 / 0.0)
-            } else {
-              out[field.path] = Text(s)
-            }
-          Some(Json::Number(d, repr~)) => {
-            // **原文优先，但不能收窄既有输入**（CB-44 配套）：解析器现在对
-            // 每个数字都带 `repr`，于是指数写法（`1e7` / `1.5E+2`）也拿到
-            // 原文。指数不是 COBOL 十进制字面量（`parse_decimal_text` 只认
-            // `-?\d+(\.\d+)?`），直接当文本会把它从"可用"变成"encode 报
-            // invalid numeric"——修复一个静默损坏，不能顺手打掉一条既有
-            // 能力。判据因此是「这段原文是不是一个能解析的十进制字面量」：
-            // 是就用它（无损，正是 `Decimal::to_string` 写出的形态），
-            // 不是就回落到旧行为（double → `format_json_number`）。
-            let text = match repr {
-              Some(r) =>
-                match parse_decimal_text(r) {
-                  Some(_) => r
-                  None => {
-                    // **只有走定点十进制编码的字段拒绝 38 位以上的字面量**
-                    // （E3；C3 把域收窄回它的本意）：
-                    //   - `Numeric` 类的 zoned / COMP-3 / COMP / COMP-5 走
-                    //     `as_decimal`，系数装不进 38 位就必须报错；
-                    //   - `Edited`（`encode_text` 展开模式串）同属定点显示，
-                    //     一并保护；
-                    //   - **字符类（X / A / N）不在域内**：它们的编码路径是
-                    //     `as_text` + `encode_text`，从不涉及 `Decimal`。
-                    //     「Decimal 装不下」这句话对 `PIC X(45)` 是假的，
-                    //     而 38 位对 45 字节的容量没有任何依据 —— 修复前
-                    //     `{"R.T":<41 位数字>}` 报错、`{"R.T":"<同一串>"}`
-                    //     通过，同一份值两个结论（C3，第十四轮评审）；
-                    //   - COMP-1 / COMP-2 的值本来就是 double，长十进制字面量
-                    //     的正确语义是 round-to-nearest（`1e+300` 这类指数
-                    //     形态也一样），保留旧回落，不把 float 输入变成错误。
-                    let is_float = match field.pic.usage {
-                      Comp1 => true
-                      Comp2 => true
-                      _ => false
-                    }
-                    let is_fixed_decimal = match field.pic.category {
-                      Numeric => !is_float
-                      Edited => true
-                      _ => false
-                    }
-                    if is_fixed_decimal {
-                      match decimal_literal_overflow_detail(r) {
-                        Some(detail) => return Err(detail)
-                        None => ()
-                      }
-                    }
-                    // **超出 38 位但落在字符/浮点字段上：原文就是值**（C3）。
-                    //
-                    // `parse_decimal_text` 唯一的失败原因若是「位数超 38」，
-                    // 那对字符类字段毫无意义 —— 而落到下面的
-                    // `format_json_number(d)` 回落会把 41 位数字**静默舍入成
-                    // 17 位有效数字**（`12345678901234568` + 空格），与
-                    // `{"R.T":"<同一串>"}` 那条路径的逐字节原文再次分叉。
-                    // 浮点字段同理：`parse_double` 读同一个 double，经过
-                    // 十进制串不会更差。
-                    let is_plain_literal = match
-                      decimal_literal_digit_count(r) {
-                      Some(_) => true
-                      None => false
-                    }
-                    if is_plain_literal && !is_fixed_decimal {
-                      r
-                    } else {
-                      match expand_exponent_decimal(r) {
-                        // **展开后的串不再做 38 位判定**：指数形态 `1e+300`
-                        // 展开成 301 位是 float 字段的合法输入（`parse_double`
-                        // 读回同一个 double）；Decimal 字段若装不下，会在
-                        // encode 侧显式报 "cannot parse"，同样不经过 Double。
-                        Some(x) => x
-                        None =>
-                          match expand_exponent_decimal(format_json_number(d)) {
-                            Some(x) => x
-                            None => format_json_number(d)
-                          }
-                      }
-                    }
-                  }
-                }
+        // **手工未展开的 OCCURS 按元素取键**（J1，2026-12-14 第十六轮评审）：
+        // 与 `encode` 的 `occurs_element_values` **同一套键** —— `PATH(i)` 逐
+        // 元素，裸路径 / 裸名只后备第一个元素。修复前这里只查 `field.path`
+        // （`R.A`），于是 `decode` 写出的 `R.A(1..3)` 一个都读不到，三个元素
+        // 静默落成空格（`C1 C2 C3` → `40 40 40`），而 `parse` 的键集合里也
+        // 没有 `R.A(1)`，同一行先被自己拒收（"check OCCURS naming"，推荐的
+        // 正是它拒收的写法）。
+        if field.occurs > 1 {
+          let mut k = 1
+          while k <= field.occurs {
+            let key = "\{field.path}(\{k})"
+            let raw = match obj.get(key) {
+              Some(v) => Some(v)
               None =>
-                match expand_exponent_decimal(format_json_number(d)) {
-                  Some(x) => x
-                  None => format_json_number(d)
+                // 第一项的后备与 `occurs_element_values` 同源：都走
+                // `field_value`（显式下标 → 裸路径 → 裸名）
+                if k == 1 {
+                  field_value(field, obj)
+                } else {
+                  None
                 }
             }
-            out[field.path] = Text(text)
+            match raw {
+              None => ()
+              Some(v) => {
+                let elem : FieldLayout = { ..field, path: key, occurs: 1, }
+                match jsonl_cell_from_json(elem, v) {
+                  Ok(cv) => out[key] = cv
+                  Err(e) => return Err(e)
+                }
+              }
+            }
+            k = k + 1
           }
-          Some(Json::Null) => out[field.path] = Null
-          Some(Json::True) => out[field.path] = Bool(true)
-          Some(Json::False) => out[field.path] = Bool(false)
-          // **已知字段收到对象/数组：报错而不是静默跳过**（NEW-5，2026-11-04 审计）。
-          //
-          // 旧实现是 `Some(_) => ()`，于是 `{"R.NAME":{"evil":1}}` 让该字段
-          // 从 map 里消失，`encode` 按「未赋值存储」写一整片 0x40 空格，
-          // exit 0、零提示 —— 手写 JSON 的嵌套错误变成整字段空白，正是
-          // 「绝不静默修正」要拒绝的形态。
-          Some(other) =>
-            return Err(
-              "field '\{field.path}': expected a string/number/null, got \{json_kind_name(other)}",
-            )
+          continue
+        }
+        match field_value(field, obj) {
+          None => ()
+          Some(v) =>
+            match jsonl_cell_from_json(field, v) {
+              Ok(cv) => out[field.path] = cv
+              Err(e) => return Err(e)
+            }
         }
       }
       // **超精度浮点旁路**（CB-21）：render_jsonl 在 HFP `COMP-2` 尾数低 3 位

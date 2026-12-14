@@ -2,11 +2,9 @@
 
 > **这是实现依据，不得更改签名。** 内部实现自由，但这些公开 API 必须存在且签名一致。
 
-> **权威接口清单以编译产物 `src/pkg.generated.mbti` 为准**（`moon info` 生成）。本文件是**叙述性参考**，随功能演进可能滞后于 mbti。已知差异（2026-12-09 复审，历史遗留，未逐一重写正文）：
+> **权威接口清单以编译产物 `src/pkg.generated.mbti` 为准**（`moon info` 生成）。本文件是**叙述性参考**，签名、变体与字段以 mbti 为准。
 >
-> - 以下类型的字段/变体已比正文多：`Usage`（+`Comp5`）、`TokenKind`（+`StringLiteral`）、`PicClause`（+`justified_right`/`blank_when_zero`）、`FieldSpec`（+`is_synced`）、`FieldLayout`（+`is_redefining`/`declares_redefines`/`is_group`/`is_synced`）、`RecordLayout`（+`float_mode`/`source_specs`）。
-> - 已导出但正文未列签名的函数（节选）：`roundtrip_check`、`parse_jsonl_row(s)`、`compile_layout_with_float_mode`、`layout_sync_warning`、`layout_sync_inert_warning`、`layout_hole_warning`、`layout_static_gaps`、`pic_type_name`、`pic_storage_len`、`parse_pic_clause`、`hfp_encode/decode_short/long`、`ebcdic_*`、`parse_copybook_conditions/renames/with_extras` 等。
-> - 已导出但正文未记录的公开类型：`ConditionName`、`RenamesEntry`、`GapCarrierReport`、`SyncSummary`。
+> 正文未展开叙述的公开类型只有 `GapCarrierReport`（第十六轮，2026-12-14 核对）：它已导出，字段 `gaps` / `carried` / `open_gaps` / `missing` 分别表示字段值写完后仍然存在的空洞、已有字节载体覆盖的区间、没有载体的区间与缺失字节数；产生者 `gap_carrier_report` 是私有函数，当前没有公开 API 返回或接收这个报告。
 >
 > 反向（正文有、代码无）为 0 —— 正文里的每个 `pub fn` 都在 mbti 中真实存在。取签名请直接看 `src/pkg.generated.mbti`。
 
@@ -52,6 +50,7 @@ pub(all) enum TokenKind {
   PicX
   PicN
   Number(Int32)
+  StringLiteral(String)  // 引号串字面量（VALUE 'Y' 里的 'Y'）
   LParen
   RParen
   Dot
@@ -85,6 +84,7 @@ pub(all) enum Usage {
   Comp3            // COMP-3 / PACKED-DECIMAL
   Comp1            // COMP-1 单精度浮点
   Comp2            // COMP-2 双精度浮点
+  Comp5            // COMP-5：与 COMP 同宽，取值上限是 native 容器满量程
 }
 
 pub(all) struct PicClause {
@@ -96,6 +96,8 @@ pub(all) struct PicClause {
   usage : Usage
   sign_separate : Bool   // SIGN IS ... SEPARATE
   sign_leading : Bool    // SIGN SEPARATE 的位置：true = LEADING
+  justified_right : Bool // JUSTIFIED RIGHT（右对齐、左补空格）
+  blank_when_zero : Bool // BLANK WHEN ZERO
   pic_text : String      // PIC 模式串原文（大写）
 }
 
@@ -111,6 +113,7 @@ pub(all) struct FieldSpec {
   children : Array[FieldSpec]
   line : Int
   group_usage : Usage?   // 组项上写的 USAGE，供子项继承
+  is_synced : Bool       // 该数据项声明了 SYNC / SYNCHRONIZED
 }
 
 pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
@@ -167,12 +170,30 @@ pub fn parse_copybook(source : StringView) -> Array[FieldSpec] raise ParseError
 > 开始，记录长度取各 01 的最大值（`REDEFINES clause`：
 > "the second level-01 entry implicitly redefines the storage allotted for the
 > first entry"）。
+>
+> **第 2 个及以后的 `01` 是真正的视图（第十六轮，2026-12-14 补齐）**：它们与
+> 第一个 `01` 共享同一个非零 `redefine_group`，整棵子树 `is_redefining = true`、
+> `01` 自身 `declares_redefines = true`。于是 decode 对解不出的视图置 `Null`
+> （不再把整条记录报成 `invalid numeric`），encode 对没有给值的视图跳过写入
+> （不再用默认值覆盖主视图）。实测 `01 R1. / 05 A PIC X(2). / 01 R2. /
+> 05 N PIC 9(2).`：`encode {"R1.A":"AB"}` → `C1 C2`（旧实现 `F0 F0`）；
+> `decode C1 C2` → `{"R1.A":"AB","R2.N":null}`。回归：
+> `src/review16_l2_implicit_redefines_test.mbt`。
+>
 > `FieldSpec.occurs_depending_on` 记录 ODO 依赖项（**0.1.18 起是唯一的完整路径**，
 > 如 `R.CNT`；parser 把目标名解析成唯一绝对路径后写回，同名无法唯一解析时在
 > 解析期报歧义）。`FieldSpec.redefines` 存**同级兄弟名**（尾段）—— `REDEFINES`
 > 的目标必须与视图同层同父，限定前缀只用于消歧，因此不写回完整路径。静态 `compile_layout`
 > 按声明上界给出最大布局，`decode` / `encode` / `render_jsonl` 会按运行时的
 > 对象字段值重新编译，实际元素数与后续字段偏移按当前 count 走。
+>
+> **ODO 计数越界消息的行号指向对象（第十六轮）**：`OCCURS DEPENDING ON` 的
+> 计数不在声明区间时，消息里的 `line` 现在是**对象声明行**，不是表项行。
+> 实测 `05 CNT PIC 9(1).`（第 2 行）+ `10 T OCCURS 0 TO 3 TIMES DEPENDING ON CNT.`
+> （第 4 行）喂 `CNT=9`：`OCCURS DEPENDING ON 'R.G.T' has runtime count 9,
+> outside the declared range 0 TO 3 (object 'R.CNT', line 2)`（旧实现写
+> `line 4`，那行只有引用、没有对象）。手建 spec 里对象不存在时退回表项行号，
+> 但措辞改成 `table item on line N`。回归：`src/review16_l4_odo_line_test.mbt`。
 >
 > **重复字段路径是编译错误**：叶子路径（`R.G1.A`）是解码结果的 map 键，
 > 两个叶子拿到同一路径时它们在数据面上不可区分（`decode` 静默丢其中一个、
@@ -225,6 +246,10 @@ pub(all) struct FieldLayout {
   pic : PicClause
   level : Int
   redefine_group : Int   // 同一 REDEFINES 组的 id，0 表示不参与
+  is_redefining : Bool   // 是重定义视图（含下属项）；不能回答「本项自己是不是视图」
+  declares_redefines : Bool // 本项自身声明了 REDEFINES（不向下继承）
+  is_group : Bool        // 组项（无真实 PIC、长度由子项求和）
+  is_synced : Bool       // 声明了 SYNC / SYNCHRONIZED
 }
 
 pub(all) struct RecordLayout {
@@ -232,9 +257,40 @@ pub(all) struct RecordLayout {
   byte_length : Int
   fields : Array[FieldLayout]     // 仅叶子字段，按偏移排序
   all_fields : Array[FieldLayout] // 含中间层
+  float_mode : FloatMode          // COMP-1 / COMP-2 的字节解释方式
+  source_specs : Array[FieldSpec] // 原始语法树；ODO 运行期重编译用
+  index : LayoutIndex             // find 的预存索引（手建布局可为空）
+}
+
+pub(all) struct LayoutIndex {
+  by_path : Map[String, Int32]          // 小写完整路径 → fields 下标
+  by_stripped : Map[String, Int32]      // 剥掉全部下标的小写路径 → 偏移最小的 fields 下标
+  by_all_path : Map[String, Int32]      // 小写完整路径 → all_fields 下标
+  fields_lower_path : Array[String]     // 与 fields 同序的小写路径/裸名
+  fields_lower_name : Array[String]
+  all_lower_path : Array[String]        // 与 all_fields 同序的小写路径/裸名
+  all_lower_name : Array[String]
+  fields_len : Int32                    // 新鲜度指纹：长度 + 首/中/末原始路径
+  fields_first : String
+  fields_mid : String
+  fields_last : String
+  all_len : Int32
+  all_first : String
+  all_last : String
 }
 
 pub fn compile_layout(specs : Array[FieldSpec]) -> RecordLayout raise ParseError
+
+/// ODO 运行期重编译：counts 的键是**小写完整路径**（如 "r.t"），值是该项
+/// 当前的元素数；缺项按声明上界。**这个入口固定 Hfp**（兼容旧签名）。
+pub fn compile_layout_with_counts(specs : Array[FieldSpec], counts : Map[String, Int32]) -> RecordLayout raise ParseError
+
+/// 同上，但浮点表示由调用方指定。decode / encode / render_jsonl 内部按对象值
+/// 重编译时走这一条，必须沿用 layout.float_mode（第十六轮修复，见 §4）。
+pub fn compile_layout_with_counts_mode(specs : Array[FieldSpec], counts : Map[String, Int32], float_mode : FloatMode) -> RecordLayout raise ParseError
+
+/// 不按 ODO 计数重编译，只指定浮点表示（静态布局仍按声明上界展开）。
+pub fn compile_layout_with_float_mode(specs : Array[FieldSpec], float_mode : FloatMode) -> RecordLayout raise ParseError
 
 /// 按名字查字段（大小写不敏感，支持点分路径）。查询域是**四步规则**（0.1.18）：
 ///   1. 精确命中 `fields`（展开后的叶子，含下标）→ 返回它；
@@ -261,7 +317,30 @@ pub fn layout_sync_warning_for(summary : SyncSummary) -> String
 
 /// 兼容入口，语义不变：参数是被对齐的项数
 pub fn layout_sync_warning(count : Int32) -> String
+
+/// 组项声明了 SYNC 但组内无基本项受影响时的 WARNING；**paths 为空返回 ""**
+pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 ```
+
+> **`layout_sync_inert_warning([])` 返回空串（第十六轮）**：与同源的
+> `layout_sync_warning_for` / `layout_sync_warning(0)` 同口径。旧实现对空数组也拼
+> 出一句 `WARNING: 0 group item(s) … : .`（CLI 只在 `inert_groups` 非空时调用，
+> 所以命令行没露出来，但它是 `pub fn`）。非空数组的文案不变；实测空数组返回
+> `""`、`["R.G"]` 返回非空 WARNING。
+
+> **`FieldLayout.is_group` 与组项的 `pic`（第十六轮补）**：组项没有真实 PIC，
+> 布局层为统一处理给 `FieldLayout.pic` 合成一个 **`X(n) DISPLAY`**
+> （`category = Alphanumeric`；`n` = 组长度，`pic_type_name` 印 `X(n) DISPLAY`）。
+> 它只服务渲染与「所有条目都有 pic」的处理，**判「是不是组」必须看 `is_group`**；
+> `pic.category` 分不出「组」与同宽的字符基本项。实测 `05 G.` + `10 A PIC X(1).`
+> 上 `find("R.G").is_group == true`、`pic_type_name == "X(1) DISPLAY"`。
+
+> **手建 `RecordLayout` 时 `index` 可留空/可用 `compile_layout` 产物的 `index`**：
+> `find` 先用 `LayoutIndex` 的「长度 + 首/中/末路径」指纹判断索引是否仍然对应当前
+> `fields` / `all_fields`；对不上（例如 `{ ..compiled, fields: [...] }` 替换过数组）
+> 就退回逐字段线性扫描，语义与四步规则逐字相同。因此手建布局不必自己拼索引，
+> 直接留 `index: LayoutIndex::{ by_path: Map([]), ... }` 也能正确查询；能沿用
+> 编译产物的 `index` 时查询走查表路径。
 
 > **`find` 此前两处不对称**（0.1.18 修）：旧实现只扫 `all_fields`，于是组级
 > `OCCURS 3` 上 `find("R.T.A(1)")` 返回 `None` 而 `find("R.T.A")` 有值，叶级
@@ -270,6 +349,29 @@ pub fn layout_sync_warning(count : Int32) -> String
 > 实测（`05 T OCCURS 3 TIMES. 10 A PIC X(1).`）：`R.T.A(1)` / `R.T.A` 都命中
 > `R.T.A(1)` 这一条，`R.T` 命中组项本身（`is_group == true`）。回归：
 > `src/review15_o4_find_domain_test.mbt`。
+>
+> **第十六轮（2026-12-14）只换数据结构，判据一个字不动**：第 1/2/3 步从
+> 「逐字段 `to_lower()` / `strip_all_subscripts` / 再扫一遍」改成查编译期建好的
+> `LayoutIndex`；第 4 步仍扫描，但读预存的小写串。手建布局替换数组导致索引过期时
+> 回退到原实现。回归：`src/review16_l5_find_index_test.mbt`。
+
+> **手建 `PicClause` 的宽度必须自洽（第十六轮，2026-12-14）**：`PicClause` 是
+> `pub(all)`，手建是项目承认的用法。`pic_byte_length` 只读 `storage_digits`，
+> 所以 `digits` / `scale` / `storage_digits` 必须描述同一个 PIC；不自洽时
+> `compile_layout` 报 `InvalidLayout` 并点名期望的 `storage_digits`：
+>
+> | 形态 | 判据 |
+> |---|---|
+> | 普通数值（`9(n)` / `9(n)V9(m)`） | `storage_digits == digits + scale` |
+> | 尾随 `P`（`scale < 0`） | `storage_digits >= digits`（多出的是 `V` 之后的小数位） |
+> | 前导 `P`（`digits == 0 && scale > 0`） | `1 <= storage_digits <= scale` |
+> | `COMP-1` / `COMP-2` | `digits` / `storage_digits` 是全 0 哨兵，跳过判据 |
+>
+> 例：`{category: Numeric, digits: 5, scale: 0, storage_digits: 0}` 旧实现接受成
+> 0 字节（COMP-3 算 1 字节），现在被拒，消息给出 `digits 5`、`scale 0`、
+> `storage_digits 0`、`expected 5`。`Alphanumeric` / `Alphabetic` / `Edited` /
+> `National` 的负宽度走同一条 `checked_pic_width`（旧实现给 `-1` 字节）。
+> 回归：`src/review16_l3_manual_pic_width_test.mbt`。
 
 字节数计算规则（**必须精确，这是全项目最容易错的地方**）：
 
@@ -456,6 +558,9 @@ pub(all) enum DecodeError {
   InvalidBypass(detail : String)           // 追加（CB-A2）：旁路键字节数与空洞几何不符
   TextNotEncodable(offset : Int, detail : String)  // 追加（C5）：文本值无法写成合法 EBCDIC 文本
                                            //   （cp037 表外字符 / 宽度越界 / 非可打印码点；0.1.13 起宽度越界也在这一类）
+  InvalidRecordLength(record_length : Int32, layout_length : Int32)
+                                           // 追加（第十六轮）：decode_records 收到 record_length <= 0
+                                           //   （参数非法，不是「记录太短」）
   VariableRecordLength(row : Int32, first : Int32, this_length : Int32)
                                            // 追加（0.1.9）：批量 encode 的各行 ODO 长度不一致
   InvalidJson(detail : String)             // 追加（0.1.10）：JSONL 行解析失败（见第 6 节）
@@ -468,12 +573,20 @@ pub impl Show for DecodeError
 pub fn decode_record(layout : RecordLayout, record : BytesView) -> Result[Map[String, CellValue], DecodeError]
 
 /// 解码为有序数组（顺序同 layout.fields）。语义与 decode_record **相同**（0.1.18）：
-/// 主视图失败 → 整条报错；REDEFINES 视图失败 → 该列置 Null（不是把整条记录
-/// 报成 invalid EBCDIC byte）。严格语义只在 decode_record_strict。
+/// 主视图失败 → 整条报错；REDEFINES / 隐式重定义视图失败 → 该列置 Null（不是把
+/// 整条记录报成 invalid EBCDIC byte）。**列数恒等于静态 `layout.fields` 的列数**
+/// （第十六轮）：ODO 收缩时运行期不存在的元素也占一列、值为 `Null`，不会把后面的
+/// 列整体前移。严格语义只在 decode_record_strict。
 pub fn decode_record_ordered(layout : RecordLayout, record : BytesView) -> Result[Array[CellValue], DecodeError]
 
 /// 批量解码
-pub fn decode_records(layout : RecordLayout, data : BytesView, record_length : Int) -> Result[Array[Map[String, CellValue]], DecodeError]
+///
+/// `whole_record_bytes` 默认 **false**（第十六轮）：批量入口只为每行挂**空洞
+/// 字节**的载体（`__tail_hex` / `__filler_hex` + `__tail_gap` / `__filler_gap`），
+/// 不再给每行复制整条 `__record_bytes`。传 `true` 回到旧行为。单条入口
+/// （`decode_record` / `decode_record_strict` / `roundtrip_check`）仍挂整条
+/// `__record_bytes`。
+pub fn decode_records(layout : RecordLayout, data : BytesView, record_length : Int, whole_record_bytes? : Bool) -> Result[Array[Map[String, CellValue]], DecodeError]
 
 /// 严格版 decode_record：任何视图（含 REDEFINES 重定义视图）
 /// 解码失败都报错；供单元测试使用。
@@ -488,19 +601,40 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
   走严格字节校验，于是同一份数据 `decode_record` 报 `Ok`、`decode_record_ordered`
   报 `invalid EBCDIC byte 0x01 at offset 0` —— 连项目自己的 `examples/redefines.cpy`
   都解不动（`RAW-BYTE` 视图撞上 packed 数字节）。严格语义只留在 `decode_record_strict`。
-  列数不变（仍是 `layout.fields` 的列），表格不会因某列是 `Null` 而错位。回归：
-  `src/review15_d2_ordered_redefines_test.mbt`。
+  **列数恒等于静态 `layout.fields`（第十六轮补）**：ODO 收缩时运行期不存在的
+  元素显式置 `Null`，后面的 `TAIL` 不会前移。实测 `CNT PIC 9(1)` +
+  `T OCCURS 0 TO 3 TIMES DEPENDING ON CNT` + `TAIL PIC X(1)`：`CNT=1`、记录
+  `F1 C1 E3` → 5 列 `[1, "A", Null, Null, "T"]`（旧实现 3 列 `[1,"A","T"]`，
+  按下标 zip 时 `TAIL` 被读成 `R.T.X(2)`）。回归：
+  `src/review15_d2_ordered_redefines_test.mbt`、`src/review16_d2_ordered_odo_columns_test.mbt`。
 - zoned decimal：每个字节低 4 位是数字；**最后一个字节的高 4 位是符号**
   （`0xA`/`0xC`/`0xE`/`0xF` 正、`0xB`/`0xD` 负；无符号字段（`PIC 9`）只接受
   A/C/E/F，读到 B/D 报 `unsigned zoned decimal has negative sign`，偏移指向那个
   字节）。
 - packed decimal（COMP-3）：每字节两半字节；最后一字节低 4 位是符号。
-- 批量解码的残缺数据要区分两种情形（`decode_records`）：
-  - 数据连一条记录都装不满（`total < record_length`）→ `RecordTooShort(record_length, total)`
-  - 有完整记录但长度不是整数倍（尾部残留）→ `RecordRemainder(total, record_length, trailing)`，
+- 批量解码的残缺数据要区分四种情形（`decode_records`）：
+  - `record_length <= 0` → `InvalidRecordLength(record_length, layout.byte_length)`。
+    这是**参数非法**，不是数据坏：旧实现借用 `RecordTooShort`，把 `--record-length 0`
+    说成 `expected N bytes, got 0`，让调用方去查数据文件。文案是
+    `invalid record length 0: the record length must be a positive number of bytes, and this layout needs 4 byte(s) per record`。
+  - 非 ODO 布局上 `record_length < layout.byte_length` → `RecordTooShort(layout.byte_length, record_length)`
+    （既有判据；提示的是「每条记录至少要布局长度」）。
+  - 空缓冲（`total == 0`，且已通过上面两条）→ `RecordTooShort(record_length, 0)`。
+    旧实现因 `0 % n == 0` 返回 `Ok([])`，与单条入口 `decode_record(l, b"")` →
+    `Err` 相反、也与 CLI 的「空数据文件 exit 1」相反（第十六轮修复）。
+  - 数据连一条记录都装不满（`total < record_length`）→ `RecordTooShort(record_length, total)`；
+    有完整记录但长度不是整数倍（尾部残留）→ `RecordRemainder(total, record_length, trailing)`，
     消息形如 `data length 5 is not a multiple of record length 4: 1 complete record(s) plus 1 trailing byte(s)`。
-    这两种情形含义不同，**不能**都用 `RecordTooShort`（否则一条 4 字节记录会被说成只有 1 字节）。
     `RecordRemainder` 是对本契约的追加（与 `TokenKind::StringLiteral` 同类），不属于签名变更。
+    这些情形含义不同，**不能**都用 `RecordTooShort`（否则一条 4 字节记录会被说成只有 1 字节）。
+- **批量入口的空洞载体默认是「只挂空洞字节」（第十六轮）**：`decode_records` 默认
+  `whole_record_bytes=false`，每行带 `__tail_hex` / `__filler_hex` 与配套
+  `__tail_gap` / `__filler_gap`（布局无静态空洞时一个都不挂），不再复制整条
+  `__record_bytes`。两套载体对 `render_jsonl` 与 `encode_record` 等价；需要旧形态
+  （例如调用方直接读 `__record_bytes`）时传 `whole_record_bytes=true`。实测
+  40004 B 记录 × 5000 行：`decode` 全链路峰值 1360.8 MB → 1159.8 MB（−201 MB =
+  5000 × 40004 B），输出 JSONL 的 SHA256 相同。回归：
+  `src/review16_d7_gap_carrier_test.mbt`。
 - 公开手工布局只有一份边界判据：`decode_record` / `decode_record_strict` /
   `decode_record_ordered` / `encode_record` / `roundtrip_check` 都会先校验
   `RecordLayout` 的跨度不变量（`total_length == byte_length * occurs`、非负
@@ -527,8 +661,24 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
   同一个 `1.5` 在 HFP 下是 `41 18 00 00`、在 IEEE 下是 `3F C0 00 00`。
   解码为 `CellValue::Float`。用 `compile_layout_with_float_mode` 或 CLI `--float-mode`
   指定；默认 `Hfp`（有测试锁定），不允许"猜"。
+  **含 ODO 的布局在运行期重编译时也保留这个模式**（第十六轮，2026-12-14）：
+  `decode` / `encode` / `render_jsonl` 按对象值重编译布局时走
+  `compile_layout_with_counts_mode(specs, counts, layout.float_mode)`；旧实现调用
+  固定 Hfp 的 `compile_layout_with_counts`，于是含 ODO 的 copybook 上
+  `--float-mode ieee` 完全失效（写出 `41 18 00 00`、decode 读回 `0.046875`、
+  `verify` 因两侧同错还报 byte-identical）。实测同一 copybook
+  `05 N PIC 9(1). / 05 T OCCURS 0 TO 3 DEPENDING ON N. / 10 F1 COMP-1.` +
+  `{"R.N":1,"R.T.F1(1)":1.5}`：`--float-mode ieee` → `F1 3F C0 00 00`，
+  默认 → `F1 41 18 00 00`。**兼容入口 `compile_layout_with_counts` 仍固定 Hfp**。
+  回归：`src/review16_l1_odo_float_mode_test.mbt`。
+- `hfp_decode_short` / `hfp_decode_long`：输入短于容器宽度（`<4` / `<8` 字节）时
+  返回 `+0.0`，**不再越界读/ trap**（第十六轮）。需要区分「真零」与「输入不全」
+  的调用方先查 `bytes.length()`。签名：
+  `pub fn hfp_decode_short(BytesView) -> Double` / `hfp_decode_long(BytesView) -> Double`；
+  对应的 `hfp_encode_short/long` 仍返回 `Result[Array[Int32], DecodeError]`。
+  回归：`src/review16_h1_hfp_short_input_test.mbt`。
 - X/A 文本字段：EBCDIC 解码后 `trim_end` 空格（0x40）。
-- NATIONAL：UTF-16BE；`PIC N(n)` 容纳 n 个 UTF-16 码元（**不是 n 个字符**），补充平面字符占两个码元。尾部 U+0020 是填充，编码不足部分写 `00 20`。非法代理项报带绝对字节偏移的 `InvalidNational`，不替换字符。
+- NATIONAL：UTF-16BE；`PIC N(n)` 容纳 n 个 UTF-16 码元（**不是 n 个字符**），补充平面字符占两个码元。尾部 U+0020 是填充，编码不足部分写 `00 20`。非法代理项报带绝对字节偏移的 `InvalidNational`，不替换字符。**encode 侧同类别同文案**（第十六轮）：`encode_record` 对孤立/错序代理项报 `invalid national text at offset N: … UTF-16BE … surrogate`，不再落进 `InvalidNumeric`；偏移按码元位置 × 2 给出（第二个码元 → offset 2）。回归：`src/review16_h2_national_surrogate_test.mbt`。
   容量按码元数校验：`PIC N(1)` 只有 1 码元容量，存 emoji（U+1F600，代理对 `D8 3D DE 00`）会报 `InvalidNational`（`text exceeds NATIONAL code-unit capacity`）；要存 emoji 必须声明 `PIC N(2)`。锁定测试见 `src/national_capacity_test.mbt`。
   （`InvalidNational` 是 0.1.12 追加的独立类别：NATIONAL 的错都是「码元结构/容量」错，与数值半字节无关，旧实现复用 `InvalidNumeric` 会把排查方向指错。）
 - P 缩放位（`PIC PP9(3)` / `PIC 9(3)PP`）不占存储：存储宽度按
@@ -541,22 +691,37 @@ pub fn decode_record_strict(layout : RecordLayout, record : BytesView) -> Result
 ```moonbit
 pub fn encode_record(layout : RecordLayout, values : Map[String, CellValue]) -> Result[Bytes, DecodeError]
 pub fn encode_records(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> Result[Bytes, DecodeError]
+
+/// 往返自检：返回第一个不同字节的偏移（None = 逐字节相同）
+pub fn roundtrip_check(layout : RecordLayout, record : BytesView) -> Result[Int32?, DecodeError]
 ```
 
 要求：`decode → encode` 必须逐字节还原（写往返测试，随机数据 500 条）。
 
-`roundtrip_check(layout, record)` **只比较布局覆盖的前 `layout.byte_length` 字节**
-（C13，2026-11-17 审计）：`decode_record` 接受长于布局的输入（真实文件的
-RDW/BDW 头与自定义尾部填充，见第 7 节 `--record-length`），所以「超出布局长度的
-尾部字节不参与往返比较」——调用方若要连它们一起校验，需先自行切片。此前
-`roundtrip_check` 逐字节比到 `record.length()`，然后因「重编码只有布局长」返回
-`Some(byte_length)`，被读成「第一个不同字节在 N」；`cmd_verify` 自己切片绕开了，
-库级调用方没有。
+`roundtrip_check(layout, record)` **只比较布局实际覆盖的前 N 字节**
+（C13，2026-11-17 审计；第十六轮把 N 改成实际布局长度）：`decode_record`
+接受长于布局的输入（真实文件的 RDW/BDW 头与自定义尾部填充，见第 7 节
+`--record-length`），所以「超出布局长度的尾部字节不参与往返比较」——调用方
+若要连它们一起校验，需先自行切片。此前 `roundtrip_check` 逐字节比到
+`record.length()`，然后因「重编码只有布局长」返回 `Some(byte_length)`，被读成
+「第一个不同字节在 N」；`cmd_verify` 自己切片绕开了，库级调用方没有。
+
+**ODO 记录的 N 是运行期实际布局长度，不是静态上界（第十六轮）**：`roundtrip_check`
+现在用 `RecordLayout::record_length_for_data` 求 cover（与 encode 写出的字节数、
+与 CLI `verify` 同源）。实测 `CNT PIC 9(1)` + `T OCCURS 1 TO 4 TIMES DEPENDING ON CNT`
++ `Z PIC 9(4)`（静态 9 字节、`CNT=1` 时实际 6 字节）喂一条 9 字节记录：返回
+`Ok(None)`；旧实现返回 `Ok(Some(9))` —— 一个记录里根本不存在的越界偏移。
+回归：`src/review16_h3_odo_roundtrip_test.mbt`。
 
 `compile_layout` 将所有叶子 OCCURS 展开为带下标路径、`occurs == 1` 的字段。
 记录编解码 API 同时保留对手工构造的 `FieldLayout.occurs > 1` 的兼容支持：
 解码生成 `PATH(1)`、`PATH(2)` 等键，编码按相同键逐元素读取。
 编码缺失的元素使用默认零/空格；未给第一项下标键时，裸路径和裸名仅作为第一项的后备值，显式下标键优先。
+**JSONL 入口也接受这些逐元素键（第十六轮）**：`parse_jsonl_row(s)` 认
+`R.A(1)` / `R.A(2)` / `R.A(3)`（旧实现报 `unknown field key 'R.A(1)'`，而它
+「建议」的写法正是它自己拒收的），仍认裸路径 `R.A` / 裸名 `A`（只写第一项）；
+超出 `occurs` 的下标（`R.A(4)`）照旧报未知键。回归：
+`src/review16_j1_occurs_jsonl_test.mbt`。
 
 ## 6. 输出格式 `src/output.mbt`
 
@@ -575,6 +740,8 @@ pub fn render_jsonl(layout : RecordLayout, rows : Array[Map[String, CellValue]])
 /// **非 BMP 字符按 2 列**（0.1.17）：`PIC N(2)` 里的 U+1F680 占 2 个 UTF-16 码元、
 /// 也占 2 列，于是表格逐行终端列数相等（旧实现按「一个码元一列」算，emoji 那一
 /// 行比表头少一列）。回归：`src/review14_table_width_wbtest.mbt`。
+/// **`Null` 印成 `<null>`**（第十六轮）：空串仍印空白，两者在 encode 侧结论相反
+/// （null = 写默认零/空格，空串在数值字段上是「没有值」→ 数据错误）。
 pub fn render_table(layout : RecordLayout, rows : Array[Map[String, CellValue]]) -> String
 
 /// 布局报告：字段名 / 偏移 / 长度 / 类型
@@ -608,6 +775,30 @@ A   -0
 ```
 
 回归：`src/review15_d3_neg_zero_display_test.mbt`。
+
+**表格的 `<null>` 与空串必须分得开（第十六轮，2026-12-14）**：`Null` 与
+`Text("")` 在 `to_display` 上都是空串，但同一格在 encode 上结论相反 ——
+数值字段的 `null`/缺键写默认零（exit 0），`""` 是「本行没给值」→ 数据错误
+（exit 1）。所以 `render_table` 只对 `Null` 印 `<null>`；`CellValue::to_display(Null)`
+仍是空串（JSONL 的 `null` 与 `Show` 依赖它）。实测表格两行：
+
+```text
+R.N
+----------
+<null>
+（空）
+```
+
+回归：`src/review16_d4_null_vs_empty_table_test.mbt`。
+
+**COMP-1 / COMP-2 的 `Text` 单元格在表格与 JSONL 同形（第十六轮）**：
+`parse_jsonl_row` 把 JSON number 存成原文 `Text`；旧实现表格直接印原串
+（指数被展开成 `0.00000000000000020848244276918748`），JSONL 印
+`2.0848244276918748e-16` —— 同一份数据两次导出列宽从 22 撑到 34。现在
+`cell_text(pic, v)` 对 COMP-1/COMP-2 上的 `Text` 先 `parse_double` 再
+`format_json_number`（解析失败退回原串），表格与 JSONL 同形；`PIC X` 上的
+`"007"` 仍原样输出。实测 `05 A COMP-1.`、记录 `33 F0 5D 28`：JSONL 与表格
+都印 `2.0848244276918748e-16`。回归：`src/review16_d3_comp_text_cell_test.mbt`。
 
 `render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计；0.1.16 与数据面
 同源）：`digits` / `storage_digits` 非负，且 `Numeric` 的 `|scale|` 不超过
@@ -650,9 +841,10 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
 | 旁路键幂等 | 行里已带 `__filler_hex` / `__filler_gap` / `__tail_hex` / `__tail_gap` / `__nibbles` / `__float_hex` 时，再渲染**继续写出**（`render(decode(x))` 与 `render(parse(render(decode(x))))` 逐字节相同，且第二次的输出仍能 `encode_record` 回原记录） | `layout_filler_gap_bytes` 只从 `__record_bytes` 派生字节，而 `parse_jsonl_row` 只还原 `__*_hex`，于是旁路键整块消失；再喂 `encode` 会被 CB-20-3 直接拒绝 |
 | 数值类型稳定 | 数值类字段（zoned / COMP / COMP-3 / COMP-5 与 COMP-1/2）经一次 `parse` 再 `render` 仍是 JSON **number**（`{"R.N":123,"R.C":10}`）；字符类与编辑型仍是字符串 | `parse_jsonl_row` 把 `Json::Number` 一律存成 `Text`，`render_jsonl` 按单元格类型决定 JSON 类型，于是无符号 zoned / COMP / COMP-5 变成 `"123"` |
 | ODO 重编译失败 | 不编造 `null` 键：布局重编译失败时按记录里**实际存在**的元素渲染（`ARR` 只有 1 个元素就只出 `R.ARR.V(1)`） | 用静态上界布局渲染，写出记录里不存在的 `ARR(2)` / `ARR(3)`（值为 `null`），这一行再喂 `encode` 报 `OCCURS DEPENDING ON object '…' is missing from the row` |
+| ODO 富余元素键 | 静态有、运行期不存在的元素键**按原值写出**，把判决留给 `encode` 已有的 surplus 报错（与 `render_table` 仍印该列、`encode_record` 报错一致） | `render_jsonl` 静默删掉富余键：`{"R.CNT":"0","R.T.X(1)":"Q","R.TAIL":"T"}` 渲染成 `{"R.CNT":0,"R.TAIL":"T"}`，把一条会被 `encode` 拒收的行洗成能接受的行 |
 
 回归：`src/review15_o1_jsonl_reexport_test.mbt`、`src/review15_o2_number_reexport_test.mbt`、
-`src/review15_o3_odo_reexport_test.mbt`。
+`src/review15_o3_odo_reexport_test.mbt`、`src/review16_d5_odo_surplus_render_test.mbt`。
 
 ### 6.2 保留键（`__` 前缀）与解析错误面
 
@@ -670,6 +862,19 @@ pub fn parse_jsonl_rows(layout : RecordLayout, lines : Array[String]) -> Array[R
 `invalid JSONL row: <detail>`。这样调用方能按类别匹配（`InvalidJson` vs
 解码/编码错误），不必和字符串比 `<`；CLI 的 `encode: line N:` 前缀仍在，
 两者拼起来就是 `encode: line 3: invalid JSONL row: __nibbles must be an object …`。
+
+**坏 JSON 的底层行列位置会带出来（第十六轮）**：旧实现对 `@json.parse` 的任何
+失败都返回同一句 `invalid JSON`，三种完全不同的坏法逐字相同；现在 detail 是
+`invalid JSON: <底层 ParseError>`，例如：
+
+```text
+$ copybook encode --copybook r.cpy --json bad.jsonl --out out.dat   # {"R.A":"AB" "N":1}
+encode: line 1: invalid JSONL row: invalid JSON: Invalid character '"' at line 1, column 12
+exit 1
+```
+
+合法行与「顶层不是对象」等既有裁决不变（`must be an object` 优先，不被语法错误
+顶掉）。回归：`src/review16_j2_invalid_json_position_test.mbt`。
 
 | 键 | 含义 | 何时写出 |
 |---|---|---|
@@ -697,15 +902,24 @@ exit 1
 ```
 
 - **嵌套对象同样拒**（`{"R.B":1,"X":{"__a":1,"__a":2}}` → 报 `'__a'` 的两个字符位置）。
-- **键按原文比较，不做转义归一化**：`{"R.\u0042":1,"R.B":2}` 不算重复（两个键的原文
-  不同），照常编码。
+- **键按解码后的名字比较**：`{"R.\u0042":1,"R.B":2}` 是同一个键，被判重复
+  （旧文档写成「按原文比较、不算重复」，与实际行为相反）。转义拼写同样进入
+  判重，消息印解码后的名字。
 - **数组里两个对象各写同一键不算重复**：`{"R.B":1,"ARR":[{"k":1},{"k":1}]}` 不会被
   这条判据拦下（它随后按未知字段键报错），重复检测只在同一个 JSON 对象内生效。
 - 跨行同名键当然不算重复：每行是独立的 JSON 对象。
 
+**判重实现改成 `@json.parse(reject_duplicate_keys=true)`（第十六轮）**：旧实现
+在每次 `parse_jsonl_row` 入口对整行做一遍扫描（所有键 `to_owned()` 再逐个插
+`Map`），无重复键的正常行也要付「键数 × 一次分配 + 一次 Map 写」，5000 行 × 20
+字段端到端 +29.9%。现在让解析器在本来就要建对象 map 的那一趟里顺手判重，只有
+它真的报 `DuplicateKey` 才回头跑带两处位置与解码后键名的诊断扫描。行为不变：
+重复键仍拒绝、消息仍带两处位置、转义拼写仍判重、顶层不是对象时不被判重抢先。
+回归：`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）、
+`src/review16_j3_dup_key_prescreen_test.mbt`（6 条）。
+
 理由与「缺键 = 数据缺失」同族：`core/json` 取后者，于是 `{"R.B":1,"R.B":2}` 会
-静默编码成 2，而写这一行的人以为自己表达了 `1` 和 `2` 两件事。回归：
-`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）。
+静默编码成 2，而写这一行的人以为自己表达了 `1` 和 `2` 两件事。
 
 **兼容性（B1，2026-11-12）**：`__tail_gap` / `__filler_gap` 是输出格式的
 扩展。旧 JSONL 没有这两个键时，`encode_record` 的行为与扩展前**逐字一致**
@@ -806,6 +1020,26 @@ encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP 
 旧实现 `exit 0` 并写出 `00 00 00 00`：一个非零的数被静默换成 0，往返两条路径
 都不会报警（`verify` 比较的是「decode → encode」两侧，而这一行根本没进过 decode）。
 回归：`src/review14_c1_float_literal_collapse_test.mbt`。
+
+**超范围指数也不再静默变 0（第十六轮，2026-12-14；两处）**：`{"R.A":1e-4096}`
+（`PIC 9(3)V99`）旧实现 `exit 0` 写 `F0 F0 F0 F0 F0`，现在报
+`cannot parse '1e-4096' as a decimal number`；`{"R.F1":1e-4096}`（COMP-1 +
+`--float-mode ieee`）旧实现写 0，现在报
+`value is smaller than the smallest IEEE binary32 magnitude (2^-149): the literal is nonzero but rounds to zero before IEEE encoding`。
+
+```text
+$ copybook encode --copybook r.cpy --json exp_dec.jsonl --out out.dat       # {"R.A":1e-4096}
+encode: line 1: record 0: invalid numeric at offset 0: cannot parse '1e-4096' as a decimal number   # exit 1
+$ copybook encode --copybook r.cpy --json exp_float.jsonl --out out.dat --float-mode ieee
+encode: line 1: record 0: invalid numeric at offset 5: value is smaller than the smallest IEEE binary32 magnitude (2^-149): the literal is nonzero but rounds to zero before IEEE encoding   # exit 1
+```
+
+**字符字段（`PIC X`）不经过 Decimal**：`{"R.C":1e-4096}` 保留原文
+`1e-4096`（旧实现落成 `0`），`encoded 1 record(s), 19 bytes`、`exit 0`，
+decode 回来仍是 `{"R.C":"1e-4096"}`。与 C1 的 HFP 文案同族：非零字面量不得在
+编码前被静默换成 0。本条由 CLI 实测锁定（命令见上）；邻近判据的回归：
+`src/review10_exponent_decimal_wbtest.mbt`、
+`src/review14_c1_float_literal_collapse_test.mbt`。
 
 **>38 位数字字面量的拒收只作用于定点字段（C3，0.1.17）**：字符类（`PIC X(45)` /
 `PIC N(n)`）与编辑型走纯文本路径、不经过 `Decimal`，所以 41 位 JSON 数字照原样
@@ -975,14 +1209,26 @@ decode  : {"R.M":"ABCD","R.V2":"ABCDEF","R.V3":null,
 
 **wasm-gc 后端没有独立 stderr**（2026-12-10 评审实测）：`wasm-gc` 上
 `eprintln` 与 stdout 合流，`js` / `wasm` 各自独立。因此在这个后端上，Advisory
-（空洞告警、SYNC 提示、`--record-length` 超长提示）的落点由
-**`has_stderr || !machine_output`** 决定（0.1.17 订正措辞：不是「一律丢弃」）：
+（空洞告警、SYNC 提示）的落点由 **`has_stderr || !machine_output`** 决定
+（0.1.17 订正措辞：不是「一律丢弃」）。`--record-length` 超长**不再归入可压的
+Advisory**（第十六轮）：它丢掉的字节没有承载键，提示被压掉就等于静默改数据：
 
 | 诊断类别 | wasm / js | wasm-gc |
 |---|---|---|
-| Advisory，且 stdout 是**机读正文**（只有 `decode --format jsonl` 是） | stderr | **被丢弃**（宁可少一行提示，也不把正文变成非 JSON） |
+| `decode --format jsonl --record-length N`，且 N 大于实际布局、确有字节被丢 | stderr warning，`exit 0` | **直接拒绝输出**：`Fatal`（`exit 2`），不写任何 JSONL 行；消息说明尾部几字节会被静默丢弃、本后端没有 stderr |
+| Advisory，且 stdout 是**机读正文**（空洞告警 / SYNC 提示；只有 `decode --format jsonl` 是） | stderr | **被丢弃**（宁可少一行提示，也不把正文变成非 JSON） |
 | Advisory，其余命令（`layout` 报告 / `verify` / `encode` / `decode --format table`） | stderr | **落进 stdout**（正文本来就是给人看的报告，丢提示只是少信息） |
 | Fatal（`decode: ...` 等错误与 `verify` / `encode` 的结论行） | stderr | **落进 stdout**，且**不受那条闸管辖**（`Fatal` 恒发：丢掉它等于把失败伪装成什么都没发生） |
+
+错误文案（实测，wasm-gc）：
+
+```text
+decode: --record-length 8 exceeds the layout length (the trailing 3 byte(s) of each record are outside the copybook and would be silently dropped, and this backend has no stderr for the advisory while writing machine-readable JSONL); refusing to write output (use --record-length equal to the actual record length, or --format table)
+# exit 2
+```
+
+没有字节会被丢时（N == 实际布局长度）照常输出，`exit 0`。回归：
+`cmd/copybook/review16_b1_record_length_gate_wbtest.mbt`。
 
 `machine_output` 的判据是「这条命令行真的会往 stdout 写 jsonl」，不是「出现了
 `--json`」（`--json` 是 encode 的**输入**）也不是「出现了 `--format`」（`csv` 不被
@@ -1128,6 +1374,22 @@ this_length)`、CLI exit 1、**不写输出文件**。此前它照拼不误：�
 
 空数据文件对 decode / verify 都 exit 1（"data file ... is empty"），
 不是「成功处理了 0 条记录」。
+
+**encode 第二阶段的错误带行号与记录号（第十六轮，2026-12-14）**：解析阶段
+（`parse_jsonl_row`）的错误本来是 `encode: line N: …`，但编码阶段只拿到批量
+入口的一个 `Err`，于是旧文案是 `encode: invalid numeric at offset 0: value 9999
+has 4 digits, field holds 3` —— 一万行里找不到哪行。现在逐行 encode 时补上
+`line {源行号}: record {0 起下标}`：
+
+```text
+$ copybook encode --copybook r.cpy --json rows.jsonl --out out.dat
+# rows.jsonl 第 2 行 {"R.A":9999}
+encode: line 2: record 1: invalid numeric at offset 0: value 9999 has 4 digits, field holds 3
+# exit 1
+```
+
+回归：CLI 实测（命令与输出见上）；行号前缀与 `parse_jsonl_row` 的
+`encode: line N:` 同源，N 是源文件行号（空行也占位），`record` 是 0 起下标。
 
 **文件级错误不再被记录级错误替换（0.1.18）**：`--record-length 5` 而数据是
 18 字节时，`decode` 与 `verify` 现在报同一句话：

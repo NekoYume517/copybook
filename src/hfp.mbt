@@ -93,7 +93,20 @@ fn scale_pow2(v : Double, k : Int32) -> Double {
 ///
 /// 时间 / 空间都是常数；不使用 `pow`，结果对可表示的值**精确**
 /// （24 位尾数 < double 的 53 位，`frac.to_double()` 无损）。
+///
+/// **短于容器宽度（`bytes.length() < 4`）按 `0.0` 处理**（第十六轮评审 H1）：
+/// 本函数签名是 `-> Double`，没有错误通道，而旧实现对短输入直接下标越界
+/// —— wasm 上是一个 `RuntimeError` trap，把调用进程杀掉，同包其它读字节的
+/// 公开入口（`decode_record` / `decode_field` / `hfp_raw_*`）对短输入一律
+/// 返 `Err`，只有这里和 `hfp_decode_long` 是第六态。HFP 的「零」定义为
+/// 尾数为 0，缺字节没有任何尾数可读，`0.0` 是最保守的可解释值。
+/// **需要区分「真零」与「输入不全」的调用方请先自己查 `bytes.length()`**，
+/// 库内所有调用点都已经先做过长度判定（`decode_float_bytes` 的
+/// `hfp_raw_*` 路径、`parse_jsonl_row` 的 `__float_hex` 字节数校验）。
 pub fn hfp_decode_short(bytes : BytesView) -> Double {
+  if bytes.length() < 4 {
+    return 0.0
+  }
   let b0 = bytes[0].to_int()
   let b1 = bytes[1].to_int()
   let b2 = bytes[2].to_int()
@@ -120,7 +133,14 @@ pub fn hfp_decode_short(bytes : BytesView) -> Double {
 /// 尾数 56 位 > double 的 53 位，所以当原始尾数低 3 位非零时，
 /// 转成 double 会**丢 3 位**（按最近偶数舍入）。这是 double 的表达能力
 /// 所限，不是实现缺陷 —— FIDELITY.md 明确列出该边界。
+///
+/// **短于容器宽度（`bytes.length() < 8`）按 `0.0` 处理**（第十六轮评审 H1），
+/// 理由与 `hfp_decode_short` 完全同源：签名没有错误通道，旧实现越界 trap，
+/// 需要区分的调用方请先查长度。
 pub fn hfp_decode_long(bytes : BytesView) -> Double {
+  if bytes.length() < 8 {
+    return 0.0
+  }
   let mut raw : UInt64 = 0UL
   for i = 0; i < 8; i = i + 1 {
     raw = (raw << 8) | bytes[i].to_int().to_uint64()

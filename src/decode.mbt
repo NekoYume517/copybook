@@ -302,6 +302,21 @@ fn int64_abs_string(v : Int64) -> String {
 ///     因为 COBOL 里 1.20 和 1.2 的存储宽度不同，报告应当忠实反映
 ///   - coefficient 为 0 时符号仍按 negative 输出（`-0.00`），与存储一致
 pub fn Decimal::to_string(self : Decimal) -> String {
+  // **scale 域护栏**（第四轮评审 api-F3）：`Decimal::from_parts` 是公开入口，
+  // `|scale|` 可以到 Int32 的两端。旧实现在这里按 `|scale|` 分配：
+  //   · `scale == Int32::MIN`：`-self.scale` 回绕成负数，两条分支的循环都
+  //     一次不执行 —— 静默返回错值（`123` 而不是 1.23e-2147483648）；
+  //   · `scale == ±2147483647`：wasm 上 `unreachable`（trap）；
+  //   · `scale == 2e6`：真的分配 200 万字符（`render_table` 6 MB、
+  //     `render_jsonl` 2 MB），`2e9` 就是 2 GB。
+  // 与 `PicClause` 那条护栏（`pic_type_name` 印 `<PIC out of range>`）同一天
+  // 立的规矩：越域就印一个**不可能与任何合法值混淆**的标记，绝不按 |scale|
+  // 分配，也绝不静默回绕。上限取 4096：`PicClause` 的合法 scale 由类别推导
+  // 且不超过 31，`Decimal` 的文档域是 38 位有效数字，4096 只可能来自手建。
+  let max_render_scale : Int32 = 4096
+  if self.scale > max_render_scale || self.scale < -max_render_scale {
+    return "<Decimal scale \{self.scale} out of range>"
+  }
   let sign = if self.negative { "-" } else { "" }
   // 系数的绝对值串：窄表示走 Int64，宽表示直接是数字串（20..38 位）。
   // 两条路径产出同一个形状，渲染逻辑不再关心系数存在哪里。
@@ -442,6 +457,25 @@ pub(all) suberror DecodeError {
   ///
   /// `(offset, detail)`：detail 里带字段路径与具体原因。
   TextNotEncodable(Int32, String)
+  /// **`record_length` 参数非法**（review16 D6）。
+  ///
+  /// `decode_records` 的第三个参数是调用方给的记录长度。0 或负数不是「记录
+  /// 太短」，而是**参数本身不成立**，旧实现借用
+  /// `RecordTooShort(layout.byte_length, 0)`，于是：
+  ///
+  /// ```text
+  /// decode_records(l, b"", 0)  → Err(record too short: expected 4 bytes, got 0)
+  /// ```
+  ///
+  /// 用户被指向「去查数据文件」，而真正的毛病是命令行把 `0` 当成了记录长度。
+  /// 类别要指向真正的失败机制（判据同 0.1.12 拆出 `InvalidNational`、0.1.13
+  /// 拆出 `TextNotEncodable` 的那两条）。`(record_length, layout_byte_length)`：
+  /// 后一项让消息能说明「这布局至少需要这么多字节」。
+  ///
+  /// 追加变体（与 `RecordRemainder` / `InvalidNational` 同类），不属于签名
+  /// 变更：既有调用方按 `DecodeError` 匹配时，未覆盖该分支会显式报错而不是
+  /// 静默走错路径；`to_display` 已给出对应文案。
+  InvalidRecordLength(Int32, Int32)
   /// **批量编码时各行长度不一致**（2026-12-10 评审修复）。
   ///
   /// `OCCURS DEPENDING ON` 让每条记录的字节数由行里的对象值决定；`encode`
@@ -483,7 +517,22 @@ pub fn DecodeError::to_display(self : DecodeError) -> String {
     RecordTooShort(expected, actual) =>
       "record too short: expected \{expected} bytes, got \{actual}"
     RecordRemainder(total, record_length, trailing) =>
-      "data length \{total} is not a multiple of record length \{record_length}: \{total / record_length} complete record(s) plus \{trailing} trailing byte(s)"
+      if record_length <= 0 {
+        // **`record_length == 0` 不许做除法**（review16 D1）。
+        //
+        // 这个变体此前无条件是 `total / record_length`：`DecodeError` 是
+        // `pub(all) suberror`，任何调用方都能构造 `RecordRemainder(5, 0, 1)`，
+        // 而 Int32 整除零点是 trap（整个过程 abort）。`Show` 直接复用本函数，
+        // 于是**打印一个错误对象**就能把进程打死 —— 而那恰恰是已经出错、
+        // 最需要看到文案的场合（`.unwrap()` 失败、日志、CLI 的 diag 路径）。
+        //
+        // 计数在数学上无定义，这里只说「不是整数倍」＋尾随字节数：
+        // 后者是调用方唯一能据以行动的数。负的 `record_length` 同一条路
+        // （`total / -1` 不崩，但会印出负数个「完整记录」，同样是编的）。
+        "data length \{total} is not a multiple of record length \{record_length}: \{trailing} trailing byte(s)"
+      } else {
+        "data length \{total} is not a multiple of record length \{record_length}: \{total / record_length} complete record(s) plus \{trailing} trailing byte(s)"
+      }
     InvalidNumeric(offset, detail) =>
       "invalid numeric at offset \{offset}: \{detail}"
     InvalidEbcdic(offset, byte) =>
@@ -499,6 +548,8 @@ pub fn DecodeError::to_display(self : DecodeError) -> String {
     VariableRecordLength(row, first_length, this_length) =>
       "record \{row} is \{this_length} bytes but record 0 is \{first_length}: this tool writes fixed-length record streams only (OCCURS DEPENDING ON made the rows differ; RDW/BDW variable records are not supported)"
     InvalidJson(detail) => "invalid JSONL row: \{detail}"
+    InvalidRecordLength(record_length, layout_length) =>
+      "invalid record length \{record_length}: the record length must be a positive number of bytes, and this layout needs \{layout_length} byte(s) per record"
   }
 }
 
@@ -1646,7 +1697,15 @@ fn layout_with_odo_counts_from_bytes(
     }
     counts[odo_path.to_lower()] = n
   }
-  try Ok(compile_layout_with_counts(layout.source_specs, counts)) catch {
+  try
+    Ok(
+      compile_layout_with_counts_mode(
+        layout.source_specs,
+        counts,
+        layout.float_mode,
+      ),
+    )
+  catch {
     e => Err(InvalidNumeric(count_offset, e.to_display()))
   } noraise {
     v => v
@@ -1724,11 +1783,74 @@ fn layout_with_odo_counts_from_values(
     Err(e) => return Err(e)
   }
   try
-    Ok(compile_layout_with_counts(layout.source_specs, resolved.counts))
+    Ok(
+      compile_layout_with_counts_mode(
+        layout.source_specs,
+        resolved.counts,
+        layout.float_mode,
+      ),
+    )
   catch {
     e => Err(InvalidNumeric(resolved.count_offset, e.to_display()))
   } noraise {
     v => v
+  }
+}
+
+///|
+/// decode 在布局有静态空洞时挂**哪种字节载体**（review16 D7）。
+///
+/// 两种都是既有的公开契约，区别只在「占多少内存」：
+///
+/// - `WholeRecord`：`__record_bytes` = 整条记录（绝对偏移）。`decode_record` /
+///   `decode_record_strict`（单条，内存有界）与 `roundtrip_check` 用它，语义
+///   与历史版本逐字节相同。
+/// - `HolesOnly`：`__tail_hex` / `__filler_hex` + 配套几何
+///   （`__tail_gap` / `__filler_gap`），只携带**静态空洞区间**的字节。
+///   这正是 `render_jsonl` 一直在写、`parse_jsonl_row` / `encode_record`
+///   一直在读的那套 JSONL 载体 —— 语义与 `__record_bytes` 等价（见
+///   `decode_records` 的 doc），但一条 40004 字节记录的副本从 40004 字节
+///   降到「空洞字节数」。
+priv enum GapCarrierMode {
+  WholeRecord
+  HolesOnly
+}
+
+///|
+/// 把一段区间集的字节按偏移序拼成一个 `Bytes`（review16 D7）。
+fn record_bytes_at(record : BytesView, gaps : Array[(Int32, Int32)]) -> Bytes {
+  let arr : Array[Byte] = []
+  for (s, e) in gaps {
+    for i = s; i < e; i = i + 1 {
+      arr.push(record[i])
+    }
+  }
+  Bytes::from_array(arr)
+}
+
+///|
+/// 把**静态空洞**（最宽口径：所有重定义视图都算「不写」）的字节挂成
+/// JSONL 载体（review16 D7）。
+///
+/// 为什么是**静态**而不是「这条行值下的实际空洞」：实际空洞只会比静态空洞
+/// **小**（视图解得出值时它自己写那段字节），而一个视图在 decode 之后被改成
+/// `Null` 会把那段重新暴露成空洞 —— 那时需要的就是这里多带的字节。带静态
+/// 空洞等价于 `__record_bytes` 的「任何时刻都可回填」能力，代价只有空洞
+/// 字节数。
+fn attach_hole_carriers(
+  out : Map[String, CellValue],
+  layout : RecordLayout,
+  record : BytesView,
+) -> Unit {
+  let tail = primary_tail_gaps(layout, None)
+  if tail.length() > 0 {
+    out["__tail_hex"] = Bytes(record_bytes_at(record, tail))
+    out["__tail_gap"] = Text(gap_ranges_to_spec(tail))
+  }
+  let filler = filler_gaps(layout, None)
+  if filler.length() > 0 {
+    out["__filler_hex"] = Bytes(record_bytes_at(record, filler))
+    out["__filler_gap"] = Text(gap_ranges_to_spec(filler))
   }
 }
 
@@ -1738,6 +1860,7 @@ fn decode_record_with(
   facts : LayoutFacts,
   record : BytesView,
   strict : Bool,
+  carrier~ : GapCarrierMode = WholeRecord,
 ) -> Result[Map[String, CellValue], DecodeError] {
   // **ODO 运行期重编译**（D3，2026-12-04 验收修复）：静态布局按上界展开，
   // 实际元素数由记录里的对象字段决定；这里先读对象、重编译，再用实际布局
@@ -1776,7 +1899,13 @@ fn decode_record_with(
   // 「不写」。实际空洞是它的子集，因此该附加时一定附加（多附加无害：
   // output 层用真实行值再算一次精确空洞，没有空洞就不写旁路键）。
   if !strict && facts.has_static_gaps() {
-    out["__record_bytes"] = Bytes(record.to_bytes())
+    match carrier {
+      // 整条记录（绝对偏移）：单条入口与 `roundtrip_check` 的既有语义。
+      WholeRecord => out["__record_bytes"] = Bytes(record.to_bytes())
+      // 只挂空洞字节（review16 D7）：批量入口用它，一条 40004 字节记录
+      // 的副本降到「空洞字节数」。语义等价的论证见 `decode_records` 的 doc。
+      HolesOnly => attach_hole_carriers(out, actual_layout, record)
+    }
   }
   for field in actual_layout.fields {
     // compile_layout 已展开 OCCURS；此分支兼容公开结构体手工构造的未展开布局。
@@ -1820,15 +1949,16 @@ fn decode_record_with(
 }
 
 ///|
-/// 解码为有序数组，顺序与 `layout.fields` 一致。
+/// 解码为有序数组，**列数与列序都恒等于静态 `layout.fields`**。
 ///
 /// 适合 `render_table` 这类需要稳定列序的场合 —— `Map` 的迭代序是插入序，
 /// 但显式数组更不容易被后续改动破坏。
 ///
 /// **宽容语义与 `decode_record` 逐值一致**（第十五轮评审 D2）。分工是：
 ///   - **主视图**（`redefine_group == 0`）失败 → 整条报错；
-///   - **重定义视图**（`is_redefining`）失败 → 该列置 `Null`，列数不变
-///     （列数恒等于 `layout.fields`，表格不会因为某列是视图而错位）。
+///   - **重定义视图**（`is_redefining`）失败 → 该列置 `Null`，列数不变；
+///   - **运行期不存在的元素**（`OCCURS DEPENDING ON` 收缩掉的）→ 该列置
+///     `Null`，列数不变（review16 D2）。
 ///
 /// 修复前这里复刻的是**严格**那条路（`Err(e) => return Err(e)`），于是同一份
 /// 数据上两个入口互相矛盾：
@@ -1844,6 +1974,21 @@ fn decode_record_with(
 /// 「同一段字节的两种解释，其中一种不自洽」是 REDEFINES 的正常用法，不该因为
 /// 换了入口就变成立即失败。要「每个视图都必须自洽」的严格语义请用名字就写明
 /// 了的那一个入口：`decode_record_strict`。
+///
+/// ## 列数为什么必须按**静态**布局（review16 D2）
+///
+/// 本函数与 API.md 都承诺「列数恒等于 `layout.fields`、顺序同
+/// `layout.fields`」，而旧实现遍历的是 `actual_layout.fields`（ODO 重编译后
+/// 的运行期布局）。静态 5 列、运行期 3 列时：
+///
+///     CNT=1，记录 [F1][A][T]
+///     decode_record_ordered → [1][A][T]                 ← 3 列
+///     按下标 zip 静态 fields → R.T.X(2) 拿到 "T"，R.TAIL 什么都没有
+///
+/// 「中间元素缺失」于是让后续所有列**整体前移**：靠下标对齐的消费者（表格、
+/// 导出器）把 TAIL 的值读成别的字段、末字段凭空丢失，且没有任何错误通道。
+/// 现在按静态位置回填、运行期不存在的元素置 `Null`（与「视图解不出」同一
+/// 口径），于是 `length() == layout.fields.length()` 恒成立。
 pub fn decode_record_ordered(
   layout : RecordLayout,
   record : BytesView,
@@ -1873,34 +2018,61 @@ pub fn decode_record_ordered(
   if record.length() < actual_layout.byte_length {
     return Err(RecordTooShort(actual_layout.byte_length, record.length()))
   }
+  // 运行期字段按 path 建索引：**偏移与 PIC 仍取运行期的**（ODO 收缩后
+  // TAIL 的位置会变），只借静态布局决定「有哪些列、哪个顺序」。
+  let actual_by_path : Map[String, FieldLayout] = Map([])
+  for f in actual_layout.fields {
+    actual_by_path[f.path] = f
+  }
   let out : Array[CellValue] = []
-  for field in actual_layout.fields {
+  for field in layout.fields {
     // 与 decode_record_impl 的 OCCURS 展开保持一致：每个元素各占一列
     if field.occurs > 1 {
+      let src : FieldLayout? = actual_by_path.get(field.path)
       let mut k = 1
       while k <= field.occurs {
-        let elem : FieldLayout = {
-          ..field,
-          offset: field.offset + (k - 1) * field.byte_length,
-        }
-        match decode_field(elem, record, actual_layout.float_mode) {
-          Ok(v) => out.push(v)
-          // 与 decode_record_with 同一条分支：重定义视图解不出 → Null，
-          // 主视图解不出 → 报错。列数不变（D2）。
-          Err(e) =>
-            if field.is_redefining {
+        match src {
+          Some(af) =>
+            // 运行期元素数可能小于静态声明（组级 ODO）：多出来的列给 Null
+            if k > af.occurs {
               out.push(Null)
             } else {
-              return Err(e)
+              let elem : FieldLayout = {
+                ..af,
+                offset: af.offset + (k - 1) * af.byte_length,
+              }
+              match decode_field(elem, record, actual_layout.float_mode) {
+                Ok(v) => out.push(v)
+                // 与 decode_record_with 同一条分支：重定义视图解不出 → Null，
+                // 主视图解不出 → 报错。列数不变（D2）。
+                Err(e) =>
+                  if af.is_redefining {
+                    out.push(Null)
+                  } else {
+                    return Err(e)
+                  }
+              }
             }
+          None => out.push(Null)
         }
         k = k + 1
       }
       continue
     }
-    match decode_field(field, record, actual_layout.float_mode) {
-      Ok(v) => out.push(v)
-      Err(e) => if field.is_redefining { out.push(Null) } else { return Err(e) }
+    match actual_by_path.get(field.path) {
+      Some(af) =>
+        match decode_field(af, record, actual_layout.float_mode) {
+          Ok(v) => out.push(v)
+          Err(e) =>
+            if af.is_redefining {
+              out.push(Null)
+            } else {
+              return Err(e)
+            }
+        }
+      // **静态有、运行期没有**（ODO 收缩掉的元素，或视图被整段裁掉）：
+      // 显式 Null 占住这一列，绝不把后面的值前移过来（review16 D2）。
+      None => out.push(Null)
     }
   }
   Ok(out)
@@ -1913,19 +2085,59 @@ pub fn decode_record_ordered(
 /// 或记录长度由文件头声明，不一定等于 layout 的字节数）。
 ///
 /// 规则：
+///   - `record_length <= 0` → `InvalidRecordLength`（**参数非法**，不是数据坏）
 ///   - `record_length < layout.byte_length` → RecordTooShort（无法解码）
+///   - 数据为空（`total == 0`）→ RecordTooShort（连一条记录都装不满）
 ///   - 数据连一条记录都装不满（`total < record_length`）→ RecordTooShort
 ///   - `total % record_length != 0`（且至少一条记录）→ RecordRemainder
 ///     （残缺尾记录，**不**静默丢弃；消息说明尾随多少字节 / 共多少字节 /
 ///     记录长度多少，而不是把它当成「记录太短」）
 ///   - 记录之间**不**做任何对齐填充跳过
+///
+/// ## 空数据为什么必须报错（review16 D6）
+///
+/// `total % record_length == 0` 对 0 字节恒成立，于是空缓冲曾经绕过整条残缺
+/// 判据，返回 `Ok([])`：
+///
+/// ```text
+/// decode_record(l, b"")   → Err(record too short: expected 5 bytes, got 0)
+/// decode_records(l, b"", 5) → Ok(len=0)                      ← 两个入口相反
+/// ```
+///
+/// 而 API.md 的残缺口径表要求 `total < record_length → RecordTooShort`，
+/// CLI 对空数据文件也 exit 1（「空文件不是成功解码了 0 条记录」）。库里放行
+/// 会让每个调用方各自补一次这个判断，漏掉的那个就把坏输入当成了成功。
+///
+/// ## 内存：批量入口只带空洞字节（review16 D7）
+///
+/// 布局有静态空洞时，宽容解码需要把「没有字段承载的字节」带出 decode。旧实现
+/// 在**每一行**挂 `__record_bytes` = 整条记录：40004 字节记录 × 5000 行
+/// 就是 200 MB 的副本（输入本身才 200 MB，进程峰值 403 MB），而真正用到的
+/// 只有空洞那几个字节（`__record_bytes` 只服务 `gap_carrier_report` 的
+/// 空洞位置）。
+///
+/// 现在批量入口挂 `__tail_hex` / `__filler_hex` + 配套几何：字节数等于
+/// **静态空洞**的字节数，语义与整条副本等价 ——
+///   - `render_jsonl` 本来就按空洞区间从载体取字节，取到的字节逐字相同；
+///   - `encode_record` 的 JSONL 分支按几何做绝对位置回填，与
+///     `__record_bytes` 共用同一份 `gap_carrier_report`；
+///   - 带的是**静态**（最宽）空洞：一个视图在 decode 之后被改成 `Null` 时
+///     新暴露的字节仍由这份载体提供，不会落回 0x40。
+///
+/// 单条入口 `decode_record` / `decode_record_strict`（内存有界）保持整条
+/// `__record_bytes`，既有语义与既有测试不变；确实需要整条副本的批量调用方
+/// 传 `whole_record_bytes=true` 回到旧行为（代价就是上面那 200 MB）。
 pub fn decode_records(
   layout : RecordLayout,
   data : BytesView,
   record_length : Int32,
+  whole_record_bytes~ : Bool = false,
 ) -> Result[Array[Map[String, CellValue]], DecodeError] {
   if record_length <= 0 {
-    return Err(RecordTooShort(layout.byte_length, 0))
+    // **参数非法自成一类**（review16 D6）：旧实现借用 `RecordTooShort`，
+    // 于是 `--record-length 0` 被说成「记录太短：expected 4 bytes, got 0」，
+    // 把用户指向数据文件，而毛病在参数。
+    return Err(InvalidRecordLength(record_length, layout.byte_length))
   }
   // **`record_length` 是权威，不再被 ODO 探测覆盖**（2026-12-10 评审修复）。
   //
@@ -1946,6 +2158,13 @@ pub fn decode_records(
     return Err(RecordTooShort(layout.byte_length, rec_len))
   }
   let total = data.length()
+  // **空缓冲显式分叉**（review16 D6）：`0 % rec_len == 0` 会让空数据绕过下面
+  // 整条残缺判据，返回 `Ok([])` —— 与 `decode_record(l, b"")` 的
+  // `RecordTooShort(rec_len, 0)` 直接相反，也与 CLI（空数据文件 exit 1）
+  // 相反。「一条记录都装不满」是残缺，不是「成功解码了 0 条记录」。
+  if total == 0 {
+    return Err(RecordTooShort(rec_len, 0))
+  }
   if total % rec_len != 0 {
     // 两种残缺形态含义不同：连一条记录都不够 vs 有完整记录 + 尾部残留字节。
     // 曾经统一报 RecordTooShort(record_length, total % record_length)，
@@ -1965,7 +2184,14 @@ pub fn decode_records(
   let mut pos = 0
   while pos < total {
     let rec = data[pos:pos + rec_len]
-    match decode_record_with(layout, facts, rec, false) {
+    match
+      decode_record_with(
+        layout,
+        facts,
+        rec,
+        false,
+        carrier=if whole_record_bytes { WholeRecord } else { HolesOnly },
+      ) {
       Ok(m) => out.push(m)
       Err(e) => return Err(e)
     }

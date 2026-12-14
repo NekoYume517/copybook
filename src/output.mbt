@@ -28,7 +28,19 @@ fn cell_to_json(v : CellValue) -> Json {
     Null => Json::null()
     Text(s) => Json::string(s)
     Int(i) => Json::number(0.0, repr=i.to_string())
-    Decimal(d) => Json::number(0.0, repr=d.to_string())
+    Decimal(d) => {
+      // **越域的 Decimal 必须以 JSON 字符串输出**（第四轮评审 api-F3）：
+      // `Decimal::to_string` 对 |scale| 超界返回 `"<Decimal scale N out of
+      // range>"`，把它塞进 `Json::number(repr=…)` 会写出一份**语法非法的
+      // JSON**（未加引号的 `<`）。手建 Decimal 才到得了这里，但输出仍必须
+      // 可解析 —— 标记字符串是唯一既保真又可解析的形态。
+      let text = d.to_string()
+      if text.has_prefix("<") {
+        Json::string(text)
+      } else {
+        Json::number(0.0, repr=text)
+      }
+    }
     Bool(b) => Json::boolean(b)
     Float(f) =>
       if f != f {
@@ -70,6 +82,65 @@ fn cell_to_json(v : CellValue) -> Json {
 }
 
 ///|
+/// 这个 PIC 是不是**二进制浮点**（COMP-1 / COMP-2）。
+///
+/// 「某单元格印成什么」的唯一判据点：`numeric_text_json`（JSONL 侧）与
+/// `cell_text`（表格侧）都问这一处，避免同一语义两处漂移。
+fn pic_is_binary_float(pic : PicClause) -> Bool {
+  let is_numeric = match pic.category {
+    Numeric => true
+    _ => false
+  }
+  if !is_numeric {
+    return false
+  }
+  match pic.usage {
+    Comp1 => true
+    Comp2 => true
+    _ => false
+  }
+}
+
+///|
+/// **某个 `CellValue` 在某个 PIC 上印成什么文本** —— 表格与 `to_display`
+/// 的唯一口径（review16 D3）。
+///
+/// 修复前的自相矛盾：
+///
+/// ```text
+/// render_jsonl(decode(rec))       → {"R.A":2.0848244276918748e-16}
+/// render_table(decode(rec))       → 2.0848244276918748e-16
+/// render_table(parse(第一行))      → 0.00000000000000020848244276918748
+/// ```
+///
+/// 根因：`to_display` 只对 `Float` / `FloatRaw` 走 `format_json_number`，
+/// `Text` 原串直出；而 `parse_jsonl_row` 把每个 JSON number 存成 `Text`
+/// （原文优先，指数形式被展开成定点串）。于是「同一份数据两次导出可逐字节
+/// 比较」在 COMP-1/COMP-2 上失效，列宽也跟着从 22 撑到 34。
+///
+/// 现在按 PIC 决定文本分支：
+///   - COMP-1 / COMP-2 上的 `Text`：先 `parse_double` 再 `format_json_number`
+///     （与 `numeric_text_json` 的浮点分支同一条），解析失败退回原串
+///     （手写的坏字面量不该被印成 `0`）；
+///   - 其余一律 `to_display()`：`Int` / `Decimal` / `Bytes` / `Bool` 的文本
+///     与 JSONL 一致，浮点分支也走同一个 `format_json_number`。
+fn cell_text(pic : PicClause, v : CellValue) -> String {
+  match v {
+    Text(s) =>
+      if pic_is_binary_float(pic) {
+        try @string.parse_double(s) catch {
+          _ => s
+        } noraise {
+          d => format_json_number(d)
+        }
+      } else {
+        s
+      }
+    _ => v.to_display()
+  }
+}
+
+///|
 /// **数值类 PIC 上的 `Text` 单元格怎么写回 JSON number**（review15 O2）。
 ///
 /// `parse_jsonl_row` 把 `Json::Number` 一律存成 `Text`（原文优先，见 CB-44），
@@ -105,12 +176,8 @@ fn numeric_text_json(pic : PicClause, s : String) -> Json {
   if !is_numeric {
     return Json::string(s)
   }
-  let is_float = match pic.usage {
-    Comp1 => true
-    Comp2 => true
-    _ => false
-  }
-  if is_float {
+  // 「是不是浮点」与表格的 `cell_text` 同源判据（review16 D3）。
+  if pic_is_binary_float(pic) {
     // 浮点字段的值本来就是 double：与 decode 侧同一个格式化函数，
     // 两次导出因此逐字节相同（含 `-0` 的符号位）。
     let d = try @string.parse_double(s) catch {
@@ -337,22 +404,117 @@ fn gap_bytes_from_row(
       }
       Some((sb.to_string(), gaps))
     }
-    _ => {
-      let mut want : Int32 = 0
-      for (s, e) in gaps {
-        want = want + (e - s)
-      }
+    _ =>
+      // **紧凑载体带几何**（review16 D7）：`decode_records` 不再给每行复制
+      // 整条记录，只挂空洞字节 —— 而且是**静态**（最宽）空洞的字节，因为
+      // 一个视图在 decode 之后被改成 `Null` 会把那段重新暴露成空洞。
+      //
+      // 于是「载体字节对应的区间」可以比「此刻的空洞」更宽：这里按存储几何
+      // 定位字节、再与当前空洞求交，取到的字节与从整条记录里切出来的逐字节
+      // 相同。没有几何时退回旧的长度匹配（手写 `__tail_hex` / JSONL 老文件）。
       match row.get(key) {
         Some(Bytes(bs)) =>
-          if bs.length() == want {
-            Some((bytes_to_hex_lower(bs), gaps))
-          } else {
-            None
+          match stored_gap_spec(row, key) {
+            Some(stored) =>
+              match gap_bytes_through_spec(stored, gaps, bs) {
+                Some(hex) => Some((hex, gaps))
+                None => {
+                  // 几何与字节对不上（被编辑过 / 损坏）：退回长度匹配，
+                  // 长度也不对就明确「没有载体」，让 encode 报错而不是写坏字节。
+                  let mut want : Int32 = 0
+                  for (s, e) in gaps {
+                    want = want + (e - s)
+                  }
+                  if stored.length() == 0 && bs.length() == want {
+                    Some((bytes_to_hex_lower(bs), gaps))
+                  } else {
+                    None
+                  }
+                }
+              }
+            None => {
+              let mut want : Int32 = 0
+              for (s, e) in gaps {
+                want = want + (e - s)
+              }
+              if bs.length() == want {
+                Some((bytes_to_hex_lower(bs), gaps))
+              } else {
+                None
+              }
+            }
           }
         _ => None
       }
+  }
+}
+
+///|
+/// 载体键对应的几何键（`__tail_hex` → `__tail_gap`，`__filler_hex` →
+/// `__filler_gap`）。
+fn gap_key_for(hex_key : String) -> String {
+  if hex_key == "__tail_hex" {
+    "__tail_gap"
+  } else {
+    "__filler_gap"
+  }
+}
+
+///|
+/// 行里该载体自带的几何（`parse_jsonl_row` / decode 都把它存成规范串
+/// `"2:4"` / `"6:10;4:6"`）。没有几何返回 `None`。
+fn stored_gap_spec(
+  row : Map[String, CellValue],
+  hex_key : String,
+) -> Array[(Int32, Int32)]? {
+  match row.get(gap_key_for(hex_key)) {
+    Some(Text(s)) => gap_spec_ranges(s)
+    _ => None
+  }
+}
+
+///|
+/// 按**存储几何**把载体字节映射到当前空洞上（review16 D7）。
+///
+/// `stored` 是载体字节对应的区间（升序、互不重叠，可能比 `gaps` 宽），
+/// `gaps` 是此刻真正的空洞（它的子集）。返回的十六进制串只含 `gaps` 的
+/// 字节，顺序与 `gaps` 一致。
+///
+/// 任一当前空洞不能完整落在某个存储区间内时返回 `None`（几何与字节不再
+/// 对应），由调用方退回长度匹配 / 报「没有载体」。
+fn gap_bytes_through_spec(
+  stored : Array[(Int32, Int32)],
+  gaps : Array[(Int32, Int32)],
+  bs : Bytes,
+) -> String? {
+  if stored.length() == 0 {
+    return None
+  }
+  let sb = StringBuilder()
+  let mut si = 0
+  // 存储区间起点的字节下标（每个区间在 bs 里按顺序占 `e - s` 个字节）
+  let mut base = 0
+  for (s, e) in gaps {
+    while si < stored.length() && stored[si].1 <= s {
+      base = base + (stored[si].1 - stored[si].0)
+      si = si + 1
+    }
+    if si >= stored.length() {
+      return None
+    }
+    let (ss, se) = stored[si]
+    if s < ss || e > se {
+      return None
+    }
+    for i = s; i < e; i = i + 1 {
+      let idx = base + (i - ss)
+      if idx < 0 || idx >= bs.length() {
+        return None
+      }
+      write_hex_byte(sb, bs[idx].to_int())
     }
   }
+  Some(sb.to_string())
 }
 
 ///|
@@ -449,6 +611,55 @@ pub fn render_jsonl(
         FloatRaw(_, raw) =>
           floats[field.path] = Json::string(bytes_to_hex_lower(raw))
         _ => ()
+      }
+    }
+    // **ODO 富余元素键必须显式带出**（review16 D5）。
+    //
+    // `actual_layout` 只到运行期 count，于是「静态有、运行期没有」的键
+    // （CNT=0 时的 `R.T.X(1)`）根本不进上面那个循环 —— 值被**静默丢掉**：
+    //
+    //     render_jsonl  → {"R.CNT":0,"R.TAIL":"T"}      ← Q 消失，无错误通道
+    //     render_table  → 仍印 Q                        ← 两个渲染器相反
+    //     encode_record → Err(… 'R.T.X(1)' lies outside the runtime OCCURS
+    //                          DEPENDING ON count 0 … surplus ones are REFUSED)
+    //
+    // 仓库自己的判据（`check_odo_surplus_keys`，第十二轮 E4）是「静态有、
+    // 运行期没有的键必须显式失败」。导出器把它删掉，等于把一条会被拒绝的行
+    // 洗成一条能被接受的行 —— 数据静默改变且不带错。
+    //
+    // 所以这里做一次**同源的普通键对账**：只在静态布局里存在的键，按原值
+    // 写进输出，把判决留给 encode 已有的报错。判据与 `check_odo_surplus_keys`
+    // 同形（静态有 && 运行期没有 && 不是保留键），不在这里另立一套。
+    if static_has_odo && odo_resolved {
+      let actual_paths : Map[String, Bool] = Map([])
+      for f in actual_layout.fields {
+        actual_paths[f.path] = true
+      }
+      let static_pics : Map[String, PicClause] = Map([])
+      for f in layout.fields {
+        static_pics[f.path] = f.pic
+      }
+      for k in row.keys() {
+        // 保留键（`__tail_hex` 等）由空洞逻辑自己处理。
+        if k.length() >= 2 && k[0] == '_' && k[1] == '_' {
+          continue
+        }
+        if actual_paths.contains(k) {
+          continue
+        }
+        match static_pics.get(k) {
+          Some(pic) =>
+            match row.get(k) {
+              Some(v) =>
+                obj[k] = match v {
+                  Text(s) => numeric_text_json(pic, s)
+                  _ => cell_to_json(v)
+                }
+              None => ()
+            }
+          // 静态布局里也没有：不是 ODO 富余键，不在这里发明行为。
+          None => ()
+        }
       }
     }
     // **字节保真的旁路信息**：decoded 值里可能带着原始符号 / 填充半字节
@@ -577,7 +788,19 @@ pub fn render_table(
       // 输出的是 `\n` / `\u001b`。本仓为**错误消息**做过一整轮终端注入治理，
       // 唯独「给人看的表格正文」漏了。转义形态与错误消息同一约定（`\xHH`），
       // 宽度也按转义后的文本算，所以列对齐不会因为转义而错。
-      let t = escape_cell_controls(v.to_display())
+      // **表格必须区分 `Null` 与 `Text("")`**（review16 D4）。
+      //
+      // `to_display(Null) = ""`、`to_display(Text("")) = ""`，两格长得一模一样，
+      // 而 encode 侧结论**相反**：`null` / 缺键写默认零（exit 0），数值字段上的
+      // `""` 是「本行没有给值」→ 数据错误（exit 1）。表格是给人看的输出，人在
+      // 表上看到两个相同的空格，却对应两种结局，无法判断这一行能不能编码。
+      //
+      // 记号只加在表格里：`to_display` 有别的消费者（`Show`、JSONL 的 `null`
+      // 分支、`field_value` 的回退），它们要的是空串而不是 `<null>`。
+      let t = match v {
+        Null => "<null>"
+        _ => escape_cell_controls(cell_text(field.pic, v))
+      }
       texts.push(t)
       // **判据与赋值必须是同一把尺子**（2026-12-13 第十二轮评审，O1）。
       //
@@ -960,6 +1183,13 @@ pub fn layout_hole_warning(gaps : Array[(Int32, Int32)]) -> String {
 /// 判据与计数（`sync_summary.inert_groups`）不变，只有措辞改对，并把两种成因
 /// 写进括号：DISPLAY / COMP-3 不对齐；REDEFINES 视图的起点由源程序保证。
 pub fn layout_sync_inert_warning(paths : Array[String]) -> String {
+  // **0 项时返回空串**（第四轮评审 DF-6）：与同源的
+  // `layout_sync_warning_for` / `layout_sync_warning(0)` 同一口径 —— 旧实现
+  // 对空数组也拼出一句「WARNING: 0 group item(s) … : .」的警告（CLI 因为
+  // 只在 inert_groups 非空时调用才没露出来，但它是个 pub fn）。
+  if paths.is_empty() {
+    return ""
+  }
   let joined = paths.join(", ")
   "WARNING: \{paths.length()} group item(s) declare SYNC/SYNCHRONIZED but no basic item inside them is affected by it (DISPLAY / COMP-3 take no alignment; a REDEFINES view is aligned by the source): \{joined}. No offset changes; the declaration has no effect on this layout."
 }

@@ -195,7 +195,7 @@ copybook decode --copybook app.cpy --data app.dat --float-mode ieee
 `verify` 四个子命令同一张表，usage 与报错文案都由它派生）：`hfp` / `ibm` / `hex`
 都是 IBM HFP（默认 `hfp`），`ieee` / `ieee754` / `binary` 都是 IEEE 754。
 
-选错的后果是**数值完全错误但不会报错**——`41 18 00 00` 按 IEEE 读出来是 9.5。这是把 HFP 的 `41 18 00 00` 当成 IEEE 754 解释后的结果；反过来把 IEEE 的 `3F C0 00 00` 当成 HFP 解释，也会得到无意义的值。所以 `layout` / `decode` / `encode` / `verify` 四个子命令都接受 `--float-mode`，且默认值写死为 `hfp`（有回归测试锁定，不允许悄悄改回 IEEE）。
+选错的后果是**数值完全错误但不会报错**——`41 18 00 00` 按 IEEE 读出来是 9.5。这是把 HFP 的 `41 18 00 00` 当成 IEEE 754 解释后的结果；反过来把 IEEE 的 `3F C0 00 00` 当成 HFP 解释，也会得到无意义的值。所以 `layout` / `decode` / `encode` / `verify` 四个子命令都接受 `--float-mode`，且默认值写死为 `hfp`（有回归测试锁定，不允许悄悄改回 IEEE）。**含 `OCCURS DEPENDING ON` 的布局在运行期重新编译时也保留这个模式**（2026-12-14 修复）：旧实现的重编译固定回 HFP，于是含 ODO 的 copybook 上 `--float-mode ieee` 完全失效（`verify` 还报 byte-identical）。
 
 浮点字节保真：`COMP-2` 的 56 位尾数比 `Double` 多 3 位，`Double` 存不下低 3 位非零的值。本项目**不因此放弃字节保真**——decode 对这类值产出带原始字节的 `FloatRaw`，encode 原样写回，JSONL 用保留键 `__float_hex` 携带；因此 `decode → JSONL → encode` 仍然逐字节恒等（详见 [FIDELITY.md](FIDELITY.md) 第 5.1 节）。`.f` 字段里的数值本身是近似值，精确值以 `__float_hex` 为准。**未规格化尾数**（IBM 允许的合法存储形态；COMP-1 最低 2^-280、COMP-2 最低 2^-312）也走同一条旁路：decode 接受，encode 原样写回。
 
@@ -253,7 +253,7 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | 列 73-80 标识区 | ✅ 固定格式下忽略（行长必须真的写到第 73 列） |
 | `66 RENAMES` / `88` 条件名 | 解析并保留在 AST，不参与布局。`88` 的取值写 `{VALUE\|VALUES} [IS\|ARE]`，三种形态等价；**完全不写 `VALUE`**（`88 F.`）是解析期拒绝（0.1.18）。**条目必须用句点收尾**：`88 FLAG VALUE 'Y'` 后面直接跟 `05 B PIC X(2).` 现在报「条目缺少句点」并点名级别号 —— 旧实现静默吞掉 `B` 整条，记录从 5 字节变 3 字节而 `encode` 照写 |
 | 限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`） | ✅ 接受点分名（0.1.18）；旧实现报「期望数据描述项」并把列号指到名的中间 |
-| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**目标必须唯一解析且不可变址（0.1.18）**：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名 |
+| `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**重编译保留 `--float-mode`（2026-12-14）**：含 ODO 的 copybook 上 `ieee` 不再被悄悄换回 HFP。**目标必须唯一解析且不可变址（0.1.18）**：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名 |
 | 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身 |
 | 组级 `USAGE` | ✅ 子项继承 |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
@@ -389,7 +389,7 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 复杂，收益小于风险。
 
 **旁路键不能「丢一半」（CB-20-3）**：那几段空洞的字节由 `__tail_hex` /
-`__filler_hex` 携带。如果一行里空洞还在、三把载体（含内存路径的
+`__filler_hex` 携带。如果一行里空洞还在、三把载体（含单条入口的
 `__record_bytes`）却一个都没有、也没有字段值覆盖那几字节，`encode` 报
 `InvalidBypass`（`exit 1`）而不是静默填 `0x40` —— `0x40` 是合法空格，静默
 补出来的记录在字节层面看着完全正常，下游发现不了丢数据。要「未赋值存储」
@@ -411,6 +411,11 @@ storage allotted for the first entry"）。它们都从同一存储起点 0 开�
 记录长度取各 01 的最大值。旧实现把后续 `01` 并列拼接（偏移连续）是错的：
 第二个 01 的每个字段偏移都会整体后移。回归见
 `src/acceptance_20261204_test.mbt` 的多 01 用例。
+**第 2 个及以后的 `01` 同时是视图（2026-12-14 补齐）**：它们与第一个 `01`
+共享 `redefine_group`，decode 对解不出的视图置 `Null`，encode 对没有给值的视图
+跳过写入（不再用默认值覆盖主视图）。实测 `01 R1. / 05 A PIC X(2). / 01 R2. /
+05 N PIC 9(2).`：`encode {"R1.A":"AB"}` → `C1 C2`；`decode C1 C2` →
+`{"R1.A":"AB","R2.N":null}`。回归：`src/review16_l2_implicit_redefines_test.mbt`。
 
 **重复的字段路径是编译错误。** 解码结果以字段路径为键（`R.G1.A`），所以
 两个可解码叶子拿到同一个路径时它们在数据面上不可区分：`decode` 会静默丢

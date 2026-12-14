@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 1332 个测试，全绿
+moon test      # 1419 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 1332, passed: 1332, failed: 0.
+Total tests: 1419, passed: 1419, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -254,10 +254,11 @@ moon test
 | `src/review15_d2/d3_*.mbt` | `decode_record_ordered` 与 `decode_record` 同语义、浮点 `-0` 在表格与 `Show` 上保真 |
 | `src/review15_o4_find_domain_test.mbt` | `RecordLayout::find` 的四步查询域（组级/叶级 `OCCURS` 两个方向对称） |
 | `cmd/copybook/review15_c{1,2,3,4}_*.mbt` | `--out` 的内容同一性（8.3 短名/硬链接/符号链接）、ODO 上 `--record-length` 用实际布局长度、`decode` 不再用记录级错误替换文件级错误、未知子命令带 `--help` |
+| `src/review16_*.mbt` / `cmd/copybook/review16_b1_*.mbt` | 第十六轮 85 条：公开 API（`compile_layout_with_counts(_mode)`、`LayoutIndex`、`InvalidRecordLength`、`decode_records` 载体）、ODO 重编译的 `float_mode`、多个 `01` 视图、手建 `PicClause` 宽度、`find` 索引、静态列数、实际 cover、空数据/非正记录长度、`<null>` 与 COMP 文本、ODO 富余键、`PATH(i)` JSONL 键、坏 JSON 位置、重复键预筛、超范围指数、wasm-gc 丢字节闸 |
 
 ## 十、看到这里还没被说服？
 
-`docs/implementation.md` 记录了 14 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）；第 12、13 节是解析期报错的两批「静默取一个值」的输入（第十四轮五类 + 第十五轮九类），第 14 节是「同一个库的两个入口说法不同」的四条。这些不是假设性问题，是实际发生并被测试锁住的。
+`docs/implementation.md` 记录了 15 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）；第 12、13 节是解析期报错的两批「静默取一个值」的输入（第十四轮五类 + 第十五轮九类），第 14 节是「同一个库的两个入口说法不同」的四条，第 15 节是第十六轮「公开 API / 载体 / 显示口径」的收口。这些不是假设性问题，是实际发生并被测试锁住的。
 
 
 

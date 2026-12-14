@@ -8,8 +8,10 @@
 > 并把第一轮「记录不改」的 4 条全部处理。
 > **收敛复核**（同日第三次侦察）：大样本 fuzz + 「反打本轮新代码」+ 文档二次对拍，
 > 又找出 7 条「修复自己的边上」的洞（§3.7）。
-> 合计 **39 + 7 = 46 条代码级修复**、3 条记录项收口、7 条文档契约，测试 **1095 → 1332**，
-> 版本 `0.1.17` / `0.1.18`。
+> **第四轮**（次日）**换面**：首次审公开 API 表面、错误体系、性能与资源、跨后端差异、
+> 字段级文档、入口一致性矩阵，再修 24 条（§3.8）。
+> 合计 **46 + 24 = 70 条代码级修复**、3 条记录项收口、7 条文档契约，测试 **1095 → 1419**，
+> 版本 `0.1.17` / `0.1.18` / `0.1.19`。
 
 ---
 
@@ -173,7 +175,62 @@ IBM 的 `REDEFINES` / `DEPENDING ON` / `RENAMES` 都接受限定名，而跨组�
 
 ---
 
-## 4. 第一轮「记录不改」的四条，怎么裁决的
+## 4. 第四轮：换面（24 条）
+
+前三轮都在「同一份布局的两个入口」上打转。这一轮刻意换维度 —— 六个面此前从未被专门
+审过：**公开 API 表面**（mbti / API.md / 行为三方）、**错误体系**（可达性 / 类别 /
+位置）、**性能与资源**（病态输入 / 复杂度 / 内存）、**跨后端差异**（wasm / wasm-gc /
+js 的同输入对拍）、**字段级文档**（每个 pub 字段的语义）、**入口一致性矩阵**（全部公开
+入口两两配对）。
+
+### 4.1 换面之后最贵的三条，都在「生产路径上被静默换掉一个量」
+
+| 位置 | 静默换掉了什么 | 后果 |
+|---|---|---|
+| ODO 重编译 | `float_mode: Hfp` 写死 | 含 ODO 的 copybook 上 `--float-mode ieee` 完全无效：写 HFP 字节、读回 `0.046875`、`verify` 还绿 |
+| 多个 `01` 的隐式重定义 | 不登记为视图 | encode 用默认值覆盖主视图字节（`C1 C2` → `F0 F0`，exit 0）；decode 把视图失败当主视图失败 |
+| 指数展开失败 | 回落到 `parse_double` 的文本 | `1e-4096` 静默变成 `0`（写 `F0 F0 F0 F0 F0`），而 `1e-4095` 正确报错 |
+
+共同点：**它们都不是「算错」，而是「一个本该传下去的字段在半路被换成了默认值」**。
+这类缺陷在一份 30 行的实现里会被 review 抓住，在 5000 行的管线里只有用「同一个量出现在
+哪几个地方」去反查才看得见。这也解释了为什么前三轮没找到：前面每一轮都在看「值算得对不对」，
+而这三条的值**, 每一处**都算对了，只是**用了错的那个输入**。
+
+### 4.2 崩溃面：三条公开 API 的 trap
+
+`hfp_decode_short/long` 收短输入越界读；`DecodeError::RecordRemainder(_, 0, _).to_display()`
+（`Show` 同源）除零；`Decimal::to_string` 在 `|scale|` 接近 Int32 两端时 trap、回绕或
+按 `|scale|` 分配（`2e6` → 200 万字符，`2e9` → 2 GB）。三条都是「公开 + 全函数承诺」
+与「只在合法输入上测过」的落差额：wasm 上 trap 即崩溃，不是错误。
+
+### 4.3 入口一致性矩阵：一次跑 10 种记录形态 × 8 个入口
+
+正常 / ±0 / 编辑型全空格 / NATIONAL / FILLER 洞 / REDEFINES / BWZ / JUSTIFIED /
+SIGN SEPARATE，逐形态比较 `decode → encode` 恒等、`render_jsonl → parse → encode` 同结果、
+`render_table` 与 `render_jsonl` 同文本、`roundtrip_check` 与「decode 成功且 encode 恒等」等价。
+这一轮之前从没有人**同时**跑这些入口对同一份数据（前三轮每轮只修各自面里的一半）。
+
+### 4.4 性能：先量，再修
+
+| 项 | 量到的数 | 处理后 |
+|---|---|---|
+| `find` 四步（0.1.18 引入） | 2000 字段：裸名 0.624 ms、未命中 1.505 ms、精确 0.155 ms | 0.3 µs / 56 µs / <0.5 µs（加索引） |
+| JSONL 重复键扫描（0.1.18 引入） | 5000 行 × 20 字段端到端 +29.9% | 走 `@json.parse` 的 `reject_duplicate_keys`，−9~11% |
+| 有洞布局的批量 decode | 40004 B × 5000 行峰值 1360.8 MB | 只挂空洞字节 → 1159.8 MB（−201 MB），输出逐字节相同 |
+| ODO 每记录重编译 | 600 字段 + ODO 比同规模无 ODO 慢 12 倍 | 未修（记录为已知成本，见 §7） |
+
+前两项是**前一轮自己的修复带来的回退** —— 又一次印证「修一半」的形状：加上语义的同时
+没量代价。
+
+### 4.5 跨后端：200 组输入逐字节对拍，只找到一条
+
+wasm 与 js 在 200 组输入上 stdout / stderr / 退出码三者逐字节一致（含 4.6 MB 输出、
+100 万条记录、256 个 IEEE/HFP 位型、Int64 端点、深嵌套 JSON）。唯一的差异是
+wasm-gc 上 `decode --format jsonl --record-length` 把「尾部字节被丢弃」这条唯一告知
+压掉了 —— 而它丢的字节没有任何承载键。修法是把「丢字节」从「可压的提示」里拆出来：
+闸关着且真有字节会丢时直接拒绝（exit 2）。
+
+## 5. 第一轮「记录不改」的四条，怎么裁决的
 
 | 记录项 | 裁决依据 | 结果 |
 |---|---|---|
@@ -187,7 +244,7 @@ IBM 的 `REDEFINES` / `DEPENDING ON` / `RENAMES` 都接受限定名，而跨组�
 
 ---
 
-## 5. 方法论：三件事值得留档
+## 6. 方法论：三件事值得留档
 
 1. **并行 + 独立克隆**。每个面拿不到别人的结论，于是「同一条链路的两端」被同时看见。
    第一轮的「标注 vs HOLES」、第二轮的「encode vs verify」「`find` 在两个方向上相反」
@@ -201,13 +258,13 @@ IBM 的 `REDEFINES` / `DEPENDING ON` / `RENAMES` 都接受限定名，而跨组�
 
 ---
 
-## 6. 回归
+## 7. 回归
 
 | 门 | 结果 |
 |---|---|
-| `moon test`（默认 wasm） | 1332 / 1332 |
-| `moon test --target wasm-gc` | 1332 / 1332 |
-| `moon test --target js` | 1332 / 1332 |
+| `moon test`（默认 wasm） | 1419 / 1419 |
+| `moon test --target wasm-gc` | 1419 / 1419 |
+| `moon test --target js` | 1419 / 1419 |
 | `moon check`（wasm / wasm-gc / js） | 0 错误 |
 | `moon fmt --check` | 干净 |
 | `moon build --target wasm` | 通过 |
@@ -217,20 +274,21 @@ IBM 的 `REDEFINES` / `DEPENDING ON` / `RENAMES` 都接受限定名，而跨组�
 新增 `pub fn layout_sync_warning_for(SyncSummary) -> String`。另有**值语义**变更（签名不变）：
 `FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 现在存唯一绝对路径。
 
-新增测试 237 条（1095 → 1332），分三批：
+新增测试 324 条（1095 → 1419），分四批：
 
 | 批 | 文件 | 条数 |
 |---|---|---|
 | 第一轮 | `review14_*`（13 个）+ `cmd/copybook/review14_*`（3 个）+ 改写的 `decimal_float_scale_test` | 92 |
 | 第二轮 | `review15_pa1..pa9`（9 个）、`review15_o1..o6`（6 个）、`review15_d1..d3`（3 个）、`review15_r1..r4`（4 个）、`cmd/copybook/review15_c1..c4`（4 个） | 137 |
 | 收敛复核 | `review15_confirm_test.mbt`（5 条）、`cmd/copybook/review15_confirm_wbtest.mbt`（3 条） | 8 |
+| 第四轮 | `review16_l1..l5`（6 个）、`review16_d1..d7`（7 个）、`review16_j1..j3`（3 个）、`review16_h1..h3`（3 个）、`review16_api_f3`、`cmd/copybook/review16_b1_*` | 87 |
 
 其中 12 条既有测试的**断言值**因契约变更而更新（`SIGN` 的合法拼写、`EDITED(n)` → 模式串、
 JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语义意图未变。
 
 ---
 
-## 7. 仍然无法裁决的（不是没看见）
+## 8. 仍然无法裁决的（不是没看见）
 
 1. **编辑型里的 `0` 算不算「数字位」**：`PIC 9(31)0` 被按「32 位数字位」拒绝，而 IBM 符号表
    把 `0` 归为插入字符。要改得先有《PICTURE clause》符号表原文；代码与
@@ -243,12 +301,21 @@ JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语
    属可读性取舍。
 5. **cp037 的 `0xCA`（U+00AD 软连字符）**在文本字段里被 decode 拒收，encode 侧同样拒收
    （同一判据的两处落点，不矛盾）；主机侧真实数据会不会出现无法验证。
+6. **`occurs = 0` 的手建 `FieldSpec` 被静默按 1 处理**（`declared_occurs = if spec.occurs <= 0 { 1 }`）：
+   parser 从不产出 0（`OCCURS 0 TO n` 的 occurs 是上界），只有手建到得了；把它当「默认值」
+   与当「非法」都能自圆其说。
+7. **`decode_records` 的 ODO 每记录重编译**：600 字段 + ODO 比同规模无 ODO 慢 12 倍
+   （3.8 ms/记录 vs 0.32 ms/记录），0.1.17 与 0.1.18 同速 —— 这是尚未优化的既有成本，
+   不是本轮回退；优化方向（只平移 ODO 之后的叶子 / 同 counts 连续记录复用）留待后续。
+8. **`encode_record` 对完全未知的键静默忽略**（`{"R.A":"AB","R.NOSUCH":"ZZ"}` → Ok）：
+   `field_value` 的「完整路径 → 裸路径 → 裸名」三级后备本身就要求 map 里存在不精确的键，
+   JSONL 侧另有 `unknown field key` 收口，判据该落在哪一层没有成文依据。
 6. **`77` 夹在 `01` 下属项中间**、**空组静默零宽消失**、**`OCCURS 1 TO 5` 之外的 `TO` 变体**：
    输入本身非法或零字节影响，正确行为（拒 vs 保留）无判据。
 
 ---
 
-## 8. 覆盖面（说清「没找到」才可信）
+## 9. 覆盖面（说清「没找到」才可信）
 
 - **第一轮**：parser/lexer 209 点、layout+output 38 点、codec 100 点、jsonl 85 点、CLI 48 点、
   文档 112 点。
@@ -261,9 +328,16 @@ JSON number 类型、裸名 → 绝对路径），全部在提交里可见，语
 
 ---
 
-## 9. 状态
+## 10. 状态
 
-`0.1.17` 与 `0.1.18` 均已发布到 mooncakes.io。文档同步：`CHANGELOG.md`（0.1.17 / 0.1.18 两条）、
+`0.1.17` / `0.1.18` / `0.1.19` 均已发布到 mooncakes.io。第四轮新增的文档同步：`API.md`（`compile_layout_with_counts(_mode)`、
+`LayoutIndex` / `RecordLayout.index`、`DecodeError::InvalidRecordLength`、
+`decode_records` 的 `whole_record_bytes?` 与「批量入口只挂空洞字节」、`decode_record_ordered`
+的静态列数、表格 `<null>`、`<Decimal scale … out of range>`、wasm-gc 上「丢字节」拒绝输出、
+`FieldLayout.is_group` 与组项合成 PIC、`find` 索引与过期回退、「已知差异」小节按 mbti 重写）、
+`FIDELITY.md` / `SCOPE.md` / `README.md` / `docs/implementation.md`（隐式重定义、ODO + float_mode、
+手建 PicClause 判据、错误类别）、`INVARIANTS.md`（P-19/P-21）、`PLAN.md` 与 `docs/DEMO.md`（1419）。
+另有：`CHANGELOG.md`（0.1.17 / 0.1.18 两条）、
 `API.md`（解析期拒绝、`Decimal` scale 域、符号半字节、`__float_hex` 三档、38 位守卫作用面、
 SYNC 标注判据与计数口径、`find` 四步、`SyncSummary.inserted_slack`、TYPE 列、
 `--out` 的 Win32 与内容同一性、帮助词位置、`--float-mode` 六拼写、`--format` 默认值、

@@ -6,6 +6,125 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.19] — 2026-12-14（第四轮评审 · 换面）
+
+前三轮审的是「同一份布局在两个入口上给出相反结论」。这一轮**换面**：审那些从未被
+专门看过的维度 —— 公开 API 表面（mbti / 文档 / 行为三方一致）、错误体系（可达性 /
+类别 / 位置）、性能与资源、跨后端差异、字段级文档、以及全部入口两两配对的一致性矩阵。
+修掉 24 条，测试 1332 → 1419。
+
+### Fixed — 静默错值（本轮最贵的三条）
+
+**含 ODO 的 copybook 上 `--float-mode ieee` 完全无效**：`compile_layout_with_counts`
+（运行期按 ODO 计数重编译布局的那个函数）在收尾写死 `float_mode: Hfp`。于是同一份
+带 `COMP-1` 的布局，只要里面有 `OCCURS DEPENDING ON`：
+
+```
+--float-mode ieee  + {"R.N":1,"R.T.F1(1)":1.5}  →  41 18 00 00（HFP）
+同字段去掉 ODO                                   →  3F C0 00 00（IEEE）
+decode 同一串 41 18 00 00                         →  0.046875
+verify 同一份文件                                 →  byte-identical roundtrip, exit 0
+```
+
+两侧同错所以 `verify` 是绿的。现在三个入口（decode / encode / render_jsonl）的重编译
+都带上 `layout.float_mode`。
+
+**多个 `01` 的隐式重定义在数据面不当视图**：`01 R1. 05 A PIC X(2). 01 R2. 05 N PIC 9(2).`
+是 IBM 的隐式重定义（文档一直这么写），但布局层只把游标归零，既不分配
+`redefine_group` 也不置 `is_redefining`。后果：
+
+```
+encode {"R1.A":"AB"}  →  F0 F0（把主视图字节覆盖成零，exit 0）
+decode C1 C2          →  record 0: invalid numeric at offset 0（整条报错）
+```
+
+显式 `REDEFINES` 的同形态是「视图失败置 Null、encode 跳过」。现在第 2 个及以后的
+`01` 与显式 `REDEFINES` 登记进同一张表，两条路径行为一致。
+
+**超范围指数在 JSONL 入径被换成 double 文本，非零值静默写成 0**：
+
+```
+{"R.A":1e-4095}（PIC 9(3)V99）→ exit 1  value has more fractional digits than the field allows
+{"R.A":1e-4096}                → exit 0  写 F0 F0 F0 F0 F0（0.00）
+```
+
+指数超过展开上限时旧代码回落到 `format_json_number(parse_double(...))`，而
+`parse_double("1e-4096")` 是 0。现在展开失败时保留**原文**，交回 encode：定点字段报
+`cannot parse '1e-4096' as a decimal number`，浮点字段命中 0.1.17 立的「非零字面量塌成
+0 一律报错」守卫，字符字段则原样保留 `1e-4096`（以前变成 `0`）。
+
+### Fixed — 崩溃（wasm 上 trap 即崩）
+
+| 入口 | 旧行为 |
+|---|---|
+| `hfp_decode_short` / `hfp_decode_long` 收 0/1/3/7 字节 | 越界读 → `RuntimeError`；现在返回 `0.0`（内部调用点已先判长度） |
+| `DecodeError::RecordRemainder(_, 0, _).to_display()`（`Show` 同源） | 除零 → `divide by zero`；现在只说「不是 0 的整数倍」 |
+| `Decimal::to_string` 的 `|scale|` 接近 Int32 两端 | `±2147483647` → `unreachable`；`Int32::MIN` → `-scale` 回绕、静默返回错值；`2e6` → 真的分配 200 万字符。现在 `|scale| > 4096` 印 `<Decimal scale N out of range>`，且 `render_jsonl` 把它写成 JSON 字符串（不是非法 JSON） |
+
+### Fixed — 两个入口给相反结论
+
+- **`decode_records(layout, b"", n)` → `Ok([])`**，而 `decode_record(l, b"")` → `Err(record too short)`，
+  API §4 的残缺口径表也要求 `total < record_length → RecordTooShort`。现在 `RecordTooShort(n, 0)`；
+  `record_length <= 0` 改用新变体 `InvalidRecordLength`（以前借用 `RecordTooShort`，
+  把「参数非法」说成「记录太短」）。
+- **`decode_record_ordered` 的列数按运行期布局给**，而文档承诺「恒等于 `layout.fields`」。
+  ODO 收缩时数组直接变短、下标整体前移：`CNT=1` 的记录 `[1][A][T]`，按下标 zip 会把
+  `TAIL` 的值读成 `R.T.X(2)`。现在按静态列回填、运行期不存在的元素置 `Null`。
+- **`roundtrip_check` 对 ODO 记录返回 `Ok(Some(9))`**：cover 取静态上界，`Some(9)` 是
+  「第一个不同字节的偏移」——而那条记录只有 0..8。CLI 侧 0.1.18 已按实际长度夹取，
+  库层没跟。现在 `Ok(None)`。
+- **表格里 `Null` 与空串都印空白**，而两者的 encode 结果相反（`null` 写默认零/空格、
+  空串在填空字段上被拒）。现在表格印 `<null>`。
+- **COMP-1/COMP-2 的 `Text` 单元格**：一次 parse 之后，表格印展开式
+  `0.00000000000000020852572085883626`、JSONL 印指数式 `2.0852572085883626e-16`（列宽 22→34）。
+  现在两处都走 `format_json_number`。
+- **`render_jsonl` 静默丢掉 ODO 富余元素键**：行 `{"R.CNT":"0","R.T.X(1)":"Q","R.TAIL":"T"}`
+  渲染成 `{"R.CNT":0,"R.TAIL":"T"}`（Q 消失），而 `render_table` 仍印 Q、`encode_record`
+  报 surplus 错误 —— 同一行三个结论。现在按原值写出，让 encode 用它已有的报错拒绝。
+- **手建 `occurs > 1` 布局的 JSONL 拒收 `R.A(1)`**（并「建议」用户改写成正是它自己拒收的形态），
+  于是 `decode → render_jsonl → parse → encode` 把三个元素全丢（`C1 C2 C3` → `40 40 40`）。
+  现在逐元素键被接受（`R.A` 仍兼容，写第一项）。
+
+### Fixed — 报告与诊断
+
+- **ODO 计数越界消息把表项的行号挂在对象名后面**：`(object 'R.CNT', line 6)` 而 `CNT` 在
+  第 5 行。现在指对象的声明行。
+- **NATIONAL 代理对错误在 encode 侧落进 `InvalidNumeric`**（decode 侧是 `InvalidNational`）：
+  `invalid numeric at offset 0: invalid UTF-16 surrogate pair`。现在两侧同类别、同文案前缀。
+- **CLI `encode` 的第二阶段错误不带行号**：一万行的文件里
+  `encode: invalid numeric at offset 0: value 9999 has 4 digits, field holds 3` 指不出哪行
+  （解析阶段与 `decode`/`verify` 都带）。现在 `encode: line 2: record 1: …`。
+- **JSONL 坏 JSON 只剩 `invalid JSON`**，而底层异常本来就带 `Invalid character '}' at line 1,
+  column 13`。现在带位置。
+- **wasm-gc 上 `decode --format jsonl --record-length N`（N 大于实际布局）把唯一的「尾部字节
+  被丢弃」告知整条压掉**：exit 0、正文里什么都没有、JSONL 里也没有承载键（空洞字节有
+  `__tail_hex`/`__filler_hex`，这条没有），16 字节文件被悄悄写成 10 字节。现在直接拒绝
+  输出（`exit 2`）——「丢掉字节」不属于可以压掉的提示。
+- **`layout_sync_inert_warning([])`** 以前拼出一句 `WARNING: 0 group item(s) … : .`，现在返回空串
+  （与 `layout_sync_warning_for` 同口径）。
+
+### Changed — 手建布局的判据与性能
+
+- **手建 `PicClause` 的宽度一致性**：`{category: Numeric, digits: 5, storage_digits: 0}` 以前被
+  接受成 **0 字节**（`COMP-3` 给 1 字节），报告照印 `9(5) DISPLAY`；`Alphanumeric` 的负宽度
+  （`-1`）也能进布局。现在 Numeric 要求 `storage_digits == digits + scale`（尾随 P 另算）、
+  其余类别同走 `checked_pic_width`。
+- **`RecordLayout::find` 加索引**：2000 字段上裸名命中 `0.624 ms → 0.3 µs`、未命中
+  `1.505 ms → 56 µs`、精确命中 `0.155 ms → <0.5 µs`（wasm release，2000 字段表）。四步语义不变。
+- **`decode_records` 默认只挂空洞字节**（`__tail_hex`/`__filler_hex` + `*_gap`），不再给每行
+  复制整条 `__record_bytes`：40004 B 记录 × 5000 行，进程峰值 1360.8 MB → 1159.8 MB
+  （−201 MB），输出 JSONL 逐字节相同。单条入口仍是整条 `__record_bytes`；
+  `whole_record_bytes? = true` 可退回旧行为。
+- **JSONL 重复键判重改走 `@json.parse` 的 `reject_duplicate_keys`**：每行不再多一遍整行扫描，
+  5000 行 × 20 字段端到端 −9~11%；行为不变（含 `"__n\u0069bbles"` 与 `"__nibbles"` 判重）。
+
+### Added — 公开 API
+
+- `compile_layout_with_counts(specs, counts)`（原私有）与 `compile_layout_with_counts_mode(specs, counts, float_mode)`。
+- `LayoutIndex` 结构 + `RecordLayout.index`（`find` 的缓存索引；手建布局可留空，`find` 会回退到线性扫描）。
+- `DecodeError::InvalidRecordLength(Int32, Int32)`。
+- `decode_records(..., whole_record_bytes? : Bool)`。
+
 ## [0.1.18] — 2026-12-13（第十四轮评审 · 深水第二轮）
 
 第一轮修完 21 条之后，同一天又开了一轮**深水**：七个面（parser 深水、PIC/编辑型全符号面、

@@ -114,6 +114,48 @@ pub(all) struct RecordLayout {
   /// 所以把原始 spec 留在 RecordLayout 上。手建布局没有来源，留空数组 ——
   /// 行为与旧版一致（静态上界）。
   source_specs : Array[FieldSpec]
+  /// `find` 的预存索引（review16 L5，2026-12-14）。
+  ///
+  /// `find` 是「每条记录 × 每个字段」的公共前缀，旧实现每趟都
+  /// `f.path.to_lower()`（每字段一条新 String）、再对每字段
+  /// `strip_all_subscripts`（又一次分配）、第 3 步再全扫 `fields`。这里把
+  /// 三张表与四组小写串在**编译期**算一次，`find` 的第 1/2/3 步变成 O(1) 查表。
+  ///
+  /// 手建布局可以替换 `fields` / `all_fields`（`{ ..compiled, fields: [...] }`），
+  /// 索引就过期了；`LayoutIndex::is_fresh` 用长度 + 首/中/末原始路径做 O(1)
+  /// 新鲜度判据，过期时 `find` 退回逐字段实现（语义与旧版逐字相同）。
+  index : LayoutIndex
+}
+
+///|
+/// `RecordLayout::find` 的预存索引（review16 L5）。
+///
+/// 只读的加速表：由 `build_layout_index` 在编译期一次建好，`find` 只查不改。
+/// 三张 Map 的键都是**小写**字符串（与 `find` 的 `needle` 同一套规范化）。
+pub(all) struct LayoutIndex {
+  /// 小写完整路径 → `fields` 下标（首次出现）。
+  by_path : Map[String, Int32]
+  /// 剥掉**全部**尾随下标的小写路径 → 偏移最小的那条 `fields` 下标
+  /// （`fields` 按 offset 升序排序，所以「首次插入」就是「偏移最小」）。
+  by_stripped : Map[String, Int32]
+  /// 小写完整路径 → `all_fields` 下标。
+  by_all_path : Map[String, Int32]
+  /// 与 `fields` 同序的小写路径 / 小写裸名（第 4 步的扫描不再每次 `to_lower`）。
+  fields_lower_path : Array[String]
+  fields_lower_name : Array[String]
+  /// 与 `all_fields` 同序的小写路径 / 小写裸名。
+  all_lower_path : Array[String]
+  all_lower_name : Array[String]
+  /// **新鲜度指纹**：建索引时两个数组的长度与首/中/末**原始**路径。
+  /// 手建布局替换数组后这些值会变（长度先变；同长度时首中末几乎必变），
+  /// `find` 据此决定要不要退回逐字段实现。
+  fields_len : Int32
+  fields_first : String
+  fields_mid : String
+  fields_last : String
+  all_len : Int32
+  all_first : String
+  all_last : String
 }
 
 ///|
@@ -357,11 +399,80 @@ fn filler_occurs_multiple(
 /// `digits` 对数值类是**整数位**，对字符类是**字符数**；总位数 = digits + scale。
 fn checked_pic_width(width : Int64, pic : PicClause) -> Int32 raise ParseError {
   if width < 0L || width > 2147483647L {
+    // 消息里给出 PIC 的形状（`pic_type_name` 不依赖宽度公式，手建 pic 也能印）
     raise InvalidLayout(
-      "PIC \{pic.pic_text}: storage width \{width} is outside the Int32 range",
+      "PIC \{pic_type_name(pic)}: storage width \{width} is outside the Int32 range",
     )
   }
   width.to_int()
+}
+
+///|
+/// 数值 `PicClause` 的**自洽判据**（review16 L3，2026-12-14）。
+///
+/// `PicClause` 是 `pub(all)`，手建是项目承认的用法（见
+/// `manual_pic_layout_overflow_test` 等）。此前 `pic_byte_length` 只读
+/// `storage_digits`，`digits` / `scale` 完全不参与，于是
+///
+///     { category: Numeric, digits: 5, storage_digits: 0, usage: Display }
+///
+/// 被接受并给出 `byte_length = 0` —— 报告印 `9(5) DISPLAY` 却占 0 字节（COMP-3
+/// 版更隐蔽：算成 1 字节，按 5 位应是 3）。三个数是同一个 PIC 的三种投影，
+/// 不自洽就说明这份 `PicClause` 根本不是任何真实 copybook 能产出的形态。
+///
+/// 判据（`digits` = 整数位，`storage_digits` = 占存储的数字位数）：
+///   - **有整数位、无/正 scale**（`9(n)` / `9(n)V9(m)`）：三者完全确定，
+///     `storage_digits == digits + scale`；
+///   - **尾随 P**（`scale < 0`）：小数点在数字位右边，全部数字位仍占存储，
+///     所以 `storage_digits >= digits`（多出来的是 `V` 之后的小数位）；
+///   - **前导 P**（`digits == 0 && scale > 0`）：`scale = 前导P数 + storage`，
+///     所以 `1 <= storage_digits <= scale`；
+///   - **COMP-1 / COMP-2**：定长 4 / 8 字节，`digits` 和 `storage_digits` 是
+///     哨兵（parser 给全 0），不参与判据。
+///
+/// parser 路径恒自洽（`parser.mbt` 用同一套规则算出这三个数），所以这条判据
+/// 只拦手建 pic —— 它拦下的每一种形态都是「宽度由一个数决定、报告由另一个数
+/// 印出」的自相矛盾布局。
+fn check_numeric_pic_consistency(pic : PicClause) -> Unit raise ParseError {
+  match pic.usage {
+    Comp1 | Comp2 => ()
+    _ => {
+      let digits = pic.digits.to_int64()
+      let scale = pic.scale.to_int64()
+      let storage = pic.storage_digits.to_int64()
+      let label = if pic.pic_text == "" {
+        "Numeric PIC"
+      } else {
+        "PIC \{pic.pic_text}"
+      }
+      let explain = "storage_digits \{pic.storage_digits} is inconsistent with digits \{pic.digits} / scale \{pic.scale}"
+      if pic.digits < 0 || pic.storage_digits < 0 {
+        raise InvalidLayout(
+          "\{label}: \{explain}; digit counts cannot be negative",
+        )
+      }
+      if digits > 0L {
+        if scale >= 0L {
+          let expected = digits + scale
+          if storage != expected {
+            raise InvalidLayout(
+              "\{label}: \{explain}; expected \{expected} storage digit(s) for this category and scale",
+            )
+          }
+        } else if storage < digits {
+          raise InvalidLayout(
+            "\{label}: \{explain}; expected at least \{digits} storage digit(s) (trailing P does not drop stored digits)",
+          )
+        }
+      } else if pic.digits == 0 && scale > 0L {
+        if storage < 1L || storage > scale {
+          raise InvalidLayout(
+            "\{label}: \{explain}; expected 1..\{scale} storage digit(s) (leading P keeps the scale larger than the stored digits)",
+          )
+        }
+      }
+    }
+  }
 }
 
 ///|
@@ -395,7 +506,12 @@ fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
         // 6 字节、其后每个字段整体错位（而 N(3) / COMP 上又不加）。字符项
         // 根本没有符号位置，解析层现已拒绝该子句；这里不再「凭声明加字节」，
         // 保持「宽度只由字符数决定」这一条权威规则（手写 PicClause 亦然）。
-        Display => pic.digits
+        //
+        // **宽度同样要走 `checked_pic_width`**（review16 L3）：旧实现直接返回
+        // `pic.digits`，手建的 `{category: Alphanumeric, digits: -1}` 于是得到
+        // `byte_length = -1` —— 同一个函数里 Numeric 的负宽度会被拒，字符类
+        // 却放行，一份自相矛盾的布局就这样流到 decode/encode。
+        Display => checked_pic_width(pic.digits.to_int64(), pic)
         _ =>
           raise InvalidLayout(
             "PIC X/A cannot use numeric USAGE (COMP/COMP-3/COMP-1/COMP-2)",
@@ -411,8 +527,16 @@ fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
     // 不能用 `digits + scale`：`ZZ,ZZ9.99` 的 digits=5 scale=2 → 7，但实际
     // 宽度是 9（多了逗号和小数点）。`edited_storage_len` 把「展开后字符数」
     // 减去 V/P/S，正是两部分之和。
-    Edited => edited_storage_len(pic.pic_text)
-    Numeric =>
+    // 编辑型的宽度**由模式串逐字符决定**，`digits` 完全不参与，所以负宽度
+    // 只可能来自 Int32 回绕/异常输入；仍过一遍 `checked_pic_width`，与其余
+    // 分支同一个闸门（review16 L3）。
+    Edited =>
+      checked_pic_width(edited_storage_len(pic.pic_text).to_int64(), pic)
+    Numeric => {
+      // **三个投影必须自洽**（review16 L3）：`storage_digits` 决定字节数，
+      // `digits`/`scale` 决定值域与报告印刷。手建的
+      // `{digits: 5, storage_digits: 0}` 会得到 0 字节的 `9(5) DISPLAY`。
+      check_numeric_pic_consistency(pic)
       match pic.usage {
         Display => {
           // zoned decimal：每一位一个字节，符号盖在最后一字节的高半字节上。
@@ -453,6 +577,7 @@ fn pic_byte_length(pic : PicClause) -> Int32 raise ParseError {
         Comp1 => 4
         Comp2 => 8
       }
+    }
   }
 }
 
@@ -777,6 +902,12 @@ priv struct Builder {
   /// `OCCURS ... DEPENDING ON` 的**运行时实际次数**，键是小写完整路径。
   /// 空 map = 静态编译（按声明的上界展开；`layout` 子命令就是这种）。
   counts : Map[String, Int32]
+  /// 本趟编译的原始语法树（只读引用，不复制）。
+  ///
+  /// 只为 **报错措辞** 服务：ODO 计数越界时要把对象自己的声明行（`FieldSpec.line`）
+  /// 印出来，而对象与表项是两个不同的 `FieldSpec`（review16 L4）。放在这里而不
+  /// 预建名字→行号表，是因为这条路径只会在报错时走到：热路径上一个字段都不多查。
+  specs : Array[FieldSpec]
   /// 记录末尾的**高水位**（绝对偏移，Int64 防回绕）。
   ///
   /// REDEFINES 视图不推进 `cursor`，但视图可能比目标更长 —— 记录长度必须取
@@ -807,6 +938,33 @@ priv struct Builder {
 fn collect_redefine_groups(specs : Array[FieldSpec]) -> Map[String, Int32] {
   let entries : Array[(String, String?)] = []
   collect_redefine_entries(specs, "", entries)
+  // **多个 `01` 的隐式重定义也要进这张表**（review16 L2，2026-12-14）。
+  //
+  // IBM「REDEFINES clause」：When more than one level-01 entry is written
+  // subordinate to an FD entry, a condition known as implicit redefinition
+  // occurs. 第 2 个及以后的 01 与第 1 个共享同一段存储 —— 与显式
+  // `REDEFINES` 是同一件事，只差写法。旧实现只让 `cursor = 0`，**不登记**
+  // 共享组 id，于是 decode/encode 把它们当「并列的普通字段」：
+  // `encode_record(lay, {"R1.A":"AB"})` 会给 R2 的字段写默认值、覆盖主视图
+  // 的字节（C1 C2 → F0 F0，exit 0），`decode_record` 又把解不出的视图当主
+  // 视图整条报错（显式形态是置 Null）。
+  //
+  // 登记进同一张表之后，`compile_field` 的 `groups.get(path)` 自动给它们
+  // 同一个组 id，`is_redefining = true` 也随之生效 —— decode/encode 的
+  // 「视图失败置 Null / 视图缺值跳过」判据**不需要改**就覆盖了它们。
+  //
+  // 只登记 **level-01** 顶层项：`05 A. 05 B.`（没有 01 的顶层项）是顺序
+  // 拼接，不是隐式重定义；77 是 WORKING-STORAGE 的独立项，同样不参与。
+  let mut implicit_base : String? = None
+  for spec in specs {
+    if spec.level != 1 {
+      continue
+    }
+    match implicit_base {
+      None => implicit_base = Some(spec.name)
+      Some(base) => entries.push((spec.name, Some(base)))
+    }
+  }
   let groups : Map[String, Int32] = Map([])
   let mut next_id = 1
   // 反复扫描直到不再新增，以处理"重定义链"（D→A→B）的顺序无关性。
@@ -962,6 +1120,11 @@ fn check_expansion_budget(
 ///
 /// `group_id` 由 `collect_redefine_groups` 预先分配好；0 表示不参与重定义。
 ///
+/// `view_declared`：本项**自身**就是一个重定义视图，但语法上没有 `REDEFINES`
+/// 子句 —— 只有「多个 `01` 的隐式重定义」这一种来源（review16 L2）。它只传给
+/// 顶层的那一项，向下继承由 `inherited_redefining` 负责（子项是视图、但不是
+/// 视图的声明者）。
+///
 /// 返回值是该字段**单次出现**占用的字节数。
 fn compile_field(
   b : Builder,
@@ -970,6 +1133,7 @@ fn compile_field(
   groups : Map[String, Int32],
   inherited_group : Int32,
   inherited_redefining : Bool,
+  view_declared : Bool,
 ) -> Int32 raise ParseError {
   let save = b.cursor
   let path = if path_prefix == "" {
@@ -988,7 +1152,12 @@ fn compile_field(
   }
   // 视图身份同样继承：REDEFINES 组的子项与组共享同一段字节，都是视图。
   // 目标字段的子项保持 false（目标是字节的原主）。
-  let is_redefining = spec.redefines is Some(_) || inherited_redefining
+  //
+  // `view_declared` 是「多个 01 的隐式重定义」里第 2 个及以后的顶层项
+  // （review16 L2）：它自己就是视图（declares_redefines 亦为 true），但没有
+  // `REDEFINES` 子句可读。
+  let declares = spec.redefines is Some(_) || view_declared
+  let is_redefining = declares || inherited_redefining
   // REDEFINES：把游标挪回目标字段的偏移，让两者共享同一段字节。
   //
   // **目标按"同父路径"查，不能按裸名**（2026-11-11 审计）：COBOL 的
@@ -1064,8 +1233,21 @@ fn compile_field(
       match b.counts.get(path.to_lower()) {
         Some(n) => {
           if n < spec.occurs_min || n > declared_occurs {
+            // **行号必须是对象自己的**（review16 L4，2026-12-14）：`spec` 是
+            // **含 ODO 的表项**，`dep` 是对象名。旧实现把表项的 `spec.line`
+            // 挂在对象名后面 —— 对象在第 2 行、表项在第 4 行时，用户按
+            // 「line 4」回 copybook 只会看到 `10 T OCCURS ... DEPENDING ON CNT.`，
+            // 那行没有对象，只有引用。
+            //
+            // 找不到对象时（手建 spec 可以写出「DEPENDING ON 一个不存在的
+            // 名字」）退回表项行号，但措辞改成 `table item on line N`：
+            // 报告不再声称那是对象的行。
+            let origin = match odo_object_line(b.specs, dep) {
+              Some(line) => "(object '\{dep}', line \{line})"
+              None => "(object '\{dep}', table item on line \{spec.line})"
+            }
             raise InvalidLayout(
-              "OCCURS DEPENDING ON '\{path}' has runtime count \{n}, outside the declared range \{spec.occurs_min} TO \{declared_occurs} (object '\{dep}', line \{spec.line})",
+              "OCCURS DEPENDING ON '\{path}' has runtime count \{n}, outside the declared range \{spec.occurs_min} TO \{declared_occurs} \{origin}",
             )
           }
           n
@@ -1183,7 +1365,7 @@ fn compile_field(
         level: spec.level,
         redefine_group: group_id,
         is_redefining,
-        declares_redefines: spec.redefines is Some(_),
+        declares_redefines: declares,
         is_synced: spec.is_synced,
         is_group: false,
       }
@@ -1255,7 +1437,9 @@ fn compile_field(
       // 本该 2 字节，却被算成 4 字节，decode 直接 RecordTooShort）。
       let save_max_before = b.max_end
       for child in spec.children {
-        let _ = compile_field(b, child, path, groups, group_id, is_redefining)
+        let _ = compile_field(
+          b, child, path, groups, group_id, is_redefining, false,
+        )
       }
       let mut inner = b.cursor - field_base
       // **OCCURS 组的元素尺寸取「目标跨度」与「视图末端」的较大者**
@@ -1428,7 +1612,7 @@ fn compile_field(
         level: spec.level,
         redefine_group: group_id,
         is_redefining,
-        declares_redefines: spec.redefines is Some(_),
+        declares_redefines: declares,
         is_synced: spec.is_synced,
         is_group: true,
       }
@@ -1534,9 +1718,39 @@ pub fn compile_layout(
 /// 使 ODO 后续字段的偏移与记录长度按实际 count 走（IBM「OCCURS DEPENDING
 /// ON clause」：超出对象当前值的occurrence 内容未定义，实际参与操作的只有
 /// `integer-1 .. 对象值` 这一段）。不再是「按上界静默展开」。
-fn compile_layout_with_counts(
+///
+/// **这只是 `compile_layout_with_counts_mode(specs, counts, Hfp)` 的薄包装**
+/// （2026-12-14 第十六轮评审 L1）：重编译同样要带浮点模式，否则含 ODO 的
+/// copybook 上 `--float-mode ieee` 会被这一趟悄悄换回 HFP（见新函数的说明）。
+/// 保留旧签名是为了不让既有调用点在一个版本里编译失败；它现在是 `pub`，
+/// 语义固定为 `Hfp`（IBM 主机默认），需要别的模式请直接调 `_mode` 变体。
+pub fn compile_layout_with_counts(
   specs : Array[FieldSpec],
   counts : Map[String, Int32],
+) -> RecordLayout raise ParseError {
+  compile_layout_with_counts_mode(specs, counts, Hfp)
+}
+
+///|
+/// 按运行时 `OCCURS ... DEPENDING ON` 实际次数 + 指定浮点表示重新编译布局。
+///
+/// **为什么 mode 必须进来**（第十六轮评审 L1，静默错值）：旧的重编译收尾
+/// 写死 `float_mode: Hfp`，于是
+///
+///     01 R. / 05 N PIC 9(1). / 05 T OCCURS 0 TO 3 TIMES DEPENDING ON N.
+///     / 10 F1 COMP-1.        +  --float-mode ieee
+///
+/// 上写出 `41 18 00 00`（HFP 1.5）并读回 `0.046875` —— 同一条 copybook 去掉
+/// ODO 却是 `3F C0 00 00`（IEEE）。`verify` 因为两侧同错还报 byte-identical。
+/// COMP-1/COMP-2 的字节是**数据源属性**（`RecordLayout.float_mode`），重编译
+/// 不是「换一份数据源」，所以必须沿用调用方声明的模式。
+///
+/// `counts` 的键与语义同 `compile_layout_with_counts`（小写完整路径 → 该 ODO
+/// 项当前元素数；缺项按声明上界）。
+pub fn compile_layout_with_counts_mode(
+  specs : Array[FieldSpec],
+  counts : Map[String, Int32],
+  float_mode : FloatMode,
 ) -> RecordLayout raise ParseError {
   if specs.length() == 0 {
     raise InvalidLayout("empty copybook: no fields")
@@ -1554,6 +1768,7 @@ fn compile_layout_with_counts(
     by_span: Map([]),
     exempt_spans: [],
     counts,
+    specs,
     max_end: 0L,
   }
   let mut record_name = ""
@@ -1575,6 +1790,15 @@ fn compile_layout_with_counts(
   let mut name_77 = ""
   // 有主项时，77 只是**可查询的独立项**，不进数据面（见下）。
   let has_primary = specs.any(fn(s) { s.level != 77 })
+  // 隐式重定义的「原主」= 第一个 level-01 顶层项（review16 L2）。它的名字就是
+  // `collect_redefine_groups` 里那批隐式视图的共同目标；其余 01 都是视图。
+  let mut implicit_base = ""
+  for s in specs {
+    if s.level == 1 {
+      implicit_base = s.name
+      break
+    }
+  }
   for spec in specs {
     let is_77 = spec.level == 77
     if !is_77 {
@@ -1603,7 +1827,12 @@ fn compile_layout_with_counts(
       b.max_end = 0
     }
     let leaf_mark = b.leaves.length()
-    let _ = compile_field(b, spec, "", groups, 0, false)
+    // **隐式重定义的视图身份**（review16 L2）：`collect_redefine_groups` 已经
+    // 把第 2 个及以后的 01 与第 1 个登记进同一个组，这里再把「本项自身就是
+    // 视图」这件事告诉 `compile_field` —— `spec.redefines` 上没有子句可读，
+    // 但语义与显式 `REDEFINES` 完全相同（整棵子树 is_redefining = true）。
+    let implicit_view = spec.level == 1 && spec.name != implicit_base
+    let _ = compile_field(b, spec, "", groups, 0, implicit_view, implicit_view)
     // **77 不进数据面**（2026-12-10 评审）：它是 WORKING-STORAGE 的独立项，
     // 不属于文件记录。留着它会让 decode/encode 把 77 的字节当成记录的一部分
     // （`field 'WS-FLAG' out of bounds` 就是这么来的），也让「记录长度只由
@@ -1667,8 +1896,9 @@ fn compile_layout_with_counts(
     byte_length: record_len.to_int(),
     fields: sorted_leaves,
     all_fields: sorted_all,
-    float_mode: Hfp,
+    float_mode,
     source_specs: specs,
+    index: build_layout_index(sorted_leaves, sorted_all),
   }
 }
 
@@ -1682,8 +1912,7 @@ pub fn compile_layout_with_float_mode(
   specs : Array[FieldSpec],
   float_mode : FloatMode,
 ) -> RecordLayout raise ParseError {
-  let base = compile_layout(specs)
-  { ..base, float_mode, }
+  compile_layout_with_counts_mode(specs, Map([]), float_mode)
 }
 
 ///|
@@ -1720,16 +1949,36 @@ pub fn compile_layout_with_float_mode(
 /// 目标解析依赖它** —— 源文件写 `DEPENDING ON N`（未展开路径 `R.T.N`），而
 /// 记录里的键是 `R.T.N(1)`；返回未展开条目会让按值求次数直接报
 /// `OCCURS DEPENDING ON object 'R.T.N' is missing from the row`。
+///
+/// ## 性能（review16 L5，2026-12-14）
+///
+/// 四步的**判据**一个字没变，但第 1/2/3 步改成查 `LayoutIndex` 里编译期建好的
+/// 表，第 4 步改用预存的小写串：不再「每字段一条新 String」。手建布局替换了
+/// `fields` / `all_fields` 时索引会过期，`LayoutIndex::is_fresh` 判出来后退回
+/// `find_linear`（0.1.17 的逐字段实现，语义逐字相同）。
 pub fn RecordLayout::find(
   self : RecordLayout,
   name : StringView,
 ) -> FieldLayout? {
   let needle = name.to_owned().to_lower()
+  let idx = self.index
+  if !idx.is_fresh(self) {
+    return find_linear(self, needle)
+  }
+  let nf = self.fields.length()
   // 1) 展开后的叶子：精确路径（含下标）
-  for f in self.fields {
-    if f.path.to_lower() == needle {
-      return Some(f)
+  match idx.by_path.get(needle) {
+    Some(i) => {
+      if i >= 0 && i < nf {
+        let f = self.fields[i]
+        if f.path.to_lower() == needle {
+          return Some(f)
+        }
+      }
+      // 索引与数组对不上（新鲜度指纹没抓到的极端替换）→ 逐字段实现兜底
+      return find_linear(self, needle)
     }
+    None => ()
   }
   // 2) 不带下标的路径 → 第一个元素（裸路径 = 第一项）
   //
@@ -1738,9 +1987,118 @@ pub fn RecordLayout::find(
   // `R.G.F(k)(j)`，只补一个 `(1)` 会让 `find("R.G.F")` 返回 None，而
   // `encode_record` 对同一个裸路径是认的（写到第一个元素）—— 同一条路径
   // 两个入口一个认一个不认。
+  //
+  // `by_stripped` 的「首次插入 = 偏移最小」由 `build_layout_index` 保证
+  // （`fields` 已按 offset 升序），与旧实现挑 `f.offset < cur.offset` 等价。
+  if !has_open_paren(needle) {
+    match idx.by_stripped.get(needle) {
+      Some(i) => {
+        if i >= 0 && i < nf {
+          let f = self.fields[i]
+          if strip_all_subscripts(f.path.to_lower()) == needle {
+            return Some(f)
+          }
+        }
+        return find_linear(self, needle)
+      }
+      None => ()
+    }
+  }
+  // 3) 未展开的声明路径 / FILLER / 组项
+  //
+  // **但「部分下标链」的残片不算**（同上）：叶级 OCCURS 摊平时会在
+  // `all_fields` 留下 `R.G.F(1)` 这种既不是记录键、也不是声明路径的中间形态，
+  // 把它当命中会让调用方拿到一个 `encode_record` 根本不认的路径。
+  //
+  // 「同一条路径是否真的在 `fields` 里」用 `by_path` 判（等价于旧实现的
+  // `fields_have_path` 全扫，键用已小写的 `all_lower_path[i]`，零分配）。
+  match idx.by_all_path.get(needle) {
+    Some(i) =>
+      if i >= 0 && i < idx.all_lower_path.length() {
+        let f = self.all_fields[i]
+        if f.path.to_lower() != needle {
+          return find_linear(self, needle)
+        }
+        if !(has_open_paren(f.path) &&
+          !idx.by_path.contains(idx.all_lower_path[i])) {
+          return Some(f)
+        }
+        // 残片：落到第 4 步（`all_fields` 的路径唯一，与旧实现的 `continue` 同效）
+      } else {
+        return find_linear(self, needle)
+      }
+    None => ()
+  }
+  // 4) 裸名与后缀匹配
+  //
+  // 扫描保留（名字/后缀是宽容匹配，建索引反而要 n 个键），但改成读预存的
+  // 小写串：每字段一次 `to_lower()` 的分配才是 0.1.17 的主要开销。
+  let mut i = 0
+  while i < idx.all_lower_name.length() {
+    if idx.all_lower_name[i] == needle {
+      let f = self.all_fields[i]
+      if f.name.to_lower() == needle {
+        return Some(f)
+      }
+      return find_linear(self, needle)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < idx.fields_lower_name.length() {
+    if idx.fields_lower_name[i] == needle {
+      let f = self.fields[i]
+      if f.name.to_lower() == needle {
+        return Some(f)
+      }
+      return find_linear(self, needle)
+    }
+    i = i + 1
+  }
+  let suffix = "." + needle
+  i = 0
+  while i < idx.all_lower_path.length() {
+    if idx.all_lower_path[i].has_suffix(suffix) {
+      let f = self.all_fields[i]
+      if f.path.to_lower().has_suffix(suffix) {
+        return Some(f)
+      }
+      return find_linear(self, needle)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < idx.fields_lower_path.length() {
+    if idx.fields_lower_path[i].has_suffix(suffix) {
+      let f = self.fields[i]
+      if f.path.to_lower().has_suffix(suffix) {
+        return Some(f)
+      }
+      return find_linear(self, needle)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// `find` 的**逐字段**实现（0.1.17 的原始四步，逐字保留）。
+///
+/// 两条路径会用到它：`(a)` 手建布局替换了 `fields` / `all_fields`（索引过期，
+/// `LayoutIndex::is_fresh` 判出来）；`(b)` 索引命中后与数组内容对不上（防御
+/// 分支，正常不会发生）。判据必须与加速路径**逐条等价** —— 保留原实现而不是
+/// 「在加速路径里写一份近似的」，就是为了让等价性一眼可查。
+fn find_linear(layout : RecordLayout, needle : String) -> FieldLayout? {
+  // 1) 展开后的叶子：精确路径（含下标）
+  for f in layout.fields {
+    if f.path.to_lower() == needle {
+      return Some(f)
+    }
+  }
+  // 2) 不带下标的路径 → 第一个元素（裸路径 = 第一项）
   if !has_open_paren(needle) {
     let mut best : FieldLayout? = None
-    for f in self.fields {
+    for f in layout.fields {
       let p = f.path.to_lower()
       if strip_all_subscripts(p) == needle {
         match best {
@@ -1755,38 +2113,34 @@ pub fn RecordLayout::find(
     }
   }
   // 3) 未展开的声明路径 / FILLER / 组项
-  //
-  // **但「部分下标链」的残片不算**（同上）：叶级 OCCURS 摊平时会在
-  // `all_fields` 留下 `R.G.F(1)` 这种既不是记录键、也不是声明路径的中间形态，
-  // 把它当命中会让调用方拿到一个 `encode_record` 根本不认的路径。
-  for f in self.all_fields {
+  for f in layout.all_fields {
     if f.path.to_lower() == needle {
       // 摊平留下的「部分下标链」（`R.G.F(1)` 之于 `R.G.F(1)(1)`）不是记录键，
       // 也不在声明里 —— 只有当同一条路径真的出现在 `fields` 里才算命中。
-      if has_open_paren(f.path) && !fields_have_path(self, f.path) {
+      if has_open_paren(f.path) && !fields_have_path(layout, f.path) {
         continue
       }
       return Some(f)
     }
   }
   // 4) 裸名与后缀匹配
-  for f in self.all_fields {
+  for f in layout.all_fields {
     if f.name.to_lower() == needle {
       return Some(f)
     }
   }
-  for f in self.fields {
+  for f in layout.fields {
     if f.name.to_lower() == needle {
       return Some(f)
     }
   }
   let suffix = "." + needle
-  for f in self.all_fields {
+  for f in layout.all_fields {
     if f.path.to_lower().has_suffix(suffix) {
       return Some(f)
     }
   }
-  for f in self.fields {
+  for f in layout.fields {
     if f.path.to_lower().has_suffix(suffix) {
       return Some(f)
     }
@@ -1795,9 +2149,150 @@ pub fn RecordLayout::find(
 }
 
 ///|
+/// 在编译期一次建好 `find` 的加速表（review16 L5，2026-12-14）。
+///
+/// ## 为什么必须有这张表
+///
+/// 0.1.17 的 `find` 每趟都做三件极贵的分配，且全部与字段数成正比：
+///
+///   1. 第 1 步逐字段 `f.path.to_lower()` —— 每字段一条新 `String`；
+///   2. 第 2 步再逐字段 `strip_all_subscripts` —— 又一次分配；
+///   3. 第 3 步用 `fields_have_path` 再全扫一遍 `fields`。
+///
+/// 实测（2000 字段、wasm release、200 次调用中位数）：裸名命中首字段
+/// 39 ms → 179 ms（+359%）、未命中 150 ms → 415 ms（+177%）。而这份索引
+/// 是**随布局编译一次**的固定成本，四条读值路径共用。
+///
+/// ## 三张表的语义
+///
+/// 与 `RecordLayout::find` 的四步一一对应（判据逐条保持原样）：
+///   - `by_path`：第 1 步（展开后叶子的精确路径）；
+///   - `by_stripped`：第 2 步（裸路径 = 第一个元素）。`fields` 按 offset
+///     升序，所以**首次插入**就是旧实现用 `f.offset < cur.offset` 挑出的那条；
+///   - `by_all_path`：第 3 步（未展开路径 / FILLER / 组项）。
+///
+/// 第 4 步（裸名与后缀匹配）保留扫描 —— 它是「宽容匹配」，用 Map 反而要
+/// 建 n 个名字键；但它改用这里预存的 `*_lower_name` / `*_lower_path`，
+/// 不再每字段 `to_lower()`。
+fn build_layout_index(
+  fields : Array[FieldLayout],
+  all : Array[FieldLayout],
+) -> LayoutIndex {
+  let by_path : Map[String, Int32] = Map([])
+  let by_stripped : Map[String, Int32] = Map([])
+  let fields_lower_path : Array[String] = []
+  let fields_lower_name : Array[String] = []
+  let mut i = 0
+  for f in fields {
+    let low = f.path.to_lower()
+    if !by_path.contains(low) {
+      by_path[low] = i.to_int()
+    }
+    // 第 2 步的键：剥掉**全部**尾随下标（嵌套 OCCURS 会把每层下标堆在尾部，
+    // `R.G.F(2)(2)` → `R.G.F`）。已存在就不覆盖：保持「偏移最小」。
+    let stripped = strip_all_subscripts(low)
+    if !by_stripped.contains(stripped) {
+      by_stripped[stripped] = i.to_int()
+    }
+    fields_lower_path.push(low)
+    fields_lower_name.push(f.name.to_lower())
+    i = i + 1
+  }
+  let by_all_path : Map[String, Int32] = Map([])
+  let all_lower_path : Array[String] = []
+  let all_lower_name : Array[String] = []
+  let mut j = 0
+  for f in all {
+    let low = f.path.to_lower()
+    if !by_all_path.contains(low) {
+      by_all_path[low] = j.to_int()
+    }
+    all_lower_path.push(low)
+    all_lower_name.push(f.name.to_lower())
+    j = j + 1
+  }
+  let nf = fields.length()
+  let na = all.length()
+  LayoutIndex::{
+    by_path,
+    by_stripped,
+    by_all_path,
+    fields_lower_path,
+    fields_lower_name,
+    all_lower_path,
+    all_lower_name,
+    fields_len: nf,
+    fields_first: if nf > 0 {
+      fields[0].path
+    } else {
+      ""
+    },
+    fields_mid: if nf > 0 {
+      fields[nf / 2].path
+    } else {
+      ""
+    },
+    fields_last: if nf > 0 {
+      fields[nf - 1].path
+    } else {
+      ""
+    },
+    all_len: na,
+    all_first: if na > 0 {
+      all[0].path
+    } else {
+      ""
+    },
+    all_last: if na > 0 {
+      all[na - 1].path
+    } else {
+      ""
+    },
+  }
+}
+
+///|
+/// 索引是否仍然描述 `layout` 当前的 `fields` / `all_fields`。
+///
+/// `RecordLayout` / `FieldLayout` 都是 `pub(all)`，手建布局普遍写成
+/// `{ ..compiled, fields: [...], all_fields: [...] }` —— 那是一次**整体替换**，
+/// 编译期建好的索引指向的是旧数组。判据取 O(1) 的三件事：
+///
+///   1. 长度（替换几乎必然改变长度）；
+///   2. 首 / 中 / 末**原始路径**（同长度替换也几乎必然改变其中之一）；
+///   3. `all_fields` 的长度与首末路径。
+///
+/// 比较的是**原始**路径（索引里存的也是原始路径），所以零分配。
+/// 判据保守的好处：**过期就退回逐字段实现**，语义与 0.1.17 逐字相同 ——
+/// 手建布局永远不会拿到「索引说没有、其实有」的假 None。
+fn LayoutIndex::is_fresh(self : LayoutIndex, layout : RecordLayout) -> Bool {
+  let nf = layout.fields.length()
+  let na = layout.all_fields.length()
+  if nf != self.fields_len || na != self.all_len {
+    return false
+  }
+  if nf > 0 {
+    let f = layout.fields
+    if f[0].path != self.fields_first ||
+      f[nf / 2].path != self.fields_mid ||
+      f[nf - 1].path != self.fields_last {
+      return false
+    }
+  }
+  if na > 0 {
+    let a = layout.all_fields
+    if a[0].path != self.all_first || a[na - 1].path != self.all_last {
+      return false
+    }
+  }
+  true
+}
+
+///|
 /// 把路径尾部的**全部**下标组剥掉：`R.G.F(2)(3)` → `R.G.F`，`R.T.A(1)` → `R.T.A`。
 ///
-/// 只服务 `RecordLayout::find` 的第 2 步：嵌套 `OCCURS` 把每层下标都堆在尾部
+/// 只服务 `RecordLayout::find` 的第 2 步与 `build_layout_index`：嵌套
+/// `OCCURS` 把每层下标都堆在尾部
 /// （`R.G.F(k)(j)`），只剥一层会让裸路径查不到。
 fn strip_all_subscripts(s : StringView) -> String {
   let mut out = s.to_owned()
@@ -1825,6 +2320,53 @@ fn strip_all_subscripts(s : StringView) -> String {
     out = out[0:cut].to_owned()
   }
   out
+}
+
+///|
+/// 在 `specs` 扁平表里找 `OCCURS ... DEPENDING ON` **对象**的声明行
+/// （review16 L4，2026-12-14）。
+///
+/// `DEPENDING ON` 写的是**同一个 copybook 里另一个数据项的名字**（IBM
+/// 「OCCURS clause」：`identifier-1` 是包含该 OCCURS 的那个记录里的整型项）。
+/// 报错要指向对象的声明，不是表项的声明 —— 后者只写了「DEPENDING ON CNT」，
+/// 用户按那行回 copybook 看不到任何值域信息。
+///
+/// 匹配顺序：**先精确完整路径**（parser 把 `DEPENDING ON CNT` 归一成
+/// `R.CNT`，手写的全路径也走这条），**再裸名**（手建 spec 写裸名时的兜底）。
+/// 裸名按文档顺序取**第一处**同名项 —— 与 `find` 第 4 步「名字匹配取第一个」
+/// 同一口径。
+///
+/// 找不到返回 `None`（手建 spec 可以写一个不存在的名字）；调用方退回表项行号，
+/// 并把措辞改成 `table item on line N`。
+fn odo_object_line(specs : Array[FieldSpec], dep : StringView) -> Int32? {
+  let needle = dep.to_owned().to_lower()
+  match odo_object_line_scan(specs, "", needle, true) {
+    Some(line) => Some(line)
+    None => odo_object_line_scan(specs, "", needle, false)
+  }
+}
+
+///|
+/// `odo_object_line` 的递归扫描：`want_path = false` 比较裸名，
+/// `true` 比较完整路径。两条都只认**第一个**命中（文档顺序）。
+fn odo_object_line_scan(
+  specs : Array[FieldSpec],
+  prefix : String,
+  needle : String,
+  want_path : Bool,
+) -> Int32? {
+  for spec in specs {
+    let path = if prefix == "" { spec.name } else { prefix + "." + spec.name }
+    let key = if want_path { path } else { spec.name }
+    if key.to_lower() == needle {
+      return Some(spec.line)
+    }
+    match odo_object_line_scan(spec.children, path, needle, want_path) {
+      Some(line) => return Some(line)
+      None => ()
+    }
+  }
+  None
 }
 
 ///|

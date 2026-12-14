@@ -35,11 +35,11 @@
 
 | 项 | 支持情况 | 判定点 / 说明 |
 |---|---|---|
-| 定长记录（RECFM=F，整文件等长） | ✅ 完整 | `decode_records` 按记录长度切分，尾部残留字节报 `RecordRemainder` |
-| `--record-length N` 覆盖记录长度 | ✅ | 布局长度小于 N 时，尾部字节不参与往返并在 stderr 明示 |
+| 定长记录（RECFM=F，整文件等长） | ✅ 完整 | `decode_records` 按记录长度切分，尾部残留字节报 `RecordRemainder`；**空数据报 `RecordTooShort`**，`record_length <= 0` 报 `InvalidRecordLength`（2026-12-14） |
+| `--record-length N` 覆盖记录长度 | ✅ | 布局长度小于 N 时，尾部字节不参与往返并在 stderr 明示；wasm-gc 写机读 JSONL 且确有字节被丢时改为拒绝输出（exit 2） |
 | 变长记录（RDW/BDW 头，RECFM=V/VB） | ❌ 不支持 | 需先剥离头部再喂入；本实现不解析记录头 |
 | 记录内含 `OCCURS DEPENDING ON`（行内变长） | ✅ 单行按对象值重编译布局 | 产出定长流；`encode` 拒绝长度不一致的行（`VariableRecordLength`），不写出自己读不回的文件 |
-| 一个文件多个记录型态（多个 `01`） | ✅ IBM 隐式重定义 | 所有 `01` 从同一存储起点 0 开始，记录长度取各 `01` 的最大值 |
+| 一个文件多个记录型态（多个 `01`） | ✅ IBM 隐式重定义 | 所有 `01` 从同一存储起点 0 开始，记录长度取各 `01` 的最大值；**第 2 个及以后的 `01` 是视图**：解不出置 `Null`、没给值不覆盖主视图（2026-12-14） |
 | `level-77` 独立项 | ✅ 解析并报告，**不进记录数据面** | 有 `01` 时记录长度只由 `01` 决定；只有全 77 的 copybook 才把 77 当记录 |
 | 字符编码 | EBCDIC cp037（仅此一种） | **ASCII 输入不在范围内**：不做编码探测，按 cp037 解释会得到错误字符且**不会报错**，应先转码 |
 | 字节序 | 大端（主机序） | 全部数值路径实现为显式大端 |
@@ -227,12 +227,13 @@
 |---|---|---|
 | `InvalidNumeric` | 非法数字半字节、前导填充非零、非法符号半字节、无符号字段出现负号、容量越界、**数值**宽度与 PIC 不符、scale 越界、ODO 计数越界（偏移指向计数项） | `packed leading pad nibble must be zero`、`value … has N digits, field holds M` |
 | `InvalidEbcdic` | 文本字段出现不可打印/控制字节 | `invalid EBCDIC byte 0x00 at offset 3` |
-| `InvalidNational` | NATIONAL 码元结构非法（奇数字节、孤立/错序代理对、码元容量越界） | `invalid national text at offset 1: truncated UTF-16BE surrogate pair` |
+| `InvalidNational` | NATIONAL 码元结构非法（奇数字节、孤立/错序代理对、码元容量越界）；**encode 侧同类**（2026-12-14） | `invalid national text at offset 1: truncated UTF-16BE surrogate pair` |
 | `TextNotEncodable` | 文本**写不出去**：cp037 表外字符、`PIC X/A` 宽度越界、cp037 表内但 decode 会拒收的码点 | `text is not encodable at offset 0: field 'R.X': text length 7 exceeds field width 4`；保证 encode 输出落在 decode 可接受集合内 |
-| `RecordTooShort` / `RecordRemainder` | 数据长度不足 / 不是记录长度整数倍 | 附总长与记录长 |
+| `RecordTooShort` / `RecordRemainder` | 数据长度不足（含空缓冲）/ 不是记录长度整数倍 | 附总长与记录长 |
+| `InvalidRecordLength` | `decode_records` 的 `record_length <= 0` | 参数非法，不是数据太短；旧实现误报 `RecordTooShort` |
 | `VariableRecordLength` | `OCCURS DEPENDING ON` 让各行不等长 | 拒绝写出自己读不回的文件 |
 | `InvalidBypass` | 旁路键（`__tail_hex` / `__filler_hex` / `__nibbles` / `__float_hex`）损坏或空洞无载体 | 不静默补 `0x40` |
-| `InvalidJson` | JSONL 行不是合法 JSON、**同一个对象里重复声明同一个键**、或单元格形态非法（数组/对象喂给标量字段） | `duplicate key 'R.B' at character 10: the same key already appears at character 2 of this JSON object …`（0.1.18；键按原文比较，嵌套对象同样查，数组里不同对象的同名键不算重复） |
+| `InvalidJson` | JSONL 行不是合法 JSON、**同一个对象里重复声明同一个键**、或单元格形态非法（数组/对象喂给标量字段） | `duplicate key 'R.B' at character 10: the same key already appears at character 2 of this JSON object …`（0.1.18；**键按解码后的名字判重**，`\u0042` 与 `B` 是同一个键；嵌套对象同样查，数组里不同对象的同名键不算重复） |
 | `FieldOutOfBounds` | 手工布局与实际宽度不符（防御性） | — |
 
 ---
@@ -246,7 +247,8 @@
 | 独立参考实现 | `scripts/gen_copybook_data.py`（Python，零共享代码）生成测试数据 |
 | 外部例题 | IBM `Slack bytes within records` 的 161 字节、Fujitsu EXAMPLE 7-29 的 SYNC 布局 |
 | 回退验证 | 关键回归「把实现改回旧行为即变红」逐条实测 |
-| 本轮专项 | `src/review14_parser_clause_test.mbt`（重复 / 残缺子句）、`src/review14_parser_odo_test.mbt`（`DEPENDING ON` 目标名）、`src/review14_parser_negative_value_test.mbt`（行首负数 `VALUE`）、`src/review14_c1_float_literal_collapse_test.mbt`（非零字面量塌陷）、`src/review14_c2_sign_nibble_b_test.mbt`（符号半字节 B）、`src/review14_c3_decimal_literal_domain_test.mbt`（38 位守卫的作用面）、`src/review14_c4_float_hex_invalid_cell_test.mbt`（旁路键与非法单元格）、`src/review14_layout_test.mbt` / `src/review14_table_width_wbtest.mbt`（报告口径）、`cmd/copybook/review14_out_path_win32_wbtest.mbt` / `review14_help_position_wbtest.mbt` / `review14_float_mode_contract_wbtest.mbt`（CLI） |
+| 第十四轮专项 | `src/review14_parser_clause_test.mbt`（重复 / 残缺子句）、`src/review14_parser_odo_test.mbt`（`DEPENDING ON` 目标名）、`src/review14_parser_negative_value_test.mbt`（行首负数 `VALUE`）、`src/review14_c1_float_literal_collapse_test.mbt`（非零字面量塌陷）、`src/review14_c2_sign_nibble_b_test.mbt`（符号半字节 B）、`src/review14_c3_decimal_literal_domain_test.mbt`（38 位守卫的作用面）、`src/review14_c4_float_hex_invalid_cell_test.mbt`（旁路键与非法单元格）、`src/review14_layout_test.mbt` / `src/review14_table_width_wbtest.mbt`（报告口径）、`cmd/copybook/review14_out_path_win32_wbtest.mbt` / `review14_help_position_wbtest.mbt` / `review14_float_mode_contract_wbtest.mbt`（CLI） |
+| 第十六轮专项 | `src/review16_l1_odo_float_mode_test.mbt`（ODO 重编译保留浮点模式）、`l2_implicit_redefines`（多个 `01` 视图）、`l3_manual_pic_width`（手建 PIC 自洽）、`l4_odo_line`（计数越界行号）、`l5_find_index`（索引语义）、`d1..d7`（记录长度、静态列数、COMP 文本、`<null>`、富余键、空数据、载体）、`h1..h3`（HFP 短输入、NATIONAL 代理对、实际 cover）、`j1..j3`（`PATH(i)` 键、坏 JSON 位置、重复键预筛）、`cmd/copybook/review16_b1_record_length_gate_wbtest.mbt`（wasm-gc 丢字节闸） |
 
 ---
 
@@ -254,6 +256,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| 未发版（第十六轮） | 2026-12-14 | 第四轮评审的文档收口。**公开 API**：`compile_layout_with_counts(_mode)` 公开、`LayoutIndex` + `RecordLayout.index`、`DecodeError::InvalidRecordLength`、`decode_records(..., whole_record_bytes?)`（默认只挂空洞载体）。**布局**：ODO 重编译保留 `float_mode`；多个 `01` 的第 2 个起登记为视图；手建 `PicClause` 的 `digits`/`scale`/`storage_digits` 必须自洽（负宽度同一条 `checked_pic_width`）；`find` 改查预存索引（四步判据不变）。**数据面**：`decode_record_ordered` 列数恒等于静态 `layout.fields`（ODO 收缩时置 `Null`）；`roundtrip_check` 的 cover 用实际布局长度；空数据 → `RecordTooShort`；`hfp_decode_short/long` 短输入返回 0；NATIONAL 代理对在 encode 侧归 `InvalidNational`。**显示 / JSONL**：表格 `Null` 印 `<null>`、COMP-1/2 的 `Text` 与 JSONL 同形、ODO 富余键不再被 `render_jsonl` 删除、手建 `occurs>1` 的 `PATH(i)` 键可解析、坏 JSON 带行列位置、重复键改由 `@json.parse(reject_duplicate_keys=true)` 预筛（转义拼写仍判重）、超范围指数不再静默变 0、encode 第二阶段错误带行号、wasm-gc 上 `--record-length` 真丢字节时拒绝输出 |
 | `0.1.18` | 2026-12-13 | 第十五轮评审（深水第二轮，18 条代码缺陷 + 文档收口）。**解析期收窄**：`SIGN` 语法按 IBM 收窄到 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`（裸 `SEPARATE` 与错序写法拒绝）；编辑型 PIC 上写任何 `SIGN` 拒绝；`88` / `66` 条目缺句点拒绝并点名级别号；`88` 不写 `VALUE` 拒绝；组项上的 `VALUE` 拒绝；编辑型 PIC 的位置判据补齐（`P` 连续段 / 至少 1 个数字位 / 逗号在小数点左侧 / `+`- 一段同字符在最左或最右端）；`DEPENDING ON` 的目标必须唯一解析且不可变址。**合法面变宽**：限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`）可用。**数据面**：`decode_record_ordered` 与 `decode_record` 同语义（重定义视图解不出即 `Null`）；浮点 `-0` 在 `render_table` / `to_display` / `Show` 上保真；`RecordLayout::find` 的查询域写成四步规则；`FieldSpec.occurs_depending_on` 与 `ConditionName.parent` 改存唯一绝对路径（值语义变更）；`SyncSummary` 新增 `inserted_slack`、新增 `layout_sync_warning_for`，SYNC 的 `NOTE:` 按「有没有真的插入 slack」分两支；组级 `OCCURS` 里 FILLER 的 SYNC 计数按祖先前缀的展开倍数。**JSONL / 报告**：重复 JSON 键解析期拒绝；`render_jsonl` 对同一行幂等、数值类字段再渲染仍是 JSON number、ODO 重编译失败时不编造 `null` 键；编辑型 TYPE 列回放源模式串。**CLI**：`--out` 补内容同一性判据；ODO 上 `--record-length` 的警告与 `verify` 的覆盖区间改用该记录的实际布局长度；`decode` 不再用记录级错误替换文件级错误；未知子命令带 `--help` 报 `unknown subcommand` |
 | `0.1.17` | 2026-12-13 | 第十四轮评审（拒收面扩张为主，一条合法面变宽）：重复的 `JUSTIFIED` / `BLANK WHEN ZERO` 子句改为解析期拒绝；残缺的 `BLANK` / `BLANK WHEN` 不再被当成完整子句；numeric-edited `PIC` 配数值 `USAGE` 拒绝；字符类 PIC（`A`/`X`/`N`）里的 `S` / `V` / `P` 拒绝；`OCCURS ... DEPENDING ON` 的目标名必须真实存在；自由格式里行首的负数 `VALUE` 字面量改为**合法**。数据面：非零浮点字面量塌成 0 一律报错（HFP 与 IEEE 两侧）、`Decimal` 的极端 scale 落成真 denormal 或报错、无符号字段的符号半字节收敛到 10/12/14/15（B 与 D 同判据）、>38 位数字字面量的守卫只作用于定点字段。报告面：SYNC 逐行标注改按「起点前一字节是否被非视图字段覆盖」判、`affected_leaves` 按展开后的叶子出现次数计、TYPE 列宽 `max(16, …)`、非 BMP 宽字符记 2 列。CLI：`--out` 补 Win32 语法归一（尾随空格/尾随点/`\\?\`/盘符相对）、`--help` 在键位上生效、`--float-mode` 六种拼写与 `decode --format` 默认值写进文档、wasm-gc 上 Advisory 的落点按 `has_stderr || !machine_output` 订正 |
 | `0.1.16` | 2026-12-13 | 第十二轮评审（范围升降各三条）：`VALUE` 的 10..18 位整数字面量不再被误判为超长级别号；`OCCURS ... DEPENDING ON` **缺 identifier**（`DEPENDING ON.`）改为解析期报错（旧实现静默退化成定长；「目标名写错但存在与否」这一半是 0.1.17 才拒的）；序号区 5 位/右对齐与列 7 `/` 的定长文件走失败兜底；`BLANK WHEN ZERO` 在字符项上改为拒绝；`CR`/`DB` 重复或不在最右端改为拒绝；`Numeric` 的 scale 域按类别推导（`COMP-3` 到 31），编辑型跳过；JSONL 有效数字 >38 位改为拒绝该行（旧实现经 `Double` 静默舍入） |

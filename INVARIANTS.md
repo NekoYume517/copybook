@@ -442,16 +442,20 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 ### P-17 同一个 JSON 对象里重复的键不可能是有效信息（0.1.18）
 
 **陈述**：重复键在 `parse_jsonl_row` 阶段拒绝（`InvalidJson`），消息给出两个
-字符位置；键按原文比较；嵌套对象同样查；数组里不同对象的同名键不算重复。
+字符位置；**键按解码后的名字比较**（`"a"` 与 `"\u0061"` 是同一个键，转义拼写
+同样判重）；嵌套对象同样查；数组里不同对象的同名键不算重复。
 
 **为什么需要**：`core/json` 取后者，于是 `{"R.B":1,"R.B":2}` 会静默编码成 2 ——
 写这一行的人以为自己表达了 `1` 和 `2` 两件事。与「缺键 = 数据缺失」同族：
 编码器不替调用方猜。
 
 **判据**：RFC 8259 的「object 名字应当唯一」（写成 MUST/SHOULD 的分歧在这里不
-重要 —— 静默取一个值已经足够构成拒收理由）。
+重要 —— 静默取一个值已经足够构成拒收理由）。2026-12-14 起判重本身由
+`@json.parse(reject_duplicate_keys=true)` 在解析时顺手完成，只有它真的报
+`DuplicateKey` 才回头跑带位置的诊断扫描；裁决与消息不变。
 
-**锁**：`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）。
+**锁**：`src/review15_r1_jsonl_dup_key_test.mbt`（7 条）、
+`src/review16_j3_dup_key_prescreen_test.mbt`（6 条，含转义拼写与嵌套容器）。
 
 ### P-18 `--out` 与输入的内容同一性（0.1.18）
 
@@ -481,3 +485,42 @@ HFP / IEEE（`COMP-1` 为 binary32、`COMP-2` 为 binary64）时，若幅值非�
 
 **处置**：`API.md` 第 6 节加 `### 6.1` / `### 6.2` 两个标题；三处引用改为指向小节名。
 没有加测试 —— 文档引用的完整性不在测试可达范围内，这一点如实记在这里。
+
+## 2026-12-14 第十六轮：三条可测的等价
+
+### P-19 `decode_record_ordered` 的列数等于静态 `layout.fields`
+
+**陈述**：无论 ODO 运行期收缩到几个元素，`decode_record_ordered(layout, rec)`
+返回的数组长度都等于 `layout.fields.length()`，顺序同静态布局；运行期不存在
+的元素是 `Null`，后面的列不前移。
+
+**为什么需要**：按静态列号 zip 的消费者（表格、导出器）此前会读到错位的值：
+`CNT=1` 的记录 `F1 C1 E3` 返回 3 列 `[1,"A","T"]`，`TAIL` 被读成
+`R.T.X(2)`，末字段凭空消失。
+
+**锁**：`src/review16_d2_ordered_odo_columns_test.mbt`（4 条，含 `CNT=0`、
+`CNT=1`、`CNT=3` 与静态列映射四种形态）。
+
+### P-20 批量入口的空洞载体与整条载体等价
+
+**陈述**：同一份数据，`decode_records`（默认只挂 `__tail_hex` /
+`__filler_hex`）与 `decode_record`（挂整条 `__record_bytes`）产出的行在
+`render_jsonl` 上逐字节相同，`encode_record` 回写的字节也相同 —— 包括把一个
+视图改成 `Null`、重新暴露空洞之后。
+
+**为什么需要**：少挂 200 MB 的整条副本不能以「某些编辑形态下丢字节」为代价；
+把视图改成 `Null` 是最容易暴露「静态载体必须覆盖比当前空洞更宽区间」的形态。
+
+**锁**：`src/review16_d7_gap_carrier_test.mbt`（7 条）。
+
+### P-21 `roundtrip_check` 的 cover 是实际布局长度
+
+**陈述**：`roundtrip_check(layout, record)` 只比较
+`RecordLayout::record_length_for_data(record)` 给出的前缀；ODO 记录短于静态
+上界时，静态上界之外的字节不参与比较，返回值不可能是越界偏移。
+
+**为什么需要**：`Some(offset)` 的契约是「第一个不同字节的偏移」。静态
+`byte_length = 9`、实际 6 字节的记录返回 `Ok(Some(9))`，调用方按这个下标定位
+坏字节会再越界一次。
+
+**锁**：`src/review16_h3_odo_roundtrip_test.mbt`（4 条，含上界形态与短记录拒绝）。

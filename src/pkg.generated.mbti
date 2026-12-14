@@ -10,6 +10,10 @@ pub fn align_scale(Decimal, Int32, Int32) -> Result[Decimal, DecodeError]
 
 pub fn compile_layout(Array[FieldSpec]) -> RecordLayout raise ParseError
 
+pub fn compile_layout_with_counts(Array[FieldSpec], Map[String, Int32]) -> RecordLayout raise ParseError
+
+pub fn compile_layout_with_counts_mode(Array[FieldSpec], Map[String, Int32], FloatMode) -> RecordLayout raise ParseError
+
 pub fn compile_layout_with_float_mode(Array[FieldSpec], FloatMode) -> RecordLayout raise ParseError
 
 pub fn decode_record(RecordLayout, BytesView) -> Result[Map[String, CellValue], DecodeError]
@@ -18,7 +22,7 @@ pub fn decode_record_ordered(RecordLayout, BytesView) -> Result[Array[CellValue]
 
 pub fn decode_record_strict(RecordLayout, BytesView) -> Result[Map[String, CellValue], DecodeError]
 
-pub fn decode_records(RecordLayout, BytesView, Int32) -> Result[Array[Map[String, CellValue]], DecodeError]
+pub fn decode_records(RecordLayout, BytesView, Int32, whole_record_bytes? : Bool) -> Result[Array[Map[String, CellValue]], DecodeError]
 
 pub fn ebcdic_char_to_unicode(Int32) -> Char
 
@@ -104,6 +108,7 @@ pub(all) suberror DecodeError {
   EncodeFailed(String)
   InvalidBypass(String)
   TextNotEncodable(Int32, String)
+  InvalidRecordLength(Int32, Int32)
   VariableRecordLength(Int32, Int32, Int32)
   InvalidJson(String)
 }
@@ -202,6 +207,23 @@ pub(all) struct GapCarrierReport {
   missing : Int32
 }
 
+pub(all) struct LayoutIndex {
+  by_path : Map[String, Int32]
+  by_stripped : Map[String, Int32]
+  by_all_path : Map[String, Int32]
+  fields_lower_path : Array[String]
+  fields_lower_name : Array[String]
+  all_lower_path : Array[String]
+  all_lower_name : Array[String]
+  fields_len : Int32
+  fields_first : String
+  fields_mid : String
+  fields_last : String
+  all_len : Int32
+  all_first : String
+  all_last : String
+}
+
 pub(all) enum PicCategory {
   Numeric
   Alphabetic
@@ -232,6 +254,7 @@ pub(all) struct RecordLayout {
   all_fields : Array[FieldLayout]
   float_mode : FloatMode
   source_specs : Array[FieldSpec]
+  index : LayoutIndex
 }
 pub fn RecordLayout::covered_bytes(Self) -> Int32
 pub fn RecordLayout::find(Self, StringView) -> FieldLayout?

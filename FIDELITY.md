@@ -120,6 +120,15 @@ IBM HFP 没有 IEEE 那种「负零是特殊值」的语义，但**符号位仍�
 | **`JUSTIFIED RIGHT` 的尾随空格**（补齐在左侧，尾随 0x40 / `00 20` 是数据） | 右侧 `FieldLayout` 不裁切：`decode` 对 JR 字段不 trim | `40 C1 C2 40 40` 被读成 `" AB"` 再右对齐重排成 `40 40 40 C1 C2`（L1 违约，2026-11-21 修复）；NATIONAL 同形 |
 | **旁路键在 JSONL 文本里的存活** | `render_jsonl` 对同一行**幂等**（0.1.18） | `render(parse(render(decode(x))))` 把 `__*_hex` / `__*_gap` 整块丢掉，第二次输出再喂 `encode` 被 CB-20-3 判成「数据缺失」并 `exit 1` —— 同一份数据两次导出不再逐字节相同 |
 
+**批量入口的载体只带空洞字节（2026-12-14）**：`decode_records` 默认
+（`whole_record_bytes=false`）不再给每行复制整条 `__record_bytes`，只挂
+`__tail_hex` / `__filler_hex` 与配套 `__tail_gap` / `__filler_gap`；布局没有静态
+空洞时一个都不挂。两套载体对 `render_jsonl` 与 `encode_record` 等价（同一份
+40004 B × 5000 行数据输出 JSONL 逐字节相同，`decode` 全链路峰值少 201 MB）。
+单条入口 `decode_record` / `decode_record_strict` / `roundtrip_check` 仍挂整条
+`__record_bytes`；需要旧形态的调用方传 `whole_record_bytes=true`。回归：
+`src/review16_d7_gap_carrier_test.mbt`。
+
 **负零为什么单独列一行**：整数型的 `0` 与 `-0` 数值相等，但 zoned / packed 的符号半字节不同，字节也就不同。走 `decode → JSONL → encode` 时，文本这一环靠不住——JSON 的数字是 double，`-0` 经核心 JSON 词法后原文不保留，放手写的 `-0` 也可能被折叠成 `0`。所以 **JSONL 里的 `__nibbles.sign` 是符号的权威来源**：`0xD` 就是负号，**系数为 0 且文本是负零（`-0`）或缺键时**同样生效。修复前这条旁路只被当作"写回哪个半字节"的提示，`decode` 出 `-0`、`encode` 回 `+0`，而 `verify`（内存路径，`Decimal.negative` 没丢）还报 `byte-identical roundtrip` —— 两条路径互相矛盾。回归测试在 `src/negative_zero_test.mbt`，同时锁定文本链路与 `verify` 两条路径的结论一致。
 
 **「系数为 0」的边界要写清**（CB-22-5，2026-11-27 审计）：`sign` 只在 decode
