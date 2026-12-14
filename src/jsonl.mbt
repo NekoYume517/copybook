@@ -732,12 +732,12 @@ fn jsonl_cell_from_json(
 fn layout_with_odo_counts_from_json_line(
   layout : RecordLayout,
   line : String,
-) -> RecordLayout? {
+) -> Result[RecordLayout?, String] {
   if !layout_has_odo(layout) {
-    return None
+    return Ok(None)
   }
   let parsed = try @json.parse(line, preserve_number_repr=true) catch {
-    _ => return None
+    _ => return Ok(None)
   } noraise {
     v => v
   }
@@ -746,14 +746,14 @@ fn layout_with_odo_counts_from_json_line(
       let pairs : Array[(String, String)] = []
       collect_odo_pairs(layout.source_specs, "", pairs)
       if pairs.length() == 0 {
-        return None
+        return Ok(None)
       }
       let tmp : Map[String, CellValue] = Map([])
       for pair in pairs {
         let (_, dep_ref) = pair
         let dep = match layout.find(dep_ref) {
           Some(f) => f
-          None => return None
+          None => return Ok(None)
         }
         let jv = match obj.get(dep.path) {
           Some(j) => Some(j)
@@ -763,17 +763,17 @@ fn layout_with_odo_counts_from_json_line(
           Some(j) =>
             match jsonl_cell_from_json(dep, j) {
               Ok(cell) => tmp[dep.path] = cell
-              Err(_) => return None
+              Err(msg) => return Err(msg)
             }
-          None => return None
+          None => return Ok(None)
         }
       }
       match layout_with_odo_counts_from_values(layout, tmp) {
-        Ok(l) => Some(l)
-        Err(_) => None
+        Ok(l) => Ok(Some(l))
+        Err(e) => Err(e.to_display())
       }
     }
-    _ => None
+    _ => Ok(None)
   }
 }
 
@@ -790,13 +790,14 @@ pub fn parse_jsonl_row(
       // 解析行为不变：mode=declare 的 surplus 键仍先解析成功、由 encode
       // 报错。
       match layout_with_odo_counts_from_json_line(layout, line) {
-        Some(effective) =>
+        Ok(Some(effective)) =>
           match
             parse_jsonl_row_indexed(effective, row_key_index(effective), line) {
             Ok(m) => Ok(m)
             Err(detail2) => Err(InvalidJson(detail2))
           }
-        None => Err(InvalidJson(detail))
+        Ok(None) => Err(InvalidJson(detail))
+        Err(odo_msg) => Err(InvalidJson(odo_msg))
       }
   }
 }
@@ -886,6 +887,27 @@ fn row_key_index(layout : RecordLayout) -> RowKeyIndex {
     }
     if !owners.contains(base) {
       owners.push(base)
+    }
+  }
+  // 模板布局（最小 ODO count）的 fields 只含已物化元素；名字/歧义判定必须
+  // 看完整声明，否则表内同名项被漏掉、裸键绕过歧义检查（review21）。
+  if layout.source_specs.length() > 0 {
+    let declared : Array[(String, String)] = []
+    collect_declared_leaf_names(layout.source_specs, "", declared)
+    for pair in declared {
+      let (name, base) = pair
+      base_paths[base] = true
+      let owners = match name_owners.get(name) {
+        Some(a) => a
+        None => {
+          let a : Array[String] = []
+          name_owners[name] = a
+          a
+        }
+      }
+      if !owners.contains(base) {
+        owners.push(base)
+      }
     }
   }
   { field_paths, name_owners, base_paths, }
@@ -1499,7 +1521,22 @@ fn parse_jsonl_row_indexed(
                 out[field.path] = FloatRaw(byte_value, bs)
               }
             } else if consistent {
-              out[field.path] = FloatRaw(f, bs)
+              if is_comp2 && layout.float_mode == Hfp {
+                match value_text {
+                  Some(text) =>
+                    if text != format_json_number(byte_value) {
+                      // 精确十进制文本与旁路字节一致但不是 decode 的近似
+                      // 显示文本：保留 Text，render/encode 才能原文保真
+                      // （review21）。
+                      out[field.path] = Text(text)
+                    } else {
+                      out[field.path] = FloatRaw(f, bs)
+                    }
+                  None => out[field.path] = FloatRaw(f, bs)
+                }
+              } else {
+                out[field.path] = FloatRaw(f, bs)
+              }
             } else if !valid_float_text {
               // 非法文本没有可与旁路比较的数值。保留 Text，让 encode_float
               // 走既有的显式错误；catch 用的占位 0.0 绝不能取得字节真值。

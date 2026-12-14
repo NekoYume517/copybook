@@ -703,10 +703,15 @@ pub fn render_jsonl(
             Some(11) | Some(13) => true
             _ => false
           }
-          let unsigned_bad_zero = !f.pic.signed &&
-            d.is_zero() &&
-            (d.negative || negative_nibble)
-          if field_accepts_nibbles(f) && !unsigned_bad_zero {
+          // encode 对无符号字段会归一负零、以及「值非负但 sign_nibble 为负」
+          // 的半字节到默认正号；render 必须与 encode 同源，不把这枚会被
+          // parse 拒绝的半字节写出去（review20/21）。
+          let unsigned_bad_sign = !f.pic.signed &&
+            (
+              (d.is_zero() && d.negative) ||
+              (negative_nibble && (d.is_zero() || !d.negative))
+            )
+          if field_accepts_nibbles(f) && !unsigned_bad_sign {
             match (d.sign_nibble, d.pad_nibble) {
               (None, None) => ()
               (sn, pn) => {
@@ -837,8 +842,21 @@ pub fn render_jsonl(
                 }
               None => ()
             }
-          // 静态布局里也没有：不是 ODO 富余键，不在这里发明行为。
-          None => ()
+          // 模板布局没有物化达到声明上界的 ODO 键：按完整声明的路径/
+          // 下标域判定，保留富余键让 encode 报 surplus（review21）。
+          None =>
+            match declared_indexed_path_pic(layout, k) {
+              Some(pic) =>
+                match row.get(k) {
+                  Some(v) =>
+                    obj[k] = match v {
+                      Text(s) => numeric_text_json(pic, s)
+                      _ => cell_to_json(v)
+                    }
+                  None => ()
+                }
+              None => ()
+            }
         }
       }
     }
@@ -930,14 +948,12 @@ pub fn render_jsonl(
 /// 手建 `FieldLayout` 的 `occurs > 1` 按元素展开为一列一个元素
 /// （review17 L4）：第 k 列取 `PATH(k)` 键、列头带下标、值用
 /// `field_value(elem, row)`，与 `decode_record` 的键集一致。
-pub fn render_table(
+fn append_table_columns(
   layout : RecordLayout,
-  rows : Array[Map[String, CellValue]],
-) -> String {
-  // 越界字段跳过；手建 occurs>1 按元素展开成列（正常 compile_layout 的
-  // 叶子已经摊平为 occurs==1，走 else 分支，输出与旧版逐字节相同）。
-  let col_fields : Array[FieldLayout] = []
-  let col_headers : Array[String] = []
+  seen_opt : Map[String, Bool]?,
+  col_fields : Array[FieldLayout],
+  col_headers : Array[String],
+) -> Unit {
   let record_length = layout.byte_length.to_int64()
   for field in layout.fields {
     if !render_field_in_bounds(field, record_length) {
@@ -953,14 +969,101 @@ pub fn render_table(
           occurs: 1,
           total_length: field.byte_length,
         }
-        col_fields.push(elem)
-        col_headers.push(elem.path)
+        let key = elem.path
+        let allowed = match seen_opt {
+          Some(seen) =>
+            if seen.contains(key) {
+              false
+            } else {
+              seen[key] = true
+              true
+            }
+          None => true
+        }
+        if allowed {
+          col_fields.push(elem)
+          col_headers.push(key)
+        }
         k = k + 1
       }
     } else {
-      col_fields.push(field)
-      col_headers.push(field.name)
+      let key = field.path
+      let allowed = match seen_opt {
+        Some(seen) =>
+          if seen.contains(key) {
+            false
+          } else {
+            seen[key] = true
+            true
+          }
+        None => true
+      }
+      if allowed {
+        col_fields.push(field)
+        col_headers.push(field.name)
+      }
     }
+  }
+}
+
+///|
+pub fn render_table(
+  layout : RecordLayout,
+  rows : Array[Map[String, CellValue]],
+) -> String {
+  // 越界字段跳过；手建 occurs>1 按元素展开成列。ODO：按每行实际 count
+  // 重编译布局，列取所有行实际元素路径的并集（review21；模板布局只含
+  // min count 时尤其必要），缺失列渲染 <null>。
+  let col_fields : Array[FieldLayout] = []
+  let col_headers : Array[String] = []
+  if layout_has_odo(layout) && rows.length() > 0 {
+    let seen : Map[String, Bool] = Map([])
+    // 静态布局的列先保留（既有表格列序与富余列行为）；再补每行实际
+    // recompile 出来、静态布局没有的列（模板布局）；最后补行里声明域内
+    // 但未物化的富余键列。
+    append_table_columns(layout, Some(seen), col_fields, col_headers)
+    for row in rows {
+      let actual = match layout_with_odo_counts_from_values(layout, row) {
+        Ok(l) => l
+        Err(_) => layout
+      }
+      append_table_columns(actual, Some(seen), col_fields, col_headers)
+    }
+    for row in rows {
+      for k, _ in row {
+        if k.length() >= 2 && k[0] == '_' && k[1] == '_' {
+          continue
+        }
+        if seen.contains(k) {
+          continue
+        }
+        match declared_indexed_path_pic(layout, k) {
+          Some(pic) => {
+            seen[k] = true
+            let (base, _) = split_index_suffix(k)
+            col_fields.push(FieldLayout::{
+              name: last_name_segment(base),
+              path: k,
+              offset: 0,
+              byte_length: 0,
+              occurs: 1,
+              total_length: 0,
+              pic,
+              level: 0,
+              redefine_group: 0,
+              is_redefining: false,
+              declares_redefines: false,
+              is_group: false,
+              is_synced: false,
+            })
+            col_headers.push(last_name_segment(base))
+          }
+          None => ()
+        }
+      }
+    }
+  } else {
+    append_table_columns(layout, None, col_fields, col_headers)
   }
   let ncol = col_fields.length()
   if ncol == 0 {

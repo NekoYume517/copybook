@@ -19,6 +19,27 @@
 // ============================================================================
 
 ///|
+/// 去掉十进制数字串尾随零并同步调整 `E10`（值不变）。用于在精确舍入前把
+/// 「同数值、更多尾随零」的文本规范化，避免仅因字面量长度误判回退（review21）。
+fn trim_decimal_trailing_zeros(digits : String, e10 : Int64) -> (String, Int64) {
+  let cs = digits.to_array()
+  let mut end = cs.length()
+  while end > 1 && cs[end - 1] == '0' {
+    end = end - 1
+  }
+  if end == cs.length() {
+    return (digits, e10)
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < end {
+    sb.write_char(cs[i])
+    i = i + 1
+  }
+  (sb.to_string(), e10 + (cs.length() - end).to_int64())
+}
+
+///|
 /// 解析已按浮点字面量文法校验过的十进制文本为 `(negative, digits, E10)`，
 /// 值为 `digits × 10^E10`（digits 去前导零，全零时为 `"0"`）。
 ///

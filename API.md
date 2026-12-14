@@ -950,7 +950,10 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
 - 当传入的是「最小 count 模板布局」（例如 CLI 对 ODO 声明上界超预算时的数据
   入口），`parse_jsonl_row` / `parse_jsonl_rows` 在解析失败后会按行内 ODO 对象值
   重编译布局并重试，使模板布局可用；正常静态布局的 surplus 键仍先解析成功
-  再由 encode 报错。
+  再由 encode 报错。0.1.24 起模板布局的名字/裸名歧义按 `source_specs` 的完整
+  声明判定，`render_jsonl` 保留声明域内的富余键（encode 报 surplus），
+  `render_table` 对 ODO 取实际列并集；模板解析优先报告 ODO 计数错误而不是
+  unknown key。
 
 ### 6.2 保留键（`__` 前缀）与解析错误面
 

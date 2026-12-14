@@ -680,7 +680,13 @@ fn emit_diag(kind : DiagKind, text : String) -> Unit {
   if !should_emit_diag_kind(kind, diag_enabled.val) {
     return
   }
-  let text = escape_diag_controls(text)
+  // 静态用法文本本来就以换行排版（不是用户输入），不能把它的换行转成
+  // 字面 \x0a（review21）。其余诊断仍整体转义。
+  let text = if text == usage_text() {
+    text
+  } else {
+    escape_diag_controls(text)
+  }
   match diag_sink.val {
     Some(buf) => buf.push(text)
     None => eprintln(text)

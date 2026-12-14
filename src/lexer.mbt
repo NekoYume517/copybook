@@ -365,8 +365,9 @@ fn chars_sub(cs : Array[Char], start : Int32, stop : Int32) -> String {
 }
 
 ///|
-/// 固定格式代码区是否以合法级别号开头（1-2 位数字 + 空白/句点）。
-/// 用于排除自由格式行首数字字面量（`123456 789.` / 独占一行的 `123456`）。
+/// 固定格式代码区是否像一条真正的数据描述项：`级别号 空白+ 名字起始字母`。
+/// 排除自由格式数值字面量行（`123456 05.` 的 `05.` 没有名字）；
+/// `123456 05 NAME.` 这种形状本质上与固定格式不可区分，但更少见。
 fn fixed_area_starts_with_level(
   cs : Array[Char],
   from : Int32,
@@ -381,10 +382,18 @@ fn fixed_area_starts_with_level(
     i = i + 1
   }
   let dlen = i - start
-  if dlen < 1 || dlen > 2 {
+  if dlen < 1 || dlen > 2 || i >= hi || !is_blank(cs[i]) {
     return false
   }
-  if i < hi && !is_blank(cs[i]) && cs[i] != '.' {
+  let mut k = i
+  while k < hi && is_blank(cs[k]) {
+    k = k + 1
+  }
+  if k >= hi {
+    return false
+  }
+  let c = cs[k]
+  if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
     return false
   }
   let mut n = 0
@@ -428,10 +437,10 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
         }
       }
       if all_digits && cs.length() >= 7 {
-        // 序号区 + 第 7 列指示符：非空白指示符（续行/注释/调试）可直接作
-        // 为定长信号；空白指示符必须要求列 8 起的代码区以**真正的级别号**
-        // 开头（1-2 位合法层级号 + 空白/句点）。纯 6 位数字行、`123456 789.`
-        // 这类自由格式 88/VALUE 字面量行不再误判为定长（review19/20）。
+        // 只有非空白的第 7 列指示符（续行/注释/调试）才可作为主判定的强
+        // 定长信号。空白指示符 + 代码区可能只是自由格式数值字面量
+        // （`123456 05.` 等）；真正的定长副本走自由格式失败后的
+        // numbered_fixed_plausible 兜底。
         let ind = cs[6]
         if ind == '-' || ind == '*' || ind == '/' || ind == 'D' || ind == 'd' {
           return (true, true, None)

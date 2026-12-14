@@ -738,9 +738,16 @@ fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
     match e.occurs_depending_on {
       Some(target_text) => {
         let target = target_text.to_upper()
-        // IBM：FILLER 不得被显式引用；多个 FILLER 时更不能静默取第一个
-        // （review20）。
-        if last_name_segment(target) == "FILLER" {
+        // IBM：FILLER 不得被显式引用（包括作为限定名的一段）；多个
+        // FILLER 时更不能静默取第一个（review20/21）。
+        let mut has_filler_seg = false
+        for seg in target.split(".") {
+          if seg.to_string().to_upper() == "FILLER" {
+            has_filler_seg = true
+            break
+          }
+        }
+        if has_filler_seg {
           raise SyntaxError(
             e.line,
             e.col,

@@ -562,6 +562,13 @@ parse→render 保留原文（不缩成 binary64 最短表示）；`__float_hex`
 载体；嵌套 OCCURS 的表区间按外层 occurrence 复制；`DEPENDING ON FILLER` 解析期
 拒绝。锁：`src/review20_test.mbt`、`cmd/copybook/review20_cli_wbtest.mbt`。
 
+**第二十一轮补充**：十进制文本先去掉尾随零再精确舍入（>10000 有效位显式报错）；
+HFP COMP-2 精确文本经 parse→render 保留原文；IEEE Text 的 `NaN`/`±Infinity`
+写固定 canonical 位模式；模板 ODO 布局的名字/歧义/富余键按 source_specs 的
+完整声明判定；render_table 对 ODO 取实际列并集；count=0 早退不跳过结构唯一性
+校验；自由格式定长主判定要求真实数据项形态。锁：`src/review21_test.mbt`、
+`cmd/copybook/review21_cli_wbtest.mbt`。
+
 ### P-23 手建 `FieldSpec` 的组级继承只补 `is_synced`，不补 `group_usage`
 
 **陈述**：`compile_layout` 从顶层向下把 `is_synced` 的 OR 传给子项（对 parse 产物

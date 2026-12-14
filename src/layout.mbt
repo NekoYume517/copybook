@@ -1688,21 +1688,26 @@ fn compile_field(
             i = i + 1
           }
         } else if occurs > 1 {
-          let mut i = leaf_mark
-          while i < b.leaves.length() {
-            let leaf = b.leaves[i]
+          // 先把本次组新增的源叶子弹出，再按原顺序展开追加（review21）。
+          // 旧实现对每个叶子 remove+insert，搬移尾部剩余源叶子 O(L²×N)。
+          let source : Array[FieldLayout] = []
+          while b.leaves.length() > leaf_mark {
+            match b.leaves.pop() {
+              Some(x) => source.push(x)
+              None => break
+            }
+          }
+          let mut idx = source.length()
+          while idx > 0 {
+            idx = idx - 1
+            let leaf = source[idx]
             if leaf.occurs > 1 {
               // 防御：不应到达；保留原样避免错位
-              i = i + 1
+              b.leaves.push(leaf)
               continue
             }
-            // 该叶子在单元素组内的相对偏移
             let rel = leaf.offset - field_base
-            // 剥出叶子既有的下标后缀（内层摊平写入的 "(j)(k)..."），
-            // 本层下标插在最前：X(j) 展开为 X(k)(j) —— 外层→内层顺序。
             let (base_path, inner_suffix) = split_index_suffix(leaf.path)
-            // 先移除原条目，再按出现序插入展开副本
-            let _removed = b.leaves.remove(i)
             let mut k = 1
             while k <= occurs {
               let expanded : FieldLayout = {
@@ -1712,27 +1717,18 @@ fn compile_field(
                 occurs: 1,
                 total_length: leaf.byte_length,
               }
-              // **摊平后的视图末端也可能越出组元素**（D3，2026-12-04 验收
-              // 修复）：`total = inner * occurs` 只按目标跨度累计，而视图本身
-              // 可能比 inner 长；第 k 个元素的视图末端是
-              // `field_base + rel + (k-1)*inner + leaf.byte_length`，记录长度
-              // 必须取它的高水位，否则字段表会报出“视图末端超过记录长度”的
-              // 自相矛盾布局。
               let expanded_end = expanded.offset.to_int64() +
                 expanded.byte_length.to_int64()
               if expanded_end > b.max_end {
                 b.max_end = expanded_end
               }
-              b.leaves.insert(i + (k - 1), expanded)
+              b.leaves.push(expanded)
               k = k + 1
             }
-            // 数组增长了 occurs-1；下一个源条目位置相应后移
-            i = i + occurs
           }
           // 豁免区间同样按元素复制（2026-11-17-b 审计）：递归期间登记的
           // `(组 id, 目标起点, 目标终点)` 只对第 1 个元素成立，第 k 个元素的
-          // 同一段存储整体平移 `(k-1)*inner`。只复制本次递归新增的条目
-          // （`span_mark` 之后），外层已登记的区间由外层自己负责平移。
+          // 同一段存储整体平移 `(k-1)*inner`。
           let added = b.exempt_spans.length() - span_mark
           if added > 0 {
             let mut k = 2
@@ -1816,6 +1812,155 @@ fn compile_field(
     b.cursor = save
   }
   span
+}
+
+///|
+/// 收集所有声明的基本叶子（非 FILLER、非 77）的 `(名字, 无下标完整路径)`。
+/// 不按 OCCURS 展开——条目数与声明数同阶，供模板布局恢复名字/歧义/富余键
+/// 判定（review21）。
+fn collect_declared_leaf_names(
+  specs : Array[FieldSpec],
+  prefix : String,
+  out : Array[(String, String)],
+) -> Unit {
+  for s in specs {
+    if s.level == 77 {
+      continue
+    }
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    if s.children.length() == 0 {
+      if s.pic is Some(_) && s.name.to_lower() != "filler" {
+        out.push((s.name, path))
+      }
+    } else {
+      collect_declared_leaf_names(s.children, path, out)
+    }
+  }
+}
+
+///|
+/// 不依赖运行期 count 的重复路径检查：在编译前发现同一父项下会产出同路径
+/// 的声明（review21）。补上 count=0 早退会跳过的结构校验。
+fn check_unique_declared_leaf_paths(
+  specs : Array[FieldSpec],
+) -> Unit raise ParseError {
+  let entries : Array[(String, String)] = []
+  collect_declared_leaf_names(specs, "", entries)
+  let seen : Map[String, Bool] = Map([])
+  for e in entries {
+    let key = e.1.to_lower()
+    if seen.contains(key) {
+      raise InvalidLayout(
+        "duplicate field path '\{e.1}': a record layout must give every decodable leaf a unique path",
+      )
+    }
+    seen[key] = true
+  }
+}
+
+///|
+fn parse_subscript_list(suffix : String) -> Array[Int32]? {
+  let cs = suffix.to_array()
+  let n = cs.length()
+  let out : Array[Int32] = []
+  let mut i = 0
+  while i < n {
+    if cs[i] != '(' {
+      return None
+    }
+    i = i + 1
+    let start = i
+    let mut v : Int64 = 0L
+    while i < n && is_digit_char(cs[i]) {
+      v = v * 10L + (cs[i].to_int() - '0'.to_int()).to_int64()
+      if v > 2147483647L {
+        return None
+      }
+      i = i + 1
+    }
+    if i == start || i >= n || cs[i] != ')' || v <= 0L {
+      return None
+    }
+    out.push(v.to_int())
+    i = i + 1
+  }
+  Some(out)
+}
+
+///|
+fn find_declared_leaf_info(
+  specs : Array[FieldSpec],
+  prefix : String,
+  want_lower : String,
+  dims : Array[Int32],
+) -> (PicClause, Array[Int32])? {
+  for s in specs {
+    if s.level == 77 {
+      continue
+    }
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    let dims2 : Array[Int32] = []
+    for d in dims {
+      dims2.push(d)
+    }
+    // 与 compile_field 的 expand_slots 同源：只有 occurs>1 或 ODO 才产出
+    // 下标维度；显式 OCCURS 1 不产。
+    if s.occurs > 1 || s.occurs_depending_on is Some(_) {
+      dims2.push(if s.occurs <= 0 { 1 } else { s.occurs })
+    }
+    if s.children.length() == 0 {
+      if s.pic is Some(pic) &&
+        s.name.to_lower() != "filler" &&
+        path.to_lower() == want_lower {
+        return Some((pic, dims2))
+      }
+    } else {
+      match find_declared_leaf_info(s.children, path, want_lower, dims2) {
+        Some(found) => return Some(found)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+///|
+/// 一个带下标的完整字段路径是否在声明的 COPYBOOK 结构里存在（不依赖模板
+/// 布局是否物化了该 count 的元素）。仅用于 ODO 富余键/渲染对账（review21）。
+fn declared_indexed_path_pic(layout : RecordLayout, key : String) -> PicClause? {
+  if layout.source_specs.length() == 0 {
+    return None
+  }
+  let (base, suffix) = split_index_suffix(key)
+  if suffix == "" {
+    return None
+  }
+  let want = base.to_lower()
+  match find_declared_leaf_info(layout.source_specs, "", want, []) {
+    Some(found) => {
+      let (pic, dims) = found
+      match parse_subscript_list(suffix) {
+        Some(idxs) =>
+          if idxs.length() != dims.length() {
+            None
+          } else {
+            let mut ok = true
+            for i, idx in idxs {
+              if idx < 1 || idx > dims[i] {
+                ok = false
+              }
+            }
+            if ok {
+              Some(pic)
+            } else {
+              None
+            }
+          }
+        None => None
+      }
+    }
+    None => None
+  }
 }
 
 ///|
@@ -1976,6 +2121,7 @@ pub fn compile_layout_with_counts_mode(
       seen_01[k] = true
     }
   }
+  check_unique_declared_leaf_paths(specs)
   let b = Builder::{
     cursor: 0,
     leaves: [],

@@ -502,3 +502,31 @@ CLI 文档检查；四面共报 15 条（含重复），去重并修掉 11 条�
 / `moon info` 干净。新增回归 11 条（`src/review20_test.mbt` 10 + `cmd/copybook/review20_cli_wbtest.mbt` 1）。
 Oracle 侧对 HFP COMP-2 12,024 条记录、HFP/IEEE COMP-1/2 各 20,000 条、COMP-3/zoned
 /COMP/COMP-5 各 3,000 条、跨入口 1,306 条均无差异；剩余缺陷集中在入口边界与性能。
+
+---
+
+## 14. 第二十一轮（2026-12-15，第九轮评审 · 收敛）
+
+评审对象 `0.1.23`，发行 `0.1.24`。四面反打模板布局、数值、解析布局与 CLI/文档；
+报告去重后修掉 **13 条**，测试 1493 → 1506。
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 1 | >1000 位十进制字面量静默回退 binary64（同值加尾随零后字节不同） | 规范化去尾随零；>10000 有效位显式报错 |
+| 2 | 带匹配 `__float_hex` 的精确 HFP COMP-2 文本 parse→render 被缩成最短文本 | consistent 分支在文本≠显示文本时保留 Text |
+| 3 | render_jsonl 对无符号非零 Decimal 的 B/D 半字节产出 parse 自拒行 | 与 encode 同源省略被归一的负号半字节 |
+| 4 | IEEE COMP-2 Text("NaN") 写 `...0001`，与 JSONL canonical 不同 | IEEE Text 的 NaN/±Infinity 直接写固定位模式 |
+| 5 | 模板布局裸键漏掉表内同名项，歧义检查失效、静默丢值 | row_key_index 从 source_specs 补全声明名/基路径 |
+| 6 | 模板布局 render 丢富余键、encode 放过 surplus | declared_indexed_path_pic 按声明域校验，render 保留、encode 报错 |
+| 7 | 模板布局 decode --format table 缺 ODO 列 | render_table 对 ODO 行重编译并取列并集（静态+实际+声明富余） |
+| 8 | 模板 ODO 计数非法/越界报 unknown field key | 区分不适用与计数错误并传播 |
+| 9 | count=0 早退跳过重复字段校验 | 编译前 check_unique_declared_leaf_paths |
+| 10 | 自由格式 `123456 05.`/`123456 1.` 仍误判定长 | 主判定要求“级别号+空白+字母名”，其余走 numbered 兜底 |
+| 11 | count>1 组展开 remove+insert O(L²×N) | 一次弹出源叶子后顺序追加 |
+| 12 | `DEPENDING ON FILLER.CNT` 绕过 FILLER 拒绝 | 检查目标路径每段 |
+| 13 | usage 错误路径多行被转义成字面 `\x0a` | emit_diag 对静态 usage_text 不转义 |
+
+验证：`moon test` 1506/1506（wasm），wasm-gc/js 同跑；check/fmt/info 干净。
+新增 13 条回归（`src/review21_test.mbt` 11 + `cmd/copybook/review21_cli_wbtest.mbt` 2）。
+独立 oracle 面继续未发现 HFP/IEEE/定点数值差异；本轮问题集中在 ODO 模板元数据、
+超长字面量与边界入口。

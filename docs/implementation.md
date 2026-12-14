@@ -461,3 +461,23 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | CLI big ODO | 数据命令在 flattening-limit 失败时用最小 count 模板；parse_jsonl_row 失败后按行内对象值重编译重试；layout 命令仍严格 | decode/verify/encode 全部 exit 1 |
 
 回归：`src/review20_test.mbt`（10 条）+ `cmd/copybook/review20_cli_wbtest.mbt`（1 条），总计 1493。
+
+## 20. 第二十一轮（第九轮评审）：模板元数据与数值边界
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| 长十进制字面量 | 去尾随零后精确舍入；>10000 有效位显式报错 | >1000 位静默回退 binary64，同值不同字节 |
+| HFP 精确文本 render | consistent 且文本≠显示文本时保留 Text | 转 FloatRaw 后缩成最短表示 |
+| 无符号非零负号半字节 | 与 encode 一致省略被归一的正负 | render 产 parse 自拒行 |
+| IEEE Text NaN | 固定 canonical 位模式 | `parse_double` 给出 `...0001` |
+| 模板 ODO 名字/歧义 | row_key_index 补入 source_specs 的声明名/基路径 | 表内同名项缺失，裸键丢值 |
+| 模板富余键 | declared_indexed_path_pic 按声明域判定；render 保留、encode 报 surplus | render 丢弃 / encode 放过 |
+| 模板表格列 | render_table 对 ODO 重编译取并集（静态+实际+声明富余） | 只输出模板 min count 列 |
+| 模板计数错误 | 区分不适用与计数错误并返回 | 误报 unknown field key |
+| count0 结构校验 | check_unique_declared_leaf_paths 编译前检查 | 早退跳过重复字段 |
+| 自由格式 6 位数字行 | 主判定要求“级别号+空白+字母名”；其余走 numbered 兜底 | `123456 05.` 误判定长 |
+| count>1 展开 | 弹出源叶子后顺序追加（线性） | remove+insert 平方级 |
+| `DEPENDING ON` 限定 FILLER | 路径任一段 FILLER 即拒 | `FILLER.CNT` 绕过 |
+| usage 多行 | emit_diag 对 usage_text 不转义 | 换行变字面 `\x0a` |
+
+回归：`src/review21_test.mbt`（11 条）+ `cmd/copybook/review21_cli_wbtest.mbt`（2 条），总计 1506。

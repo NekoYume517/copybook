@@ -6,6 +6,61 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.24] — 2026-12-15（第九轮评审 · 收敛）
+
+第二十一轮在 `0.1.23` 上反打模板布局/数值/解析/CLI 四面，去重后修掉 **13 条**，
+测试 1493 → 1506。
+
+### Fixed — 数值精度与入口
+
+- **超长十进制字面量（>1000 位）静默回退 binary64 舍入**：先去掉尾随零规范化
+  （1100 个尾随零与短字面量同值同字节），超过 10000 位有效数字时显式报
+  `decimal literal has N significant digits; exact float conversion supports at most 10000 digits`，
+  不再静默二次舍入。
+- **带匹配 `__float_hex` 的精确 HFP COMP-2 文本在 consistent 分支被转成 FloatRaw**：
+  render 缩成 binary64 最短文本；精确文本（与显示文本不同但字节一致）现在保留
+  Text，parse→render 原文与字节都保真。
+- **render_jsonl 对无符号非零 Decimal 的负号半字节**（B/D 但值非负）生成
+  parse_jsonl_row 自拒的行；与 encode 同源省略该被归一的半字节。
+- **IEEE COMP-2 的 Text("NaN") 经 API 写 `7ff8000000000001`**（宿主 payload），
+  与 JSONL 入口 canonical 不同；Text 的 `NaN`/`±Infinity` 在 IEEE 模式直接写
+  固定位模式（binary32/binary64）。
+
+### Fixed — ODO 模板与渲染
+
+- **模板布局裸键绕过歧义检查**：`row_key_index` 只看模板 fields（min count），
+  表内同名项缺失导致 `{"N":"AA"}` 丢弃；现在从 `source_specs` 补入全部声明叶子
+  的名字/基路径，模板下同样报 ambiguous。
+- **模板布局 render_jsonl 丢弃/encode_record 放过 ODO 富余键**：新增
+  `declared_indexed_path_pic` 按完整声明（路径 + 各维 OCCURS 上界）校验下标键；
+  render 保留声明域内但未物化的富余键，encode 报 surplus。
+- **decode --format table 在 big-ODO 模板下静默缺 ODO 列**：render_table 对
+  ODO 按每行实际 count 重编译布局并取列并集（模板静态列 + 实际列 + 声明域内
+  富余键列），缺列显示 `<null>`。
+- **模板解析的 ODO 计数非法/越界被报成 unknown field key**：
+  `layout_with_odo_counts_from_json_line` 区分「不适用」与「计数错误」，后者
+  直接返回计数错误文本。
+- **count=0 早退跳过子树重复字段校验**：新增 `check_unique_declared_leaf_paths`
+  在编译前按声明名检查重复路径，模板回退不能接受 layout 拒绝的 copybook。
+
+### Fixed — 解析 / 性能 / CLI
+
+- **自由格式 6 位数字行 + 形似级别号的第二字面量仍误判定长**（`123456 05.`/
+  `123456 1.`）：主判定对空白指示符要求代码区是“级别号 空白+ 字母开头名字”的
+  真实数据项形态；`05.`/`1.` 不含名字，不再触发；真正的固定格式仍由失败后的
+  `numbered_fixed_plausible` 兜底。
+- **count>1 的 OCCURS 组展开逐叶 remove+insert O(L²×N)**：改为一次弹出源叶子、
+  按原顺序追加展开副本；50k 源字段×10 的 500k 叶子不再平方级退化。
+- **`DEPENDING ON FILLER.CNT` 经限定名绕过 FILLER 拒绝**：检查目标路径每一段，
+  任一为 FILLER 即解析期拒绝。
+- **错误路径的多行 usage 被逃逸成字面 `\x0a`**：`emit_diag` 对静态 `usage_text()`
+  不转义（换行真实输出），用户输入诊断仍转义。
+
+### Tests / Docs
+
+- 新增 `src/review21_test.mbt`（11 条）与 `cmd/copybook/review21_cli_wbtest.mbt`（2 条）。
+- README/SCOPE/API/FIDELITY/INVARIANTS/implementation 同步测试数 1506 与上述契约。
+
 ## [0.1.23] — 2026-12-15（第八轮评审 · 收敛）
 
 第二十轮在 `0.1.22` 上做反打与独立 oracle 复核：四个面共报告 15 条，去重后

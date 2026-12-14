@@ -1171,6 +1171,35 @@ fn encode_float_bytes(
     }
     _ => ()
   }
+  // IEEE 的文档化非有限文本直接写固定位模式（review21）：同一 "NaN" 经
+  // API Text 与 JSONL 入口必须给出相同的 canonical quiet NaN，不依赖宿主
+  // parse_double 的 payload。
+  match v {
+    Text(s) =>
+      if mode == Ieee754 && (s == "NaN" || s == "Infinity" || s == "-Infinity") {
+        let bits : UInt64 = if double_precision {
+          if s == "NaN" {
+            0x7FF8000000000000UL
+          } else if s == "Infinity" {
+            0x7FF0000000000000UL
+          } else {
+            0xFFF0000000000000UL
+          }
+        } else if s == "NaN" {
+          0x7FC00000UL
+        } else if s == "Infinity" {
+          0x7F800000UL
+        } else {
+          0xFF800000UL
+        }
+        for i = 0; i < want; i = i + 1 {
+          let shift = (want - 1 - i) * 8
+          w.set(offset + i, ((bits >> shift) & 0xFFUL).to_int())
+        }
+        return Ok(())
+      }
+    _ => ()
+  }
   // **十进制源直接一次舍入到目标格式**（review18 C1）：Text / Decimal 若
   // 走下面的 Double 路径再进 Float::from_double / hfp_encode_short/long，
   // 就是「先舍到 binary64、再舍到 24/56 位」的二次舍入。目标为
@@ -1184,15 +1213,7 @@ fn encode_float_bytes(
         None
       } else {
         match parse_float_decimal_parts(s) {
-          Some(parts) =>
-            if parts.1.length() > 1000 {
-              // 极端长字面量：无法容忍超大 BigInt 时退回正确舍入的
-              // parse_double（binary64 一次舍入），仅在此超长输入上可能
-              // 出现目标精度二次舍入，属已声明的极端边界。
-              None
-            } else {
-              Some(parts)
-            }
+          Some(parts) => Some(parts)
           None =>
             return Err(
               InvalidNumeric(
@@ -1207,13 +1228,22 @@ fn encode_float_bytes(
     _ => None
   }
   match exact_parts {
-    Some(parts) if mode == Hfp || !double_precision =>
+    Some(parts) if mode == Hfp || !double_precision => {
+      let (digits, e10) = trim_decimal_trailing_zeros(parts.1, parts.2)
+      if digits.length() > 10000 {
+        return Err(
+          InvalidNumeric(
+            offset,
+            "decimal literal has \{digits.length()} significant digits; exact float conversion supports at most 10000 digits",
+          ),
+        )
+      }
       match
         encode_decimal_float_exact(
           offset,
           parts.0,
-          parts.1,
-          parts.2,
+          digits,
+          e10,
           double_precision,
           mode,
         ) {
@@ -1225,6 +1255,7 @@ fn encode_float_bytes(
         }
         Err(e) => return Err(e)
       }
+    }
     _ => ()
   }
   // **字面量「非零」这件事必须在塌成 double 之前记下来**（C1，第十四轮评审）：
@@ -2498,7 +2529,11 @@ fn check_odo_surplus_keys(
     if key.length() >= 2 && key[0] == '_' && key[1] == '_' {
       continue
     }
-    if !static_paths.contains(key) || actual_paths.contains(key) {
+    if !static_paths.contains(key) &&
+      declared_indexed_path_pic(static_layout, key) is None {
+      continue
+    }
+    if actual_paths.contains(key) {
       continue
     }
     let lower = key.to_lower()
