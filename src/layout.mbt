@@ -1870,6 +1870,10 @@ fn parse_subscript_list(suffix : String) -> Array[Int32]? {
     }
     i = i + 1
     let start = i
+    // 规范下标：十进制正整数且无前导零（`(01)` 不是合法键拼写）。
+    if i < n && cs[i] == '0' {
+      return None
+    }
     let mut v : Int64 = 0L
     while i < n && is_digit_char(cs[i]) {
       v = v * 10L + (cs[i].to_int() - '0'.to_int()).to_int64()
@@ -1891,7 +1895,7 @@ fn parse_subscript_list(suffix : String) -> Array[Int32]? {
 fn find_declared_leaf_info(
   specs : Array[FieldSpec],
   prefix : String,
-  want_lower : String,
+  want : String,
   dims : Array[Int32],
 ) -> (PicClause, Array[Int32])? {
   for s in specs {
@@ -1909,13 +1913,11 @@ fn find_declared_leaf_info(
       dims2.push(if s.occurs <= 0 { 1 } else { s.occurs })
     }
     if s.children.length() == 0 {
-      if s.pic is Some(pic) &&
-        s.name.to_lower() != "filler" &&
-        path.to_lower() == want_lower {
+      if s.pic is Some(pic) && s.name.to_lower() != "filler" && path == want {
         return Some((pic, dims2))
       }
     } else {
-      match find_declared_leaf_info(s.children, path, want_lower, dims2) {
+      match find_declared_leaf_info(s.children, path, want, dims2) {
         Some(found) => return Some(found)
         None => ()
       }
@@ -1935,7 +1937,7 @@ fn declared_indexed_path_pic(layout : RecordLayout, key : String) -> PicClause? 
   if suffix == "" {
     return None
   }
-  let want = base.to_lower()
+  let want = base
   match find_declared_leaf_info(layout.source_specs, "", want, []) {
     Some(found) => {
       let (pic, dims) = found
@@ -1982,12 +1984,12 @@ fn declared_key_target(
   }
   let entries : Array[(String, String)] = []
   collect_declared_leaf_names(layout.source_specs, "", entries)
-  let want = base.to_lower()
+  let want = base
   let has_dot = base.contains(".")
   let bases : Array[String] = []
   for e in entries {
     let (name, path) = e
-    if path.to_lower() == want || (!has_dot && name.to_lower() == want) {
+    if path == want || (!has_dot && name == want) {
       if !bases.contains(path) {
         bases.push(path)
       }
@@ -1997,7 +1999,7 @@ fn declared_key_target(
     return None
   }
   let bpath = bases[0]
-  match find_declared_leaf_info(layout.source_specs, "", bpath.to_lower(), []) {
+  match find_declared_leaf_info(layout.source_specs, "", bpath, []) {
     Some(found) => {
       let (pic, dims) = found
       let mut target = bpath
@@ -2027,8 +2029,25 @@ fn layout_is_odo_template(layout : RecordLayout) -> Bool {
   }
   let entries : Array[(String, String)] = []
   collect_declared_leaf_names(layout.source_specs, "", entries)
+  // FILLER-only 的 ODO 表没有可解码叶子（entries 里看不到），按 ODO 项本身
+  // 判定：该 ODO 表下没有任何声明叶子时一律按模板处理，让 parse 继续校验
+  // 运行期 count（review23）。
+  let pairs : Array[(String, String)] = []
+  collect_odo_spec_pairs(layout.source_specs, "", pairs)
+  for pair in pairs {
+    let odo_path = pair.0
+    let mut has_leaf = false
+    for e in entries {
+      if e.1 == odo_path || e.1.has_prefix(odo_path + ".") {
+        has_leaf = true
+      }
+    }
+    if !has_leaf {
+      return true
+    }
+  }
   for e in entries {
-    match find_declared_leaf_info(layout.source_specs, "", e.1.to_lower(), []) {
+    match find_declared_leaf_info(layout.source_specs, "", e.1, []) {
       Some(found) => {
         let (_, dims) = found
         if dims.length() > 0 {

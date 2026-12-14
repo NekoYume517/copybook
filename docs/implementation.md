@@ -481,3 +481,27 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | usage 多行 | emit_diag 对 usage_text 不转义 | 换行变字面 `\x0a` |
 
 回归：`src/review21_test.mbt`（11 条）+ `cmd/copybook/review21_cli_wbtest.mbt`（2 条），总计 1506。
+
+## 21. 第二十二轮（第十轮评审）：模板 ODO 别名、富余键与 HFP 等价拼写
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 模板 ODO 裸路径/裸名 | 识别模板（`layout_is_odo_template`）后解析前按行内 ODO 重编译；`declared_key_target` 映射到第一元素，parse→encode 与直接 encode 同字节 | 白名单接受但值不入 map，写空格 |
+| 模板 surplus parse/render | 声明域内未物化键写入 out（surplus 交 encode），render_jsonl 的 surplus/`!odo_resolved` 分支保留声明域键 | parse 报 unknown / render 丢键 |
+| 模板 ODO 重编译失败 | render_jsonl 保留声明域非保留键（不编造 null） | 删除行内元素键 |
+| HFP COMP-2 等价拼写 | `float_decimal_text_equals_display` 归一比较；等价拼写保留 FloatRaw 原字节 | 只有精确字符串相等才保留 |
+| 10000 位上限 | README/API/FIDELITY 文档明确写入 | 文档缺 |
+
+回归：`src/review22_test.mbt`（5 条），总计 1511。
+
+## 22. 第二十三轮（第十一轮评审）：规范键拼写与模板项判定
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 声明下标键 | 大小写精确匹配、下标无前导零；非规范拼写 unknown field key | 接受但按原拼写存 map，encode 静默丢值；大小写别名碰撞 |
+| 模板 ODO 对象 | 精确键查找；小写别名静态/模板同样拒绝 | 静态接受别名、模板报 missing |
+| FILLER-only ODO 模板 | 按 ODO 项本身判定，parse 校验 count | 漏判模板，缺失/越界 count 静默通过 |
+| parse 声明补循环 | 先跳过 out 已有键；精确下标键先、别名后，按 field_value 优先级取值 | 每键重建声明叶子表，普通布局 O(keys×leaves) 退化 |
+| render_jsonl 别名 | `row_value_for_target` 固定优先级（完整路径→裸路径→裸名），与表格同值 | 按 Map 插入序先到先得 |
+
+回归：`src/review23_test.mbt`（4 条），总计 1515。

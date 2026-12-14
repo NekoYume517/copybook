@@ -955,7 +955,10 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
   `render_table` 对 ODO 取实际列并集；模板解析优先报告 ODO 计数错误而不是
   unknown key。0.1.25 起模板布局在解析前按行内 ODO 对象值重编译，裸路径/裸名
   键映射到第一元素不再丢值；声明域内未物化的键解析入 out（surplus 由 encode
-  报错），render_jsonl 在 ODO 重编译失败时也保留这些声明域键。
+  报错），render_jsonl 在 ODO 重编译失败时也保留这些声明域键。0.1.26 起声明
+  下标键必须严格规范（字段路径大小写一致、下标无前导零）；裸路径/裸名的取值
+  优先级固定为「完整路径 → 裸路径 → 裸名」（与 field_value 同源），不依赖
+  Map 插入顺序。
 
 ### 6.2 保留键（`__` 前缀）与解析错误面
 

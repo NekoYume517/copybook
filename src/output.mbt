@@ -850,7 +850,7 @@ pub fn render_jsonl(
               Some(pair) => {
                 let (target, pic) = pair
                 if !obj.contains(target) {
-                  match row.get(k) {
+                  match row_value_for_target(row, target) {
                     Some(v) =>
                       obj[target] = match v {
                         Text(s) => numeric_text_json(pic, s)
@@ -876,7 +876,7 @@ pub fn render_jsonl(
           Some(pair) => {
             let (target, pic) = pair
             if !obj.contains(target) {
-              match row.get(k) {
+              match row_value_for_target(row, target) {
                 Some(v) =>
                   obj[target] = match v {
                     Text(s) => numeric_text_json(pic, s)
@@ -1031,6 +1031,24 @@ fn append_table_columns(
       if allowed {
         col_fields.push(field)
         col_headers.push(field.name)
+      }
+    }
+  }
+}
+
+///|
+/// 按 field_value 同一优先级（完整路径 → 裸路径 → 裸名）从行里取目标值。
+fn row_value_for_target(
+  row : Map[String, CellValue],
+  target : String,
+) -> CellValue? {
+  match row.get(target) {
+    Some(v) => Some(v)
+    None => {
+      let (base, _) = split_index_suffix(target)
+      match row.get(base) {
+        Some(v) => Some(v)
+        None => row.get(last_name_segment(base))
       }
     }
   }
