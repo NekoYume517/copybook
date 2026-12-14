@@ -339,7 +339,8 @@ $ copybook encode ... --float-mode ieee                                 # 文案
 同一判据覆盖库层的 `Decimal`（`Decimal::from_parts`）：`|scale| <= 308` 按最近偶数
 一次正确舍入（第五轮评审改为走规范十进制文本交给 `@string.parse_double`，不再用
 `pow10` 循环累乘；第十八轮起，IEEE binary32 与 HFP short/long 目标直接从十进制
-有理数用 BigInt 做一次正确舍入，避免经 binary64 的二次舍入；`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，
+有理数用 BigInt 做一次正确舍入，避免经 binary64 的二次舍入；文本先去尾随零，
+有效数字超过 10000 位显式报错；`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为 `3b282db34012b251`，
 与 JSONL `1e-23` 同字节），`scale = 309` 落成 binary64 的**真 denormal**（`--float-mode ieee` 下
 `{"R.D":1e-309}` → `00 00 B8 15 72 68 FD AF`），`|scale|` 超出 binary64 值域
 （`2000000000`、`-309`）报错，不再静默写 0 / `+Inf`；系数为 0 时任意 scale 仍是

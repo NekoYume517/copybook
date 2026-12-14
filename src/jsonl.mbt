@@ -511,6 +511,37 @@ fn int32_array_equals_bytes(xs : Array[Int32], bs : Bytes) -> Bool {
 /// **精确十进制 → 56 位 HFP** 重算文本字节并与旁路比较——只用 Double
 /// 相等会把 `8.0000000000000002` 误判成 8.0，让旧字节覆盖用户的精确编辑
 /// （review20）。
+
+///|
+/// 十进制文本与 `d` 的显示文本是否数值等价（尾随零/指数写法差异不影响）。
+/// `d` 的显示文本即 decode 写出的 `format_json_number(d)`。
+fn float_decimal_text_equals_display(text : String, d : Double) -> Bool {
+  let display = format_json_number(d)
+  if text == display {
+    return true
+  }
+  match parse_float_decimal_parts(text) {
+    Some(parts) => {
+      let (neg, digits, e10) = parts
+      let (dn, en) = trim_decimal_trailing_zeros(digits, e10)
+      match parse_float_decimal_parts(display) {
+        Some(dp) => {
+          let (dneg, dd, de) = dp
+          let (ddn, den) = trim_decimal_trailing_zeros(dd, de)
+          if dn == "0" && ddn == "0" {
+            neg == dneg
+          } else {
+            neg == dneg && dn == ddn && en == den
+          }
+        }
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+///|
 fn hfp_comp2_text_matches_bytes(
   text : String,
   byte_value : Double,
@@ -519,16 +550,21 @@ fn hfp_comp2_text_matches_bytes(
   if text == "NaN" || text == "Infinity" || text == "-Infinity" {
     return false
   }
-  if text == format_json_number(byte_value) {
+  if float_decimal_text_equals_display(text, byte_value) {
     return true
   }
   match parse_float_decimal_parts(text) {
-    Some(parts) =>
-      match
-        encode_decimal_float_exact(0, parts.0, parts.1, parts.2, true, Hfp) {
+    Some(parts) => {
+      let (neg, digits, e10) = parts
+      let (dn, en) = trim_decimal_trailing_zeros(digits, e10)
+      if dn.length() > 10000 {
+        return false
+      }
+      match encode_decimal_float_exact(0, neg, dn, en, true, Hfp) {
         Ok(xs) => int32_array_equals_bytes(xs, bs)
         Err(_) => false
       }
+    }
     None => false
   }
 }
@@ -765,7 +801,10 @@ fn layout_with_odo_counts_from_json_line(
               Ok(cell) => tmp[dep.path] = cell
               Err(msg) => return Err(msg)
             }
-          None => return Ok(None)
+          None =>
+            return Err(
+              "OCCURS DEPENDING ON object '\{dep_ref}' is missing from the row; the actual table extent cannot be determined",
+            )
         }
       }
       match layout_with_odo_counts_from_values(layout, tmp) {
@@ -782,13 +821,25 @@ pub fn parse_jsonl_row(
   layout : RecordLayout,
   line : String,
 ) -> Result[Map[String, CellValue], DecodeError] {
+  // 模板/缩小布局先按行内 ODO 对象值重编译到实际 count 再解析：否则先在
+  // min count 布局上成功解析，会丢掉裸名/裸路径映射到第一项的值
+  // （review22）。正常静态布局保留原有「先解析、失败才按实际 count 重试」
+  // 语义（surplus / 坏计数由此前测试锁定的路径处理）。
+  if layout_is_odo_template(layout) {
+    let effective = match layout_with_odo_counts_from_json_line(layout, line) {
+      Ok(Some(l)) => l
+      Ok(None) => layout
+      Err(msg) => return Err(InvalidJson(msg))
+    }
+    return match
+      parse_jsonl_row_indexed(effective, row_key_index(effective), line) {
+      Ok(m) => Ok(m)
+      Err(detail) => Err(InvalidJson(detail))
+    }
+  }
   match parse_jsonl_row_indexed(layout, row_key_index(layout), line) {
     Ok(m) => Ok(m)
     Err(detail) =>
-      // 模板布局（最小 ODO count）会让真实存在的元素键报 unknown；失败后
-      // 按行里的 ODO 对象值重编译并再试一次（review20）。正常静态布局的
-      // 解析行为不变：mode=declare 的 surplus 键仍先解析成功、由 encode
-      // 报错。
       match layout_with_odo_counts_from_json_line(layout, line) {
         Ok(Some(effective)) =>
           match
@@ -1084,7 +1135,8 @@ fn parse_jsonl_row_indexed(
         // 了 OCCURS 的命名约定。
         if !field_paths.contains(k) &&
           !name_owners.contains(k) &&
-          !base_paths.contains(k) {
+          !base_paths.contains(k) &&
+          declared_key_target(layout, k) is None {
           return Err(
             "unknown field key '\{escape_control_string_for_message(k)}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
           )
@@ -1243,6 +1295,27 @@ fn parse_jsonl_row_indexed(
               Ok(cv) => out[field.path] = cv
               Err(e) => return Err(e)
             }
+        }
+      }
+      // 声明域内但当前布局未物化的键（模板、surplus、裸名/裸路径别名）：
+      // 按声明解析成值并挂到实际键路径下，保证 parse→encode 不静默丢值，
+      // surplus 留给 encode 报错（review22）。
+      for k, jv in obj {
+        if k.length() >= 2 && k[0] == '_' && k[1] == '_' {
+          continue
+        }
+        match declared_key_target(layout, k) {
+          Some(pair) => {
+            let (target, pic) = pair
+            if !out.contains(target) {
+              let elem = synthetic_field_layout(target, pic)
+              match jsonl_cell_from_json(elem, jv) {
+                Ok(cv) => out[target] = cv
+                Err(e) => return Err(e)
+              }
+            }
+          }
+          None => ()
         }
       }
       // **超精度浮点旁路**（CB-21）：render_jsonl 在 HFP `COMP-2` 尾数低 3 位
@@ -1524,13 +1597,15 @@ fn parse_jsonl_row_indexed(
               if is_comp2 && layout.float_mode == Hfp {
                 match value_text {
                   Some(text) =>
-                    if text != format_json_number(byte_value) {
+                    if float_decimal_text_equals_display(text, byte_value) {
+                      // 显示值的等价写法：旁路字节是唯一能还原非 canonical
+                      // HFP 精度的载体，保留 FloatRaw。
+                      out[field.path] = FloatRaw(f, bs)
+                    } else {
                       // 精确十进制文本与旁路字节一致但不是 decode 的近似
                       // 显示文本：保留 Text，render/encode 才能原文保真
                       // （review21）。
                       out[field.path] = Text(text)
-                    } else {
-                      out[field.path] = FloatRaw(f, bs)
                     }
                   None => out[field.path] = FloatRaw(f, bs)
                 }

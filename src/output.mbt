@@ -843,20 +843,50 @@ pub fn render_jsonl(
               None => ()
             }
           // 模板布局没有物化达到声明上界的 ODO 键：按完整声明的路径/
-          // 下标域判定，保留富余键让 encode 报 surplus（review21）。
+          // 下标域判定，保留富余键让 encode 报 surplus（review21/22）。
+          // 裸路径/裸名别名映射到声明里的第一个元素键。
           None =>
-            match declared_indexed_path_pic(layout, k) {
-              Some(pic) =>
-                match row.get(k) {
-                  Some(v) =>
-                    obj[k] = match v {
-                      Text(s) => numeric_text_json(pic, s)
-                      _ => cell_to_json(v)
-                    }
-                  None => ()
+            match declared_key_target(layout, k) {
+              Some(pair) => {
+                let (target, pic) = pair
+                if !obj.contains(target) {
+                  match row.get(k) {
+                    Some(v) =>
+                      obj[target] = match v {
+                        Text(s) => numeric_text_json(pic, s)
+                        _ => cell_to_json(v)
+                      }
+                    None => ()
+                  }
                 }
+              }
               None => ()
             }
+        }
+      }
+    }
+    // ODO 重编译失败时保留声明域内的非保留键：不能把行里已有的元素值
+    // 静默从 JSONL 删除（review22 API §6.1）。
+    if static_has_odo && !odo_resolved {
+      for k in row.keys() {
+        if k.length() >= 2 && k[0] == '_' && k[1] == '_' {
+          continue
+        }
+        match declared_key_target(layout, k) {
+          Some(pair) => {
+            let (target, pic) = pair
+            if !obj.contains(target) {
+              match row.get(k) {
+                Some(v) =>
+                  obj[target] = match v {
+                    Text(s) => numeric_text_json(pic, s)
+                    _ => cell_to_json(v)
+                  }
+                None => ()
+              }
+            }
+          }
+          None => ()
         }
       }
     }

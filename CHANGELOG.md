@@ -6,6 +6,38 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.25] — 2026-12-15（第十轮评审 · 收敛）
+
+第二十二轮在 `0.1.24` 上反打模板布局/数值/解析/CLI 四面，修掉 **5 条**，
+测试 1506 → 1511。
+
+### Fixed
+
+- **模板布局的裸路径/裸名 ODO 键被接受却静默丢值**：row_key_index 在 0.1.24
+  把声明名加入白名单后，`parse_jsonl_row(tmpl, {"R.N":2,"R.T.A":"AB"})` 成功
+  但值不入 map、encode 写空格。现在识别模板/缩小布局（`layout_is_odo_template`：
+  声明上界路径未物化），先在解析前按行内 ODO 对象值重编译实际 count 布局；
+  裸路径/裸名经 `field_value` 映射到第一元素；未物化的声明键由
+  `declared_key_target` 挂到第一索引路径或保留为 surplus。
+- **模板布局的声明域富余键 parse 报 unknown、render 输出不可回读**：
+  parse 值循环后把声明域内未物化键解析入 out（surplus 交给 encode 报错）；
+  render_jsonl 的 surplus 分支与 `!odo_resolved` 分支都使用
+  `declared_key_target`（含裸别名映射到第一索引路径）。
+- **模板 ODO 重编译失败时 render_jsonl 删掉行内元素键**：与 API §6.1 的
+  「不编造 null、不丢已有键」统一，失败分支保留声明域内的非保留键。
+- **HFP COMP-2 显示文本的等价拼写被当成编辑**：`6.9089348440755560e-77`
+  与 `6.908934844075556e-77` 数值相同但文本不同；现在先做十进制规范化比较，
+  等价拼写保留 `FloatRaw` 原字节，只有真正不同的精确值才按 Text 编码。
+- **文档补齐 10000 位十进制上限**：README/API/FIDELITY 明确写出有效数字超过
+  10000 位时显式报错（不再静默回退 binary64）。
+
+### Docs / Tests
+
+- 新增 `src/review22_test.mbt`（5 条：模板别名保真、surplus 往返、重编译失败
+  保留键、HFP 等价拼写、缺 ODO 对象报错）。
+- README/API/SCOPE/FIDELITY/INVARIANTS/implementation/REVIEW/CHANGELOG 同步
+  版本、测试数 1511 与上述契约。
+
 ## [0.1.24] — 2026-12-15（第九轮评审 · 收敛）
 
 第二十一轮在 `0.1.23` 上反打模板布局/数值/解析/CLI 四面，去重后修掉 **13 条**，

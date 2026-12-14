@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.24`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.25`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -213,7 +213,9 @@ encode: invalid numeric at offset 0: value is smaller than the smallest IBM HFP 
 COMP-1 / COMP-2 时走规范十进制文本做一次最近偶数舍入（第五轮评审；不再用
 `pow10` 循环累乘）。IEEE binary64 用 `@string.parse_double`；**IEEE binary32 与
 HFP short/long 目标精度低于 binary64，第十八轮起直接从十进制有理数用 BigInt
-做一次正确舍入**，避免先经 binary64 的二次舍入（`src/float_exact.mbt`）。
+做一次正确舍入**，避免先经 binary64 的二次舍入（`src/float_exact.mbt`）；文本先去掉
+尾随零规范化，有效数字超过 **10000 位**时显式报错（`decimal literal has N significant
+digits; exact float conversion supports at most 10000 digits`），不静默回退 binary64。
 `|scale| <= 308` 按 IEEE 正确舍入取值，`scale = 309`
 落成 binary64 的**真 denormal**（10^-309 本来就是可表示的数，旧实现按
 `scale > 308` 短路成 +0），`|scale|` 超出 binary64 值域（如 `2000000000`、`-309`）

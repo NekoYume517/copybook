@@ -1964,6 +1964,111 @@ fn declared_indexed_path_pic(layout : RecordLayout, key : String) -> PicClause? 
 }
 
 ///|
+/// 把一个 JSONL 键解析到「声明里的实际字段路径（第一个元素）+ PIC」：
+///  - 带下标且在声明域内 → 原键；
+///  - 裸完整路径 / 裸名且唯一 → 该边界的第一个元素路径（补 `(1)`×维度）；
+///  - 其它 → None。
+fn declared_key_target(
+  layout : RecordLayout,
+  key : String,
+) -> (String, PicClause)? {
+  match declared_indexed_path_pic(layout, key) {
+    Some(pic) => return Some((key, pic))
+    None => ()
+  }
+  let (base, suffix) = split_index_suffix(key)
+  if suffix != "" || layout.source_specs.length() == 0 {
+    return None
+  }
+  let entries : Array[(String, String)] = []
+  collect_declared_leaf_names(layout.source_specs, "", entries)
+  let want = base.to_lower()
+  let has_dot = base.contains(".")
+  let bases : Array[String] = []
+  for e in entries {
+    let (name, path) = e
+    if path.to_lower() == want || (!has_dot && name.to_lower() == want) {
+      if !bases.contains(path) {
+        bases.push(path)
+      }
+    }
+  }
+  if bases.length() != 1 {
+    return None
+  }
+  let bpath = bases[0]
+  match find_declared_leaf_info(layout.source_specs, "", bpath.to_lower(), []) {
+    Some(found) => {
+      let (pic, dims) = found
+      let mut target = bpath
+      let mut i = 0
+      while i < dims.length() {
+        target = target + "(1)"
+        i = i + 1
+      }
+      Some((target, pic))
+    }
+    None => None
+  }
+}
+
+///|
+/// 这份布局是否是「ODO 模板布局」：有 ODO 但至少一个声明叶子的最大下标
+/// 路径没有出现在 layout.fields 里（声明上界未物化，例如最小 count 模板或
+/// 运行期缩小的布局）。正常静态布局所有声明上界路径齐全，返回 false
+/// （review22）。
+fn layout_is_odo_template(layout : RecordLayout) -> Bool {
+  if !layout_has_odo(layout) || layout.source_specs.length() == 0 {
+    return false
+  }
+  let present : Map[String, Bool] = Map([])
+  for f in layout.fields {
+    present[f.path] = true
+  }
+  let entries : Array[(String, String)] = []
+  collect_declared_leaf_names(layout.source_specs, "", entries)
+  for e in entries {
+    match find_declared_leaf_info(layout.source_specs, "", e.1.to_lower(), []) {
+      Some(found) => {
+        let (_, dims) = found
+        if dims.length() > 0 {
+          let mut max_path = e.1
+          for d in dims {
+            max_path = max_path + "(" + d.to_string() + ")"
+          }
+          if !present.contains(max_path) {
+            return true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// 由一个 PIC 与路径构造只用于渲染/解析的最小字段布局（无存储位置语义）。
+fn synthetic_field_layout(path : String, pic : PicClause) -> FieldLayout {
+  let (base, _) = split_index_suffix(path)
+  {
+    name: last_name_segment(base),
+    path,
+    offset: 0,
+    byte_length: 0,
+    occurs: 1,
+    total_length: 0,
+    pic,
+    level: 0,
+    redefine_group: 0,
+    is_redefining: false,
+    declares_redefines: false,
+    is_group: false,
+    is_synced: false,
+  }
+}
+
+///|
 /// 校验叶子路径唯一（CB-20）。
 ///
 /// 解码结果是以 `FieldLayout.path` 为键的 map，`encode` / `render_jsonl` /

@@ -570,7 +570,7 @@ pub fn Decimal::as_int64(self : Decimal) -> Int64?          // 追加（0.1.11�
 > CLI 侧同一判据可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 > `00 00 B8 15 72 68 FD AF`（非零 denormal）。回归：`src/decimal_float_scale_test.mbt`。
 >
-> **`Decimal` → COMP-1/COMP-2 的舍入（第五轮评审，第十八轮补齐低精度目标）**：幅值先转成规范十进制文本。IEEE binary64 交给 `@string.parse_double` 做一次最近偶数舍入（不再用 `pow10` 循环累乘 `10.0`，`scale >= 23` 曾差 1 ulp）；**IEEE binary32、HFP short、HFP long** 目标精度低于 binary64，经 binary64 中转会构成二次舍入，第十八轮起改为直接从十进制有理数用 BigInt 做一次最近偶数舍入（`src/float_exact.mbt`）。`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为
+> **`Decimal` → COMP-1/COMP-2 的舍入（第五轮评审，第十八轮补齐低精度目标）**：幅值先转成规范十进制文本。IEEE binary64 交给 `@string.parse_double` 做一次最近偶数舍入（不再用 `pow10` 循环累乘 `10.0`，`scale >= 23` 曾差 1 ulp）；**IEEE binary32、HFP short、HFP long** 目标精度低于 binary64，经 binary64 中转会构成二次舍入，第十八轮起改为直接从十进制有理数用 BigInt 做一次最近偶数舍入（`src/float_exact.mbt`）。十进制文本先去尾随零；规范化后有效数字超过 10000 位时显式报 `decimal literal has N significant digits; exact float conversion supports at most 10000 digits`（不静默回退 binary64）。`Decimal::from_parts(1, 23)` 的 IEEE COMP-2 为
 > `3b282db34012b251`，与 JSONL 文本 `1e-23` 同字节；`1e-308` → `000730d67819e8d2`、
 > `1e308` → `7fe1ccf385ebc8a0`。回归：`src/review17_n1_decimal_float_test.mbt`、
 > `src/review18_codec_jsonl_test.mbt`。
@@ -953,7 +953,9 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
   再由 encode 报错。0.1.24 起模板布局的名字/裸名歧义按 `source_specs` 的完整
   声明判定，`render_jsonl` 保留声明域内的富余键（encode 报 surplus），
   `render_table` 对 ODO 取实际列并集；模板解析优先报告 ODO 计数错误而不是
-  unknown key。
+  unknown key。0.1.25 起模板布局在解析前按行内 ODO 对象值重编译，裸路径/裸名
+  键映射到第一元素不再丢值；声明域内未物化的键解析入 out（surplus 由 encode
+  报错），render_jsonl 在 ODO 重编译失败时也保留这些声明域键。
 
 ### 6.2 保留键（`__` 前缀）与解析错误面
 

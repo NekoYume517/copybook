@@ -530,3 +530,14 @@ Oracle 侧对 HFP COMP-2 12,024 条记录、HFP/IEEE COMP-1/2 各 20,000 条、C
 新增 13 条回归（`src/review21_test.mbt` 11 + `cmd/copybook/review21_cli_wbtest.mbt` 2）。
 独立 oracle 面继续未发现 HFP/IEEE/定点数值差异；本轮问题集中在 ODO 模板元数据、
 超长字面量与边界入口。
+
+---
+
+## 15. 第二十二轮（2026-12-15，第十轮评审 · 收敛）
+
+评审对象 `0.1.24`，发行 `0.1.25`。修掉 5 条：模板布局裸路径/裸名 ODO 键静默
+丢值（改为模板检测 + 解析前按行内 ODO 重编译 + declared_key_target 挂第一元素）；
+模板 surplus 键 parse 报 unknown（声明域键解析入 out、render 保留）；模板重编译
+失败 render 丢键（保留声明域内非保留键）；HFP COMP-2 显示文本等价拼写被当编辑
+（十进制规范化等价比较，保留原字节）；10000 位数字上限补入 README/API/FIDELITY。
+新增 `src/review22_test.mbt` 5 条，测试 1506 → 1511。
