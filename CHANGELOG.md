@@ -6,6 +6,58 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.23] — 2026-12-15（第八轮评审 · 收敛）
+
+第二十轮在 `0.1.22` 上做反打与独立 oracle 复核：四个面共报告 15 条，去重后
+修掉 **11 条**唯一缺陷，测试 1482 → 1493。
+
+### Fixed — 静默编辑丢失 / 非法输出
+
+- **HFP COMP-2 的 `__float_hex` 值感知用 Double 粗比较**：`8.0000000000000002`
+  与旁路 `4180000000000000` 都被当成 8.0，旧字节覆盖精确十进制编辑；且编辑
+  分支会把文本重新 parse 成 `Float` 丢掉 56 位精度。现在 HFP COMP-2 先按
+  decode 的显示文本比对，否则按精确十进制 → 56 位 HFP 重算字节比较；编辑
+  分支保留原始 Text。
+- **render_jsonl 对浮点字段的 `"inf"` / `"nan"` 等文本输出裸 `Infinity`/`NaN`**
+  （非法 JSON，本库 parse 自己拒绝）。浮点字段只把合法 JSON number 原文写成
+  number，其余文本一律保持 JSON 字符串；`render_table` 也不再 parse_double
+  缩精度，与 JSONL 文本同形。
+- **render_jsonl 对无符号 COMP-3/zoned 的负零 Decimal 带出 sign 11/13**：
+  parse_jsonl_row 拒绝该半字节；现在与 encode 一致省略归一后的负号半字节。
+- **decode_record_strict 不挂 `__record_bytes`**：FILLER/SYNC 空洞布局下成功
+  解码的 strict 行无法 encode_record；strict 现在与宽容入口同样挂静态载体
+  （strict 只控制视图失败是否报错）。
+
+### Fixed — 布局 / 解析 / 性能
+
+- **嵌套 OCCURS 表只检查第一份 occurrence**：外层展开没有复制 table_spans，
+  第二份起的对象-表区间相交漏检；现在 table_spans 按路径保存多段区间并随
+  外层展开平移复制，检查逐段判交。
+- **ODO count=1 组的 O(k²) 重写**：`expand_slots` 对 count=1 逐叶
+  remove+insert，4 万子叶 layout 19s、count0 解码 1 字节耗时 26s；现在
+  count=1 原地改路径、count=0 直接返回零宽组不递归/不物化。
+- **运行期 count=0 外层组仍先编译大内层 OCCURS**：被 2M 预算误拒；现在
+  count=0 组提前短路，只保留一个零宽组项。
+- **自由格式 6 位数字行仍误判定长**：独占一行的 `123456`、`123456 789.`
+  会把整份文件翻成定长；空白指示符现在要求列 8 起是真正的合法级别号
+  （1-2 位 + 空白/句点）。
+- **`DEPENDING ON FILLER` 被接受**：IBM 规定 FILLER 不得显式引用；解析期拒绝。
+
+### Fixed — CLI ODO 模板
+
+- **CLI 数据命令仍被 ODO 声明上界的静态预算挡死**：
+  `OCCURS 0 TO 3000000 ... DEPENDING ON N`（N=2）在 decode/verify/encode 全部
+  exit 1。现在 `load_layout_with_text` 仅在静态失败于 flattening limit 且有
+  ODO 时，用每个 ODO 的最小 count 编一份模板布局；`layout` 子命令仍严格按
+  声明上界。`parse_jsonl_row` 在模板布局报 unknown key 时按行内 ODO 对象值
+  重编译后重试，`parse_jsonl_rows` 对 ODO 布局逐行走该路径，encode 端到端成功。
+
+### Docs
+
+- API/SCOPE/FIDELITY/INVARIANTS/implementation：严格解码载体、render 文本
+  保留与非法文本、ODO 模板与区间、依赖 FILLER 拒绝、测试数 1493。
+- 新增 `src/review20_test.mbt`（10 条）与 `cmd/copybook/review20_cli_wbtest.mbt`（1 条）。
+
 ## [0.1.22] — 2026-12-15（第七轮评审 · 反打与 Oracle）
 
 第十九轮在 `0.1.21` 上继续四面评审（新代码反打 / 数值编码 oracle / 解析布局 /

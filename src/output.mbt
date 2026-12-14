@@ -125,17 +125,12 @@ fn pic_is_binary_float(pic : PicClause) -> Bool {
 ///   - 其余一律 `to_display()`：`Int` / `Decimal` / `Bytes` / `Bool` 的文本
 ///     与 JSONL 一致，浮点分支也走同一个 `format_json_number`。
 fn cell_text(pic : PicClause, v : CellValue) -> String {
+  ignore(pic)
   match v {
-    Text(s) =>
-      if pic_is_binary_float(pic) {
-        try @string.parse_double(s) catch {
-          _ => s
-        } noraise {
-          d => format_json_number(d)
-        }
-      } else {
-        s
-      }
+    // 表格文本与 JSONL 的数值文本同源（review19 C2 / review20）：float 字段
+    // 的合法文本（含指数/精确十进制）原样显示，不再经 parse_double 缩成
+    // binary64 最短表示。
+    Text(s) => s
     _ => v.to_display()
   }
 }
@@ -187,12 +182,10 @@ fn numeric_text_json(pic : PicClause, s : String) -> Json {
       // 的最短文本（review19）。
       return Json::number(0.0, repr=s)
     }
-    let d = try @string.parse_double(s) catch {
-      _ => return Json::string(s)
-    } noraise {
-      v => v
-    }
-    return Json::number(d, repr=format_json_number(d))
+    // 非 JSON number 文本（"inf"/"nan"/"1_000"/".5" 等）不得经 parse_double
+    // 写成裸 Infinity/NaN 或改写成别的数字：render_jsonl 必须始终输出
+    // 合法 JSON（review20）。
+    return Json::string(s)
   }
   if json_number_literal(s) {
     return Json::number(0.0, repr=s)
@@ -700,10 +693,20 @@ pub fn render_jsonl(
         _ => cell_to_json(v)
       }
       match v {
-        Decimal(d) =>
+        Decimal(d) => {
           // 只有接受半字节的字段（zoned / COMP-3）才能写 __nibbles；否则
           // render 产出的 JSONL 会被同一库的 parse_jsonl_row 拒绝（review19）。
-          if field_accepts_nibbles(f) {
+          // 无符号字段的负零会被 encode 归一成正零：sign_nibble 若为 B/D
+          // （或 negative），render 不能再把它写出去，否则 parse 会拒绝
+          // （review20）。
+          let negative_nibble = match d.sign_nibble {
+            Some(11) | Some(13) => true
+            _ => false
+          }
+          let unsigned_bad_zero = !f.pic.signed &&
+            d.is_zero() &&
+            (d.negative || negative_nibble)
+          if field_accepts_nibbles(f) && !unsigned_bad_zero {
             match (d.sign_nibble, d.pad_nibble) {
               (None, None) => ()
               (sn, pn) => {
@@ -720,6 +723,7 @@ pub fn render_jsonl(
               }
             }
           }
+        }
         FloatRaw(_, raw) => {
           let is_float = match f.pic.usage {
             Comp1 | Comp2 => true

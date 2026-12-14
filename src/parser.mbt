@@ -738,6 +738,15 @@ fn validate_odo_targets(flat : Array[RawEntry]) -> Unit raise ParseError {
     match e.occurs_depending_on {
       Some(target_text) => {
         let target = target_text.to_upper()
+        // IBM：FILLER 不得被显式引用；多个 FILLER 时更不能静默取第一个
+        // （review20）。
+        if last_name_segment(target) == "FILLER" {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "项 '\{e.name}' 的 OCCURS ... DEPENDING ON 目标不能是 FILLER：IBM 规定 FILLER 不得显式引用，DEPENDING ON 对象必须是有 data-name 的整数基本项",
+          )
+        }
         let idx = match
           resolve_name_ref(
             paths,

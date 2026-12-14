@@ -283,9 +283,39 @@ fn parse_positive_int(s : StringView) -> Int32? {
 /// 而「这份 copybook 声明了几处 SYNC」只能从源文本判定（布局层的
 /// `FieldLayout.is_synced` 会把组项上的 SYNC 下发给叶子，口径不同）。
 /// 这里顺手把文本带出来，免得再读一次文件、也免得两条路径读到不同内容。
-fn load_layout_with_text(
+fn collect_odo_min_counts(
+  specs : Array[@lib.FieldSpec],
+  prefix : String,
+  out : Map[String, Int32],
+) -> Unit {
+  for s in specs {
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    match s.occurs_depending_on {
+      Some(_) => out[path.to_lower()] = s.occurs_min
+      None => ()
+    }
+    collect_odo_min_counts(s.children, path, out)
+  }
+}
+
+///|
+fn try_compile_with_counts(
+  specs : Array[@lib.FieldSpec],
+  counts : Map[String, Int32],
+  float_mode : @lib.FloatMode,
+) -> Result[@lib.RecordLayout, String] {
+  try @lib.compile_layout_with_counts_mode(specs, counts, float_mode) catch {
+    e => Err(e.to_display())
+  } noraise {
+    v => Ok(v)
+  }
+}
+
+///|
+fn load_layout_with_text_mode(
   path : String,
   float_mode : @lib.FloatMode,
+  allow_odo_template : Bool,
 ) -> Result[(@lib.RecordLayout, String), String] {
   let text = match read_text_file(path) {
     Some(Ok(t)) => t
@@ -298,17 +328,42 @@ fn load_layout_with_text(
   }
   match try_compile(specs, float_mode) {
     Ok(l) => Ok((l, text))
-    Err(msg) => Err("layout error: \{msg}")
+    Err(msg) => {
+      // 静态布局按 ODO 声明上界摊平；上界超过 2M 时 layout 加载会失败，
+      // 但数据命令的实际 count 可能很小（review20）。此时用每个 ODO 的
+      // 最小 count 编译一份「模板布局」：ODO 对象按约束都在表之前，模板
+      // 足以读出对象值，decode/encode/verify 会在运行期按真实 count 重编译。
+      if allow_odo_template && msg.contains("flattening limit") {
+        let counts : Map[String, Int32] = Map([])
+        collect_odo_min_counts(specs, "", counts)
+        if counts.length() > 0 {
+          match try_compile_with_counts(specs, counts, float_mode) {
+            Ok(l) => return Ok((l, text))
+            Err(_) => ()
+          }
+        }
+      }
+      Err("layout error: \{msg}")
+    }
   }
 }
 
 ///|
-/// 从文件读 copybook 并编译布局。
+fn load_layout_with_text(
+  path : String,
+  float_mode : @lib.FloatMode,
+) -> Result[(@lib.RecordLayout, String), String] {
+  load_layout_with_text_mode(path, float_mode, true)
+}
+
+///|
+/// 从文件读 copybook 并编译静态布局（`layout` 子命令用：必须按声明上界，
+/// 不能用运行期 ODO 模板）。
 fn load_layout(
   path : String,
   float_mode : @lib.FloatMode,
 ) -> Result[@lib.RecordLayout, String] {
-  match load_layout_with_text(path, float_mode) {
+  match load_layout_with_text_mode(path, float_mode, false) {
     Ok(pair) => Ok(pair.0)
     Err(msg) => Err(msg)
   }

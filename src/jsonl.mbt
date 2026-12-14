@@ -489,6 +489,51 @@ fn jsonl_duplicate_key_error(line : String) -> String? {
 }
 
 ///|
+fn int32_array_equals_bytes(xs : Array[Int32], bs : Bytes) -> Bool {
+  if xs.length() != bs.length() {
+    return false
+  }
+  let mut i = 0
+  while i < xs.length() {
+    if xs[i] != bs[i].to_int() {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// HFP COMP-2 的 `__float_hex` 值感知：文本与旁路字节描述同一个值吗？
+///
+/// 先按 decode 的显示约定比一次（文本 == format_json_number(byte_value)），
+/// 这覆盖 FloatRaw 的近似显示文本（"8" 表示 8+ulp 等）与 ±0。否则按
+/// **精确十进制 → 56 位 HFP** 重算文本字节并与旁路比较——只用 Double
+/// 相等会把 `8.0000000000000002` 误判成 8.0，让旧字节覆盖用户的精确编辑
+/// （review20）。
+fn hfp_comp2_text_matches_bytes(
+  text : String,
+  byte_value : Double,
+  bs : Bytes,
+) -> Bool {
+  if text == "NaN" || text == "Infinity" || text == "-Infinity" {
+    return false
+  }
+  if text == format_json_number(byte_value) {
+    return true
+  }
+  match parse_float_decimal_parts(text) {
+    Some(parts) =>
+      match
+        encode_decimal_float_exact(0, parts.0, parts.1, parts.2, true, Hfp) {
+        Ok(xs) => int32_array_equals_bytes(xs, bs)
+        Err(_) => false
+      }
+    None => false
+  }
+}
+
+///|
 /// 把一个 JSON 值按**字段语义**折成 `CellValue`（`parse_jsonl_row` 的取值单元）。
 ///
 /// 从取值循环里搬出来的唯一理由是 J1（2026-12-14 第十六轮评审）：手工未展开
@@ -680,13 +725,79 @@ fn jsonl_cell_from_json(
 /// 返回 `Result[_, String]`，是全库唯一一处用字符串当错误的地方：调用方只能
 /// 拼字符串判断，也拿不到统一的 `to_display`。内部实现仍按「消息文本」组织
 /// （每一处 `Err` 都带具体原因），边界上统一包成 `InvalidJson(detail)`。
+
+///|
+/// 行里的 ODO 对象值决定实际布局时，在键校验前用模板布局重编译一份
+/// 该行的实际布局（review20）。
+fn layout_with_odo_counts_from_json_line(
+  layout : RecordLayout,
+  line : String,
+) -> RecordLayout? {
+  if !layout_has_odo(layout) {
+    return None
+  }
+  let parsed = try @json.parse(line, preserve_number_repr=true) catch {
+    _ => return None
+  } noraise {
+    v => v
+  }
+  match parsed {
+    Object(obj) => {
+      let pairs : Array[(String, String)] = []
+      collect_odo_pairs(layout.source_specs, "", pairs)
+      if pairs.length() == 0 {
+        return None
+      }
+      let tmp : Map[String, CellValue] = Map([])
+      for pair in pairs {
+        let (_, dep_ref) = pair
+        let dep = match layout.find(dep_ref) {
+          Some(f) => f
+          None => return None
+        }
+        let jv = match obj.get(dep.path) {
+          Some(j) => Some(j)
+          None => obj.get(dep.name)
+        }
+        match jv {
+          Some(j) =>
+            match jsonl_cell_from_json(dep, j) {
+              Ok(cell) => tmp[dep.path] = cell
+              Err(_) => return None
+            }
+          None => return None
+        }
+      }
+      match layout_with_odo_counts_from_values(layout, tmp) {
+        Ok(l) => Some(l)
+        Err(_) => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
 pub fn parse_jsonl_row(
   layout : RecordLayout,
   line : String,
 ) -> Result[Map[String, CellValue], DecodeError] {
   match parse_jsonl_row_indexed(layout, row_key_index(layout), line) {
     Ok(m) => Ok(m)
-    Err(detail) => Err(InvalidJson(detail))
+    Err(detail) =>
+      // 模板布局（最小 ODO count）会让真实存在的元素键报 unknown；失败后
+      // 按行里的 ODO 对象值重编译并再试一次（review20）。正常静态布局的
+      // 解析行为不变：mode=declare 的 surplus 键仍先解析成功、由 encode
+      // 报错。
+      match layout_with_odo_counts_from_json_line(layout, line) {
+        Some(effective) =>
+          match
+            parse_jsonl_row_indexed(effective, row_key_index(effective), line) {
+            Ok(m) => Ok(m)
+            Err(detail2) => Err(InvalidJson(detail2))
+          }
+        None => Err(InvalidJson(detail))
+      }
   }
 }
 
@@ -707,8 +818,15 @@ pub fn parse_jsonl_rows(
   layout : RecordLayout,
   lines : Array[String],
 ) -> Array[Result[Map[String, CellValue], DecodeError]] {
-  let index = row_key_index(layout)
   let out : Array[Result[Map[String, CellValue], DecodeError]] = []
+  if layout_has_odo(layout) {
+    // ODO 行可能各自重编译布局；逐行走单行入口（同样自带键索引）。
+    for line in lines {
+      out.push(parse_jsonl_row(layout, line))
+    }
+    return out
+  }
+  let index = row_key_index(layout)
   for line in lines {
     match parse_jsonl_row_indexed(layout, index, line) {
       Ok(m) => out.push(Ok(m))
@@ -1341,7 +1459,13 @@ fn parse_jsonl_row_indexed(
             // `__tail_hex` / `__filler_hex` 无条件还原同一规则。有值时才走
             // 「值一致保留旁路、值被编辑则编辑生效」的判定。
             let consistent = valid_float_text &&
-              (if f.is_nan() && byte_value.is_nan() {
+              (if is_comp2 && layout.float_mode == Hfp {
+                match value_text {
+                  Some(text) =>
+                    hfp_comp2_text_matches_bytes(text, byte_value, bs)
+                  None => false
+                }
+              } else if f.is_nan() && byte_value.is_nan() {
                 true
               } else if f == 0.0 && byte_value == 0.0 {
                 // +0 与 -0 数值相等但字节身份不同：文本显式改符号时必须
@@ -1384,11 +1508,13 @@ fn parse_jsonl_row_indexed(
                 None => ()
               }
             } else {
-              // 编辑后的值：丢弃过时旁路，按文本数值走普通 Float 编码。
-              // 无声丢弃这里是**正确**语义（用户的编辑优先），与 NEW-6 的
-              // 「hex 损坏必须报错」不同：损坏是字节级事实错误，过时是
-              // 编辑的正常结果。
-              out[field.path] = Float(f)
+              // 编辑后的值：丢弃过时旁路，按文本数值走普通编码。保留原始
+              // Text（而非重新 parse 成 Double）：HFP COMP-2 / binary32 的
+              // 精确十进制编辑需要一次舍入（review20）。
+              match value_text {
+                Some(text) => out[field.path] = Text(text)
+                None => out[field.path] = Float(f)
+              }
             }
           }
           None => ()

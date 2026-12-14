@@ -365,6 +365,38 @@ fn chars_sub(cs : Array[Char], start : Int32, stop : Int32) -> String {
 }
 
 ///|
+/// 固定格式代码区是否以合法级别号开头（1-2 位数字 + 空白/句点）。
+/// 用于排除自由格式行首数字字面量（`123456 789.` / 独占一行的 `123456`）。
+fn fixed_area_starts_with_level(
+  cs : Array[Char],
+  from : Int32,
+  hi : Int32,
+) -> Bool {
+  let start = first_non_blank(cs, from)
+  if start >= hi || !is_digit_char(cs[start]) {
+    return false
+  }
+  let mut i = start
+  while i < hi && is_digit_char(cs[i]) && i - start < 3 {
+    i = i + 1
+  }
+  let dlen = i - start
+  if dlen < 1 || dlen > 2 {
+    return false
+  }
+  if i < hi && !is_blank(cs[i]) && cs[i] != '.' {
+    return false
+  }
+  let mut n = 0
+  let mut j = start
+  while j < i {
+    n = n * 10 + (cs[j].to_int() - '0'.to_int())
+    j = j + 1
+  }
+  is_level_number(n)
+}
+
+///|
 /// 整文件判定：前 6 列全是数字的行存在 → 定长格式。
 ///
 /// **追加判定**（RJ-2，2026-11-06 组委会验收意见）：存在「1-6 列全空白、
@@ -395,35 +427,17 @@ fn detect_fixed_format_ex(lines : Array[String]) -> (Bool, Bool, Int32?) {
           i2 = i2 + 1
         }
       }
-      if all_digits {
-        // 「前 6 列全数字」只是序号区的信号，第 7 列还必须**是合法指示符**，
-        // 且空白指示符时列 8 起的代码区要像一条数据描述项（首个非空白字符
-        // 是级别号数字）。否则自由格式里行首的 6 位以上数字字面量
-        // （`123456789012.`，或换行后 `123456 COMP-3.`）会把整份文件翻成
-        // 定长格式（review18 P4 / review19）。
-        let ind_ok = if cs.length() <= 6 {
-          true
-        } else {
-          let ind = cs[6]
-          is_blank(ind) ||
-          ind == '-' ||
-          ind == '*' ||
-          ind == '/' ||
-          ind == 'D' ||
-          ind == 'd'
+      if all_digits && cs.length() >= 7 {
+        // 序号区 + 第 7 列指示符：非空白指示符（续行/注释/调试）可直接作
+        // 为定长信号；空白指示符必须要求列 8 起的代码区以**真正的级别号**
+        // 开头（1-2 位合法层级号 + 空白/句点）。纯 6 位数字行、`123456 789.`
+        // 这类自由格式 88/VALUE 字面量行不再误判为定长（review19/20）。
+        let ind = cs[6]
+        if ind == '-' || ind == '*' || ind == '/' || ind == 'D' || ind == 'd' {
+          return (true, true, None)
         }
-        if ind_ok {
-          let blank_indicator_code_ok = if cs.length() <= 7 {
-            true
-          } else if is_blank(cs[6]) {
-            let fnb = first_non_blank(cs, 7)
-            fnb >= cs.length() || is_digit_char(cs[fnb])
-          } else {
-            true
-          }
-          if blank_indicator_code_ok {
-            return (true, true, None)
-          }
+        if is_blank(ind) && fixed_area_starts_with_level(cs, 7, cs.length()) {
+          return (true, true, None)
         }
       }
     }

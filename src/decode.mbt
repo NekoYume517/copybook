@@ -1893,13 +1893,10 @@ fn decode_record_with(
   //   - 「中部空洞」（主视图字段之间的 FILLER 区，见 filler_gaps，P1-2）
   //     → render_jsonl 据此带出 __filler_hex，encode_record 同样回填。
   // 没有空洞的布局不附加——decode 结果的键集合与旧版完全一致。
-  // 严格解码不需要——任何视图失败直接报错，不存在丢信息的视图。
-  //
-  // 这里传 `None`：此刻还不知道哪些视图会解不出（空洞判定看的是编码侧
-  // 「哪些字段真的会写」），所以按**最宽**口径算——把全部视图都当作
-  // 「不写」。实际空洞是它的子集，因此该附加时一定附加（多附加无害：
-  // output 层用真实行值再算一次精确空洞，没有空洞就不写旁路键）。
-  if !strict && facts.has_static_gaps() {
+  // 严格解码也挂载体（review20）：strict 只改变「重定义视图解不出时是否
+  // 报错」，FILLER/SYNC 空洞与视图无关；不带载体时成功解码的 strict 行
+  // 无法被 encode_record 接受，与 API/FIDELITY 的「strict 输出可往返」矛盾。
+  if facts.has_static_gaps() {
     match carrier {
       // 整条记录（绝对偏移）：单条入口与 `roundtrip_check` 的既有语义。
       WholeRecord => out["__record_bytes"] = Bytes(record.to_bytes())

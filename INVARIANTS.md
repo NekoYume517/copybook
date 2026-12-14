@@ -556,6 +556,12 @@ parse→render 保留原文（不缩成 binary64 最短表示）；`__float_hex`
 符号位；新建 `"NaN"` 使用 canonical quiet NaN；无符号 COMP-3 的负零归一为正零。
 锁：`src/review19_test.mbt`、`src/jsonl_float_invalid_bypass_test.mbt`。
 
+**第二十轮补充**：`render_jsonl` 输出始终是合法 JSON（浮点字段的非 JSON number
+文本保持字符串；非有限值不写裸 token）；表格与 JSONL 对 `Text` 同形；HFP COMP-2
+的 `__float_hex` 值感知按精确十进制字节比较；`decode_record_strict` 也挂静态空洞
+载体；嵌套 OCCURS 的表区间按外层 occurrence 复制；`DEPENDING ON FILLER` 解析期
+拒绝。锁：`src/review20_test.mbt`、`cmd/copybook/review20_cli_wbtest.mbt`。
+
 ### P-23 手建 `FieldSpec` 的组级继承只补 `is_synced`，不补 `group_usage`
 
 **陈述**：`compile_layout` 从顶层向下把 `is_synced` 的 OR 传给子项（对 parse 产物

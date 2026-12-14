@@ -938,8 +938,9 @@ priv struct Builder {
   /// 已物化的基本项条目总数（含 FILLER、已按实际 OCCURS 展开）——第十八轮
   /// 补的预算只看叶子，FILLER 叶子绕过并在循环里物化；这里在每次摊平前累计。
   mut flattened : Int64
-  /// 表项（声明了 OCCURS / ODO 的项）的绝对存储区间（小写路径 → [起, 止)）。
-  table_spans : Map[String, (Int32, Int32)]
+  /// 表项（声明了 OCCURS / ODO 的项）的绝对存储区间（小写路径 → 多个 [起, 止)，
+  /// 含外层 OCCURS 展开后的每份 occurrence）。
+  table_spans : Map[String, Array[(Int32, Int32)]]
 }
 
 ///|
@@ -1430,9 +1431,19 @@ fn compile_field(
       }
       b.flattened = predicted
       if spec.has_occurs || is_odo {
-        b.table_spans[path.to_lower()] = (
-          field_base,
-          checked_offset(field_base, total, "table span of '\{spec.name}'"),
+        let spans = match b.table_spans.get(path.to_lower()) {
+          Some(xs) => xs
+          None => {
+            let xs : Array[(Int32, Int32)] = []
+            b.table_spans[path.to_lower()] = xs
+            xs
+          }
+        }
+        spans.push(
+          (
+            field_base,
+            checked_offset(field_base, total, "table span of '\{spec.name}'"),
+          ),
         )
       }
       if !is_filler {
@@ -1443,6 +1454,35 @@ fn compile_field(
       total
     }
     None => {
+      // **运行期 count=0 的 ODO 组：不递归/不物化子项**（review20）。
+      // 旧实现先完整编译内部（可能含 2,000,000 个固定 OCCURS），再在外层
+      // 预算乘法里乘 0；内部预算已经先误拒，且大内表会被物化。
+      if occurs == 0 {
+        let fl = FieldLayout::{
+          name: spec.name,
+          path,
+          offset: field_base,
+          byte_length: 0,
+          occurs: 0,
+          total_length: 0,
+          pic: group_pic(0),
+          level: spec.level,
+          redefine_group: group_id,
+          is_redefining,
+          declares_redefines: declares,
+          is_synced: spec.is_synced,
+          is_group: true,
+        }
+        b.all.push(fl)
+        if spec.has_occurs || is_odo {
+          let xs : Array[(Int32, Int32)] = [(field_base, field_base)]
+          b.table_spans[path.to_lower()] = xs
+        }
+        b.by_name[path.to_lower()] = field_base
+        b.by_span[path.to_lower()] = 0
+        b.cursor = if spec.redefines is Some(_) { save } else { field_base }
+        return 0
+      }
       // 组项：递归子项，组单次跨度 = 组内游标推进量。
       //
       // **OCCURS n>1 的组必须把组内叶子展开成 n 份**（C1）。
@@ -1466,6 +1506,10 @@ fn compile_field(
       let leaf_mark = b.leaves.length()
       let all_mark = b.all.length()
       let flat_mark = b.flattened
+      let table_keys_before : Map[String, Bool] = Map([])
+      for k in b.table_spans.keys() {
+        table_keys_before[k] = true
+      }
       // 递归期间新增的 REDEFINES 豁免区间（2026-11-17-b 审计）：豁免是在
       // `compile_field` 处理 REDEFINES 时按**当前元素**的绝对偏移登记的，
       // 而组级 OCCURS 的摊平发生在递归之后 —— 不把这份区间一起按元素复制，
@@ -1560,6 +1604,42 @@ fn compile_field(
         }
       }
       let total = checked_mul(inner, occurs, "group '\{spec.name}'")
+      // 外层 OCCURS 的每份 occurrence 里，内层表项也各有自己的绝对区间：
+      // 把本次递归新增的 table_spans 整体平移 `(k-1)*inner` 复制（与
+      // exempt_spans 同款）。只保留这一处区间会让嵌套表的第二份起的对象
+      // 相交漏检（review20）。
+      if occurs > 1 {
+        let new_keys : Array[String] = []
+        for k in b.table_spans.keys() {
+          if !table_keys_before.contains(k) {
+            new_keys.push(k)
+          }
+        }
+        for key in new_keys {
+          match b.table_spans.get(key) {
+            Some(spans) => {
+              let original = spans.length()
+              let mut occ = 2
+              while occ <= occurs {
+                let shift = (occ - 1) * inner
+                let mut j = 0
+                while j < original {
+                  let (ts, te) = spans[j]
+                  spans.push(
+                    (
+                      checked_offset(ts, shift, "table span of '\{spec.name}'"),
+                      checked_offset(te, shift, "table span of '\{spec.name}'"),
+                    ),
+                  )
+                  j = j + 1
+                }
+                occ = occ + 1
+              }
+            }
+            None => ()
+          }
+        }
+      }
       if occurs == 0 {
         // 组占 0 字节：丢弃子项编译推进的高水位，记录末端回到进组之前。
         b.max_end = save_max_before
@@ -1591,69 +1671,87 @@ fn compile_field(
       }
       b.flattened = predicted
       if expand_slots {
-        let mut i = leaf_mark
-        while i < b.leaves.length() {
-          let leaf = b.leaves[i]
-          if leaf.occurs > 1 {
-            // 防御：不应到达；保留原样避免错位
-            i = i + 1
-            continue
-          }
-          // 该叶子在单元素组内的相对偏移
-          let rel = leaf.offset - field_base
-          // 剥出叶子既有的下标后缀（内层摊平写入的 "(j)(k)..."），
-          // 本层下标插在最前：X(j) 展开为 X(k)(j) —— 外层→内层顺序。
-          let (base_path, inner_suffix) = split_index_suffix(leaf.path)
-          // 先移除原条目，再按出现序插入展开副本
-          let _removed = b.leaves.remove(i)
-          let mut k = 1
-          while k <= occurs {
-            let expanded : FieldLayout = {
+        if occurs == 1 {
+          // count=1（ODO 1 TO n 运行期 1、0 TO 1 等）：只需把路径改成 `(1)`
+          // 后缀，不能逐叶 remove+insert（那会把整个子树重写 O(k²)，4 万
+          // 个子叶实测 19s，review20）。
+          let mut i = leaf_mark
+          while i < b.leaves.length() {
+            let leaf = b.leaves[i]
+            let (base_path, inner_suffix) = split_index_suffix(leaf.path)
+            b.leaves[i] = {
               ..leaf,
-              offset: field_base + rel + (k - 1) * inner,
-              path: "\{base_path}(\{k})\{inner_suffix}",
+              path: "\{base_path}(1)\{inner_suffix}",
               occurs: 1,
               total_length: leaf.byte_length,
             }
-            // **摊平后的视图末端也可能越出组元素**（D3，2026-12-04 验收
-            // 修复）：`total = inner * occurs` 只按目标跨度累计，而视图本身
-            // 可能比 inner 长；第 k 个元素的视图末端是
-            // `field_base + rel + (k-1)*inner + leaf.byte_length`，记录长度
-            // 必须取它的高水位，否则字段表会报出“视图末端超过记录长度”的
-            // 自相矛盾布局。
-            let expanded_end = expanded.offset.to_int64() +
-              expanded.byte_length.to_int64()
-            if expanded_end > b.max_end {
-              b.max_end = expanded_end
-            }
-            b.leaves.insert(i + (k - 1), expanded)
-            k = k + 1
+            i = i + 1
           }
-          // 数组增长了 occurs-1；下一个源条目位置相应后移
-          i = i + occurs
-        }
-        // 豁免区间同样按元素复制（2026-11-17-b 审计）：递归期间登记的
-        // `(组 id, 目标起点, 目标终点)` 只对第 1 个元素成立，第 k 个元素的
-        // 同一段存储整体平移 `(k-1)*inner`。只复制本次递归新增的条目
-        // （`span_mark` 之后），外层已登记的区间由外层自己负责平移。
-        let added = b.exempt_spans.length() - span_mark
-        if added > 0 {
-          let mut k = 2
-          while k <= occurs {
-            let shift = (k - 1) * inner
-            let mut j = 0
-            while j < added {
-              let (g, ts, te) = b.exempt_spans[span_mark + j]
-              b.exempt_spans.push(
-                (
-                  g,
-                  checked_offset(ts, shift, "REDEFINES exempt span"),
-                  checked_offset(te, shift, "REDEFINES exempt span"),
-                ),
-              )
-              j = j + 1
+        } else if occurs > 1 {
+          let mut i = leaf_mark
+          while i < b.leaves.length() {
+            let leaf = b.leaves[i]
+            if leaf.occurs > 1 {
+              // 防御：不应到达；保留原样避免错位
+              i = i + 1
+              continue
             }
-            k = k + 1
+            // 该叶子在单元素组内的相对偏移
+            let rel = leaf.offset - field_base
+            // 剥出叶子既有的下标后缀（内层摊平写入的 "(j)(k)..."），
+            // 本层下标插在最前：X(j) 展开为 X(k)(j) —— 外层→内层顺序。
+            let (base_path, inner_suffix) = split_index_suffix(leaf.path)
+            // 先移除原条目，再按出现序插入展开副本
+            let _removed = b.leaves.remove(i)
+            let mut k = 1
+            while k <= occurs {
+              let expanded : FieldLayout = {
+                ..leaf,
+                offset: field_base + rel + (k - 1) * inner,
+                path: "\{base_path}(\{k})\{inner_suffix}",
+                occurs: 1,
+                total_length: leaf.byte_length,
+              }
+              // **摊平后的视图末端也可能越出组元素**（D3，2026-12-04 验收
+              // 修复）：`total = inner * occurs` 只按目标跨度累计，而视图本身
+              // 可能比 inner 长；第 k 个元素的视图末端是
+              // `field_base + rel + (k-1)*inner + leaf.byte_length`，记录长度
+              // 必须取它的高水位，否则字段表会报出“视图末端超过记录长度”的
+              // 自相矛盾布局。
+              let expanded_end = expanded.offset.to_int64() +
+                expanded.byte_length.to_int64()
+              if expanded_end > b.max_end {
+                b.max_end = expanded_end
+              }
+              b.leaves.insert(i + (k - 1), expanded)
+              k = k + 1
+            }
+            // 数组增长了 occurs-1；下一个源条目位置相应后移
+            i = i + occurs
+          }
+          // 豁免区间同样按元素复制（2026-11-17-b 审计）：递归期间登记的
+          // `(组 id, 目标起点, 目标终点)` 只对第 1 个元素成立，第 k 个元素的
+          // 同一段存储整体平移 `(k-1)*inner`。只复制本次递归新增的条目
+          // （`span_mark` 之后），外层已登记的区间由外层自己负责平移。
+          let added = b.exempt_spans.length() - span_mark
+          if added > 0 {
+            let mut k = 2
+            while k <= occurs {
+              let shift = (k - 1) * inner
+              let mut j = 0
+              while j < added {
+                let (g, ts, te) = b.exempt_spans[span_mark + j]
+                b.exempt_spans.push(
+                  (
+                    g,
+                    checked_offset(ts, shift, "REDEFINES exempt span"),
+                    checked_offset(te, shift, "REDEFINES exempt span"),
+                  ),
+                )
+                j = j + 1
+              }
+              k = k + 1
+            }
           }
         }
       }
@@ -1675,9 +1773,19 @@ fn compile_field(
       }
       b.all.push(fl)
       if spec.has_occurs || is_odo {
-        b.table_spans[path.to_lower()] = (
-          field_base,
-          checked_offset(field_base, total, "table span of '\{spec.name}'"),
+        let spans = match b.table_spans.get(path.to_lower()) {
+          Some(xs) => xs
+          None => {
+            let xs : Array[(Int32, Int32)] = []
+            b.table_spans[path.to_lower()] = xs
+            xs
+          }
+        }
+        spans.push(
+          (
+            field_base,
+            checked_offset(field_base, total, "table span of '\{spec.name}'"),
+          ),
         )
       }
       b.by_name[path.to_lower()] = field_base
@@ -2045,38 +2153,40 @@ fn check_odo_object_outside_table(
   specs : Array[FieldSpec],
   fields : Array[FieldLayout],
   all_fields : Array[FieldLayout],
-  table_spans : Map[String, (Int32, Int32)],
+  table_spans : Map[String, Array[(Int32, Int32)]],
 ) -> Unit raise ParseError {
   let pairs : Array[(String, String)] = []
   collect_odo_spec_pairs(specs, "", pairs)
   for pair in pairs {
     let (table_path, dep) = pair
     match table_spans.get(table_path.to_lower()) {
-      Some(span) => {
-        let (ts, te) = span
-        if te > ts {
-          let mut t_off = -1
-          let mut t_len = 0
-          let want = dep.to_lower()
-          for f in fields {
-            if f.path.to_lower() == want {
+      Some(spans) => {
+        let mut t_off = -1
+        let mut t_len = 0
+        let want = dep.to_lower()
+        for f in fields {
+          if f.path.to_lower() == want {
+            t_off = f.offset
+            t_len = f.byte_length
+            break
+          }
+        }
+        if t_off < 0 {
+          for f in all_fields {
+            if f.path.to_lower() == want && !f.is_group {
               t_off = f.offset
-              t_len = f.byte_length
+              t_len = f.total_length
               break
             }
           }
-          if t_off < 0 {
-            for f in all_fields {
-              if f.path.to_lower() == want && !f.is_group {
-                t_off = f.offset
-                t_len = f.total_length
-                break
-              }
-            }
-          }
-          if t_off >= 0 {
-            let t_end = t_off.to_int64() + t_len.to_int64()
-            if t_off.to_int64() < te.to_int64() && t_end > ts.to_int64() {
+        }
+        if t_off >= 0 {
+          let t_end = t_off.to_int64() + t_len.to_int64()
+          for span in spans {
+            let (ts, te) = span
+            if te > ts &&
+              t_off.to_int64() < te.to_int64() &&
+              t_end > ts.to_int64() {
               raise InvalidLayout(
                 "OCCURS DEPENDING ON object '\{dep}' occupies storage [\{t_off}, \{t_end}) within table '\{table_path}' range [\{ts}, \{te}): IBM requires the object to be outside the table's storage range",
               )

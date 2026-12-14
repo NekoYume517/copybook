@@ -939,6 +939,19 @@ OFFSET  LENGTH  OCCURS  TYPE               NAME
 `Decimal` 写在 COMP/字符字段上会产出 `parse_jsonl_row` 自己拒绝的行。手建
 `occurs>1` 布局的裸名/合成键也按「只服务第一项」与消费侧同源。
 
+**0.1.23 的入口收口**：
+- 浮点字段的 Text 只有合法 JSON number 字面量（含指数）才写成 number，其余
+  文本（`"inf"`、`"nan"`、`"1_000"`、`".5"` 等）一律写 JSON 字符串，render
+  始终是可再解析的合法 JSONL；`render_table` 也直接显示该文本，与 JSONL 同形。
+- `render_jsonl` 对无符号 COMP-3/zoned 的负零 Decimal 不再写 sign 11/13
+  （encode 会归一为正零），parse 侧可读回。
+- `decode_record_strict` 与宽容入口一样在静态空洞布局挂 `__record_bytes`
+  （strict 只改变视图失败是否报错），成功解码行可直接 encode_record 往返。
+- 当传入的是「最小 count 模板布局」（例如 CLI 对 ODO 声明上界超预算时的数据
+  入口），`parse_jsonl_row` / `parse_jsonl_rows` 在解析失败后会按行内 ODO 对象值
+  重编译布局并重试，使模板布局可用；正常静态布局的 surplus 键仍先解析成功
+  再由 encode 报错。
+
 ### 6.2 保留键（`__` 前缀）与解析错误面
 
 **保留键（`__` 前缀）**：JSONL 行里的这些键不是字段，而是字节保真的旁路
@@ -1348,6 +1361,14 @@ decode: --record-length 8 exceeds the layout length (the trailing 3 byte(s) of e
 `cmd/copybook/wasm_gc_diag_policy_wbtest.mbt`。
 
 ## 7. CLI `cmd/copybook/main.mbt`
+
+**ODO 上界超摊平预算时的数据入口（0.1.23）**：静态 `compile_layout` 按声明上界
+展开，`OCCURS 0 TO 3000000` 会触发 2,000,000 条摊平上限。`layout` 子命令仍严格
+按静态上界（报 flattening limit），但 `decode` / `encode` / `verify` 在静态失败
+且错误是 flattening limit 时，用每个 ODO 的最小 count 编译模板布局（对象字段
+按规则都在表之前，模板足以读出对象值）；运行期由 `record_length_for_data` /
+`decode` / `encode_record` 按记录的实际 count 重编译；`encode` 的 JSONL 解析
+在模板布局报 unknown key 时按行内对象值重编译后重试。
 
 ```
 copybook layout --copybook <file.cpy> [--float-mode hfp|ibm|hex|ieee|ieee754|binary]

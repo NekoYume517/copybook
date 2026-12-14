@@ -216,7 +216,7 @@
 | `SIGN` 写在**编辑型** PIC 上（`PIC 9(3)- SIGN IS TRAILING`） | 解析期报错（0.1.18）：编辑型的符号位置由模式串自身表达（`+` / `-` / `CR` / `DB`），独立 `SIGN` 没有落点。旧实现只拒 `SEPARATE` 一种，`LEADING` / `TRAILING` 照收后原地丢弃 |
 | `VALUE` / `VALUES` 写在**组项**上 | 解析期报错（0.1.18）：组项不占存储，没有位置承载它 |
 | `88` / `66` 条目缺句点、`88` 不写 `VALUE` | 解析期报错（0.1.18）：缺句点会被当成下一条的残留（旧实现静默吞掉整条，记录变短而 `encode` 照写）；`level-88` 必须用 `VALUE` / `VALUES` 列举取值 |
-| `DEPENDING ON` 的目标变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后）、目标是表项自身/表项内部/含 OCCURS 的项、目标不是无小数数值基本项（PIC X、编辑型、带小数、COMP-1/2）或同名无法唯一解析 | 解析期报错（0.1.18 / 第十八轮补齐类型与自身约束）：IBM 规定 object 是独立的整数基本项、不能变址；同名时要求写限定名，猜一个会让 `decode` 读错计数器 |
+| `DEPENDING ON` 的目标变址（祖先含 `OCCURS n>1`、声明序在含 ODO 的项之后）、目标是表项自身/表项内部/含 OCCURS 的项、目标不是无小数数值基本项（PIC X、编辑型、带小数、COMP-1/2）、目标为 `FILLER` 或同名无法唯一解析 | 解析期报错（0.1.18 / 第十八轮补齐类型与自身约束 / 0.1.23 拒绝 `FILLER`）：IBM 规定 object 是独立的整数基本项、不能变址、FILLER 不得显式引用；同名时要求写限定名，猜一个会让 `decode` 读错计数器 |
 | 重复字段路径（如两个同名 `01`、重复的 `OCCURS` 路径） | 布局阶段报 `duplicate field path`（数据面无法区分两个同路径值） |
 | 多个 `01` 并列拼接 | 不做：按 IBM 隐式重定义共享起点（见 2） |
 | 手工构造的 `PicClause` 超过 38 位 | decode/encode 显式报错（表示层上限，两侧对称） |
@@ -265,6 +265,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.23` | 2026-12-15 | 第二十轮评审（收敛）：HFP COMP-2 `__float_hex` 精确十进制编辑、render 非 JSON 浮点文本保持字符串、表格/JSONL 同形、无符号负零旁路、strict 解码挂载体、嵌套表格区间复制、ODO count≤1 性能与 count0 短路、自由格式 6 位数字误判、`DEPENDING ON FILLER` 拒绝、CLI big-ODO 模板。测试 1482 → 1493。 |
 | `0.1.22` | 2026-12-15 | 第十九轮评审：HFP COMP-2 的 JSONL 条件旁路与精确文本保留、`__float_hex` ±0 符号编辑、无符号 COMP-3 负零归一、NaN 固定位模式、ODO 实际 count 预算与表区间相交拒绝、FILLER 增量预算、同名 01 拒绝、撤回 REDEFINES 层号相等要求（改回同父）、固定格式 D 调试行注释、`,` / `;` 分隔符、编辑型 digit-position（0 不算/P 算）、render 旁路按字段类型门控、合成键对账同源、保留键消息转义。测试 1467 → 1482。 |
 | `0.1.21` | 2026-12-15 | 第六轮评审（四面并行）：解析期补齐裸 `SIGN` 拒绝、行首小数 `VALUE .5` 接受、自由格式数字字面量不再误判定长、88 未知 token 报错、ODO 目标必须是独立无小数数值基本项、REDEFINES 层号校验；布局补齐 count=1 SYNC 组尾部 slack、FILLER 摊平预算（含 `FieldSpec.has_occurs` 新字段）、手建 PIC 自洽漏口；数值补齐 IEEE32/HFP short/long 的十进制一次舍入（BigInt）、浮点文本文法收紧、非有限文本仅限浮点字段；JSONL 旁路裸名仅第一项、错误消息控制字符转义；verify 混合 ODO 覆盖区间；表格 C1 转义与组合符宽度。测试 1448 → 1467。 |
 | 未发版（第十七轮） | 2026-12-14 | 第五轮评审的文档收口。**数值桥**：`Decimal` → COMP-1/COMP-2 改走规范十进制文本一次正确舍入（`Decimal::from_parts(1,23)` = `3b282db34012b251`，与 JSONL `1e-23` 同字节）；38 位系数上限改到 scale 对齐之后判（`PIC 9(31) COMP-3` 收 `1.000…0`）；COMP-2 有限字面量上溢报 `value overflows COMP-2`。**编辑型 / BWZ / JUSTIFIED**：numeric-edited 只接受文本单元格（数值单元格报 `TextNotEncodable`）；带符号 BWZ 的 `-0` 写全 `0x40`（decode 的非空格零形态仍原样写回）；非字符项上 `JUSTIFIED LEFT` 解析期拒绝。**布局 / 渲染 / 索引**：手建 `FieldSpec` 的组级 SYNC 在 `compile_layout` 下传（`group_usage` 仍只供 parser）；`find` 查表全 miss 后线性扫描兜底；`render_jsonl` / `render_table` 跳过越界字段；`render_table` 对手建 `occurs > 1` 逐元素展开；`render_jsonl` 与 `__nibbles` / `__float_hex` 按 `PATH(i)` 逐元素。**解析 API**：`parse_pic_clause` 大小写不敏感并补录条目。**文档订正**：`InvalidNational` 的「奇数字节」触发不可达；EBCDIC `0x00..0x3F` 不是纯 C0；`JUSTIFIED RIGHT` 全空白 decode 返回 `""`；`decode_record_ordered` 列数措辞。 |

@@ -444,3 +444,20 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 错误消息 | 所有保留键分支的键名/值经控制字符转义 | ESC/C1 原样进库层 DecodeError |
 
 回归：`src/review19_test.mbt`（15 条），总计 1467 → 1482。
+
+## 19. 第二十轮（第八轮评审）：入口收口与 ODO 规模
+
+| 项 | 现在（实测 / 锁定） | 旧行为 |
+|---|---|---|
+| HFP COMP-2 精确编辑 | 文本 ≠ 显示文本时按精确十进制重算 56 位字节比对旁路；编辑分支保留 Text | Double 比较把 8.0000000000000002 当 8.0；编辑转 Float 丢精度 |
+| render 合法 JSON | 浮点字段非 JSON number 文本保持字符串（`"inf"`/`"nan"`/`".5"`） | 输出裸 Infinity/NaN，parse 自拒 |
+| 表格 / JSONL | `cell_text` 直接返回 Text，三处同形 | 表格 parse_double 缩成 8 |
+| 无符号负零旁路 | render 不再写 sign 11/13（encode 已归一） | parse_jsonl_row 拒绝自产行 |
+| strict 载体 | 静态空洞时 strict 也挂 `__record_bytes` | 成功解码的 FILLER 行无法 encode |
+| 嵌套表区间 | table_spans 多段，随外层 OCCURS 平移复制 | 第二份起的对象相交漏检 |
+| ODO count≤1 | count1 原地改 `(1)` 路径；count0 提前返回零宽组，不递归 | 逐叶 remove+insert O(k²)，count0 也物化后删除 |
+| 自由格式判定 | 空白指示符要求代码区以合法级别号开头 | 独占 6 位数字 / `123456 789.` 误判定长 |
+| ODO FILLER | `DEPENDING ON FILLER` 解析期拒绝 | 接受并取第一个 FILLER |
+| CLI big ODO | 数据命令在 flattening-limit 失败时用最小 count 模板；parse_jsonl_row 失败后按行内对象值重编译重试；layout 命令仍严格 | decode/verify/encode 全部 exit 1 |
+
+回归：`src/review20_test.mbt`（10 条）+ `cmd/copybook/review20_cli_wbtest.mbt`（1 条），总计 1493。

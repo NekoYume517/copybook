@@ -476,3 +476,29 @@ oracle / 真实世界解析与布局 / CLI JSONL 渲染与模糊测试。确认�
   还原；`"NaN"` 在 native 与 js 的 COMP-1 都是 `7F C0 00 00`。
 - 独立 oracle 仍覆盖精确浮点 6.5k 例、zoned/packed/binary 17k 例、文本/NATIONAL
   7k 例，本轮 oracle 未发现新差异；新增缺陷集中在入口一致性、布局与 JSONL 旁路。
+
+---
+
+## 13. 第二十轮（2026-12-15，第八轮评审 · 收敛）
+
+评审对象 `0.1.22`，发行 `0.1.23`。四个面反打上一轮修复并继续独立 oracle / 解析布局 /
+CLI 文档检查；四面共报 15 条（含重复），去重并修掉 11 条，测试 1482 → 1493。
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 1 | HFP COMP-2 `__float_hex` 值感知用 Double 比较，精确十进制编辑被旧旁路覆盖；编辑分支又转 Float 丢精度 | 文本先与显示文本比对，否则精确十进制重算字节比对；编辑保留 Text |
+| 2 | render_jsonl 把 `"inf"`/`"nan"` 输出成裸 Infinity/NaN（非法 JSON） | 浮点字段非 JSON number 文本一律保持字符串 |
+| 3 | render_table 与 render_jsonl 对精确 COMP-2 文本不同形 | cell_text 直接返回 Text，三处同形 |
+| 4 | render_jsonl 对无符号负零带出 sign 11/13，parse 自拒 | 与 encode 一致省略归一后的负号半字节 |
+| 5 | decode_record_strict 不挂 `__record_bytes`，FILLER 空洞行无法回写 | 静态空洞时 strict 也挂载体 |
+| 6 | 嵌套 OCCURS 的 table_spans 未按外层 occurrence 复制，第二份起对象相交漏检 | table_spans 改多段，随 group 展开平移复制 |
+| 7 | ODO count=1 组逐叶 remove+insert O(k²)，count0 解码 4 万子叶 26s | count1 原地改路径；count0 提前返回零宽组 |
+| 8 | count=0 外层组仍先编译大内层 OCCURS，被 2M 预算误拒 | count0 短路，不递归/不物化 |
+| 9 | 自由格式独占一行的 6 位数字 / `123456 789.` 被误判定长 | 空白指示符要求代码区以合法级别号开头 |
+| 10 | `DEPENDING ON FILLER` 被接受 | 解析期拒绝 FILLER 引用 |
+| 11 | CLI 数据命令被 ODO 声明上界的静态摊平预算挡死 | 仅数据命令在 flattening-limit 失败时用最小 count 模板；parse_jsonl_row/rows 失败后按行内 ODO 对象值重编译重试；layout 子命令仍严格静态 |
+
+验证：`moon test` 1493/1493（wasm）；wasm-gc/js 同跑；`moon check` / `moon fmt --check`
+/ `moon info` 干净。新增回归 11 条（`src/review20_test.mbt` 10 + `cmd/copybook/review20_cli_wbtest.mbt` 1）。
+Oracle 侧对 HFP COMP-2 12,024 条记录、HFP/IEEE COMP-1/2 各 20,000 条、COMP-3/zoned
+/COMP/COMP-5 各 3,000 条、跨入口 1,306 条均无差异；剩余缺陷集中在入口边界与性能。
