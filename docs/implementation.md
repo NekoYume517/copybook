@@ -505,3 +505,13 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | render_jsonl 别名 | `row_value_for_target` 固定优先级（完整路径→裸路径→裸名），与表格同值 | 按 Map 插入序先到先得 |
 
 回归：`src/review23_test.mbt`（4 条），总计 1515。
+
+## 23. 第二十四轮（第十二轮评审）：模板判定的缓存式线性化
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 普通布局裸名/裸路径 | 声明域补循环只在 `layout_is_odo_template` 为真时执行；普通布局由字段循环的 field_value 处理 | 每个裸键重建声明叶子表并全树查找 O(keys×leaves) |
+| 模板判定 | 单趟 `collect_declared_leaf_dims` 收集 path/dims 后比较最大路径；FILLER-only 复用 | 每叶调用 find_declared_leaf_info 全树查找 O(leaves²) |
+| render_table 模板富余别名 | 合成列用 `declared_key_target`（与 JSONL/parse 同源），显式下标优先于裸名 | 仅处理精确下标键，别名列缺失/不一致 |
+
+回归：`src/review24_test.mbt`（2 条），总计 1517。

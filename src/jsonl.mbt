@@ -1297,52 +1297,54 @@ fn parse_jsonl_row_indexed(
             }
         }
       }
-      // 声明域内但当前布局未物化的键（模板、surplus、裸名/裸路径别名）：
-      // 先处理精确下标键，再处理裸别名；取值按 field_value 同款优先级
-      // （完整路径 → 裸路径 → 裸名），与 Map 插入序无关（review22/23）。
-      // out 已有的键先跳过，避免普通布局每键重建声明表（review23 性能）。
-      for k, jv in obj {
-        if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
-          continue
-        }
-        if declared_indexed_path_pic(layout, k) is Some(pic) {
-          let elem = synthetic_field_layout(k, pic)
-          match jsonl_cell_from_json(elem, jv) {
-            Ok(cv) => out[k] = cv
-            Err(e) => return Err(e)
+      // 只在模板/缩小布局里补声明域键；普通布局字段循环已通过 field_value
+      // 处理别名与全部上界键，补循环对每个裸键重复整树查找会平方退化
+      // （review24 性能）。模板内先精确下标键、后裸别名，按 field_value
+      // 优先级取值。
+      if layout_is_odo_template(layout) {
+        for k, jv in obj {
+          if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
+            continue
           }
-        }
-      }
-      for k, _jv in obj {
-        if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
-          continue
-        }
-        match declared_key_target(layout, k) {
-          Some(pair) => {
-            let (target, pic) = pair
-            if !out.contains(target) {
-              let (base, _) = split_index_suffix(target)
-              let picked = match obj.get(target) {
-                Some(j) => Some(j)
-                None =>
-                  match obj.get(base) {
-                    Some(j) => Some(j)
-                    None => obj.get(last_name_segment(base))
-                  }
-              }
-              match picked {
-                Some(jv) => {
-                  let elem = synthetic_field_layout(target, pic)
-                  match jsonl_cell_from_json(elem, jv) {
-                    Ok(cv) => out[target] = cv
-                    Err(e) => return Err(e)
-                  }
-                }
-                None => ()
-              }
+          if declared_indexed_path_pic(layout, k) is Some(pic) {
+            let elem = synthetic_field_layout(k, pic)
+            match jsonl_cell_from_json(elem, jv) {
+              Ok(cv) => out[k] = cv
+              Err(e) => return Err(e)
             }
           }
-          None => ()
+        }
+        for k, _jv in obj {
+          if out.contains(k) || (k.length() >= 2 && k[0] == '_' && k[1] == '_') {
+            continue
+          }
+          match declared_key_target(layout, k) {
+            Some(pair) => {
+              let (target, pic) = pair
+              if !out.contains(target) {
+                let (base, _) = split_index_suffix(target)
+                let picked = match obj.get(target) {
+                  Some(j) => Some(j)
+                  None =>
+                    match obj.get(base) {
+                      Some(j) => Some(j)
+                      None => obj.get(last_name_segment(base))
+                    }
+                }
+                match picked {
+                  Some(jv) => {
+                    let elem = synthetic_field_layout(target, pic)
+                    match jsonl_cell_from_json(elem, jv) {
+                      Ok(cv) => out[target] = cv
+                      Err(e) => return Err(e)
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
         }
       }
       // **超精度浮点旁路**（CB-21）：render_jsonl 在 HFP `COMP-2` 尾数低 3 位

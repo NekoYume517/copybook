@@ -553,3 +553,15 @@ Oracle 侧对 HFP COMP-2 12,024 条记录、HFP/IEEE COMP-1/2 各 20,000 条、C
 别名取值按 `row_value_for_target` 固定优先级、不依赖 Map 插入序；
 docs/implementation.md 补第二十二轮小节并更新到 1515。新增 `src/review23_test.mbt`
 4 条，测试 1511 → 1515。
+
+---
+
+## 17. 第二十四轮（2026-12-15，第十二轮评审 · 收敛）
+
+评审对象 `0.1.26`，发行 `0.1.27`。收敛复核确认 0.1.26 键规则/模板语义/CLI 往返
+无数据错误；修掉 3 条性能与一致性缺陷：普通布局声明域补循环只在
+`layout_is_odo_template` 为真时执行（2000 字段×100 行裸名从 105s 回线性）；
+`layout_is_odo_template` 改为单趟递归收集 `(path,dims)`（含 ODO 布局 2000 字段
+×100 行从 38s 回线性）；render_table 的模板富余别名合成列改用
+`declared_key_target` 与 JSONL/parse 同源。新增 `src/review24_test.mbt` 2 条，
+测试 1515 → 1517。

@@ -6,6 +6,27 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.27] — 2026-12-15（第十二轮评审 · 收敛）
+
+第二十四轮做最终收敛复核，修掉 3 条性能/一致性缺陷，测试 1515 → 1517。
+
+### Fixed
+
+- **普通布局裸名/裸路径解析 O(n²)**：parse_jsonl_row_indexed 的声明域补循环
+  对每个裸键都重建声明叶子表并全树查找（2000 字段×100 行 105s，0.1.24 为
+  0.56s）。现在补循环只在 `layout_is_odo_template(layout)` 为真时执行；普通
+  布局的 field_value 字段循环已处理全部别名与上界键，不再逐键扫描。
+- **含 ODO 布局的模板判定每行 O(n²)**：`layout_is_odo_template` 原对每个声明
+  叶调用 `find_declared_leaf_info` 全树查找；现在一次递归收集 `(path, dims)`
+  （`collect_declared_leaf_dims`）后线性比较最大路径，FILLER-only 判定复用
+  同一份叶子表。1000/2000 字段×100 行从 8.7s/38s 回到线性量级。
+- **render_table 模板 ODO 富余别名与 JSONL 不一致**：合成列补列改用
+  `declared_key_target`（与 render_jsonl/parse 同源，裸别名映射到第一元素
+  键）；显式下标键优先于裸名由 field_value 的固定优先级保证。
+
+回归：`src/review24_test.mbt`（2 条），总计 1517；README/API/SCOPE/FIDELITY/
+INVARIANTS/implementation/PLAN/DEMO/REVIEW 同步。
+
 ## [0.1.26] — 2026-12-15（第十一轮评审 · 收敛）
 
 第二十三轮在 `0.1.25` 上做反打与综合模糊测试，修掉 6 条（含 1 条文档），

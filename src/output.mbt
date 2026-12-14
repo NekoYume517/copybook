@@ -1085,26 +1085,15 @@ pub fn render_table(
         if seen.contains(k) {
           continue
         }
-        match declared_indexed_path_pic(layout, k) {
-          Some(pic) => {
-            seen[k] = true
-            let (base, _) = split_index_suffix(k)
-            col_fields.push(FieldLayout::{
-              name: last_name_segment(base),
-              path: k,
-              offset: 0,
-              byte_length: 0,
-              occurs: 1,
-              total_length: 0,
-              pic,
-              level: 0,
-              redefine_group: 0,
-              is_redefining: false,
-              declares_redefines: false,
-              is_group: false,
-              is_synced: false,
-            })
-            col_headers.push(last_name_segment(base))
+        match declared_key_target(layout, k) {
+          Some(pair) => {
+            let (target, pic) = pair
+            if !seen.contains(target) {
+              seen[target] = true
+              let (base, _) = split_index_suffix(target)
+              col_fields.push(synthetic_field_layout(target, pic))
+              col_headers.push(last_name_segment(base))
+            }
           }
           None => ()
         }

@@ -2015,10 +2015,40 @@ fn declared_key_target(
 }
 
 ///|
+/// 一次递归收集所有非 FILLER 声明叶子的 `(路径, 各维 OCCURS 上界)`。
+fn collect_declared_leaf_dims(
+  specs : Array[FieldSpec],
+  prefix : String,
+  dims : Array[Int32],
+  out : Array[(String, Array[Int32])],
+) -> Unit {
+  for s in specs {
+    if s.level == 77 {
+      continue
+    }
+    let path = if prefix == "" { s.name } else { prefix + "." + s.name }
+    let dims2 : Array[Int32] = []
+    for d in dims {
+      dims2.push(d)
+    }
+    if s.occurs > 1 || s.occurs_depending_on is Some(_) {
+      dims2.push(if s.occurs <= 0 { 1 } else { s.occurs })
+    }
+    if s.children.length() == 0 {
+      if s.pic is Some(_) && s.name.to_lower() != "filler" {
+        out.push((path, dims2))
+      }
+    } else {
+      collect_declared_leaf_dims(s.children, path, dims2, out)
+    }
+  }
+}
+
+///|
 /// 这份布局是否是「ODO 模板布局」：有 ODO 但至少一个声明叶子的最大下标
 /// 路径没有出现在 layout.fields 里（声明上界未物化，例如最小 count 模板或
 /// 运行期缩小的布局）。正常静态布局所有声明上界路径齐全，返回 false
-/// （review22）。
+/// （review22）。O(n) 单趟：每叶只遍历一次声明树（review24 性能修复）。
 fn layout_is_odo_template(layout : RecordLayout) -> Bool {
   if !layout_has_odo(layout) || layout.source_specs.length() == 0 {
     return false
@@ -2027,40 +2057,34 @@ fn layout_is_odo_template(layout : RecordLayout) -> Bool {
   for f in layout.fields {
     present[f.path] = true
   }
-  let entries : Array[(String, String)] = []
-  collect_declared_leaf_names(layout.source_specs, "", entries)
-  // FILLER-only 的 ODO 表没有可解码叶子（entries 里看不到），按 ODO 项本身
-  // 判定：该 ODO 表下没有任何声明叶子时一律按模板处理，让 parse 继续校验
-  // 运行期 count（review23）。
+  let leaves : Array[(String, Array[Int32])] = []
+  collect_declared_leaf_dims(layout.source_specs, "", [], leaves)
+  // FILLER-only 的 ODO 表没有可解码叶子，按 ODO 项本身判定（review23）。
   let pairs : Array[(String, String)] = []
   collect_odo_spec_pairs(layout.source_specs, "", pairs)
   for pair in pairs {
     let odo_path = pair.0
     let mut has_leaf = false
-    for e in entries {
-      if e.1 == odo_path || e.1.has_prefix(odo_path + ".") {
+    for e in leaves {
+      if e.0 == odo_path || e.0.has_prefix(odo_path + ".") {
         has_leaf = true
+        break
       }
     }
     if !has_leaf {
       return true
     }
   }
-  for e in entries {
-    match find_declared_leaf_info(layout.source_specs, "", e.1, []) {
-      Some(found) => {
-        let (_, dims) = found
-        if dims.length() > 0 {
-          let mut max_path = e.1
-          for d in dims {
-            max_path = max_path + "(" + d.to_string() + ")"
-          }
-          if !present.contains(max_path) {
-            return true
-          }
-        }
+  for e in leaves {
+    let (path, dims) = e
+    if dims.length() > 0 {
+      let mut max_path = path
+      for d in dims {
+        max_path = max_path + "(" + d.to_string() + ")"
       }
-      None => ()
+      if !present.contains(max_path) {
+        return true
+      }
     }
   }
   false
