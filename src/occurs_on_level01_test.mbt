@@ -14,7 +14,7 @@
 // level-01 description」（IGYDS1063-E，COBOL for Linux on xACE 同样报
 // error）；level-77 同禁。GnuCOBOL 默认接受 level-01 OCCURS 属方言扩展
 // （`-std=ibm-strict` 下同样拒绝）。本项目目标平台是 IBM z/OS，按 IBM
-// 规则显式报错 —— 与 INDEXED BY 的「子集边界显式报错」同族，而不是
+// 规则显式报错 —— 与其它按 IBM 规则显式拒绝的解析校验同族，而不是
 // 静默按方言扩展把记录展开成 n 份（那等于凭空发明一个 COBOL 不存在的
 // 存储声明，且记录长度 ×n 无任何提示）。
 //

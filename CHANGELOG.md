@@ -1604,7 +1604,8 @@ scale 3 得到 `coefficient = -7000, negative = true`）。宽系数是数字串
 Enterprise COBOL Language Reference 的 PICTURE / USAGE / Computational items /
 Slack bytes 各节，算术口径 ARITH(EXTEND)）、文件与记录形态、层号/子句/PIC/USAGE
 支持矩阵、各 USAGE 的合法取值范围、scale 与符号规则、明确不在范围的项
-（RDW/BDW、ASCII、`INDEXED BY`、88 求值、66 不参与布局、过程部）、拒收面与
+（RDW/BDW、ASCII、88 求值、66 不参与布局、过程部；`INDEXED BY` / `ASCENDING KEY` /
+`DESCENDING KEY` 当时未支持，0.1.35 起已解析接受并校验）、拒收面与
 验证方式。README、API.md、申报书与 PLAN 都指向它。
 
 ### Tests — 975 → 983

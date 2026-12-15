@@ -220,8 +220,9 @@ moon build --target wasm   通过
   逐条状态与边界。
 - PIC 类别 × USAGE 的位数上限与存储宽度。
 - 各 USAGE 的**合法取值范围**（这是旧申报书缺的那张表）。
-- 明确不在范围的项（过程部、RDW/BDW、ASCII、INDEXED BY、88 求值、
-  66 不参与布局等）与拒收面。
+- 明确不在范围的项（过程部、RDW/BDW、ASCII、88 求值、66 不参与布局等）与拒收面；
+  `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` 当时未支持，0.1.35 起已解析接受并校验
+  （不改变存储布局；运行期索引访问/排序属于过程部）。
 
 ### 意见 2：「已声明支持的 COMP-3 字段仍会拒绝超过 Int64 容量的合法数值」
 

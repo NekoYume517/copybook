@@ -569,7 +569,7 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
     // 选择语义在本实现里由「多个 01 并列拼接」承接，OCCURS 展开给出的是
     // 另一种完全不同的布局。GnuCOBOL 默认接受 level-01 OCCURS 属方言
     // 扩展（-std=ibm-strict 同拒）；本项目目标平台是 IBM z/OS，按 IBM
-    // 规则显式报错（与 INDEXED BY 的子集边界处理同族）。02..49 层的
+    // 规则显式报错（与其它按 IBM 规则显式拒绝的解析校验同族）。02..49 层的
     // OCCURS（组级 / 叶级 / ODO / 嵌套展开）不受影响。
     if (lvl == 1 || lvl == 77) && entry.saw_occurs {
       raise SyntaxError(
