@@ -11,10 +11,9 @@
 //
 // 第二次导出把列宽从 22 撑到 34，「同一份数据两次导出可逐字节比较」直接失效。
 //
-// 修法：把「某 CellValue 在某 PIC 上印成什么」收成一个函数 `cell_text(pic, v)`，
-// `render_table` 与 `to_display` 的浮点分支同源；COMP-1/COMP-2 上的 `Text`
-// 先 `parse_double` 再 `format_json_number`，解析失败退回原串（与
-// `numeric_text_json` 的坏字面量回退同一条路）。
+// 现行（0.1.23 起）：`cell_text(pic, v)` 对 Text 直接返回原串，只有
+// `Float` / `FloatRaw` 走 `format_json_number`；表格与 JSONL 同形且不缩精度。
+// 下列测试锁定了 Text/Float 两条路径与既有十进制显示行为。
 
 ///|
 fn r16d3_comp1_layout() -> RecordLayout raise ParseError {

@@ -546,3 +546,16 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 模板 ODO 计数 | `dep.name` 是精确路径时不回退 | `01 CNT` 被当作 `R.CNT` 的 ODO 计数 |
 
 回归：`src/review27_test.mbt`（4 条），总计 1525。
+
+## 27. 第二十八轮（第十六轮评审）：手建 OCCURS 统一与退出码
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| layout_exact_paths | 含字段自身 PATH + occurs>1 的 PATH(k) | 0.1.30 排除自身 PATH，B.A 裸名消费顶层 A，值写两字段 |
+| field_value 裸名 | `field.name == base` 自身基路径放行，否则精确路径集合挡住 | 0.1.30 自身手建 occurs 的裸名被自身 PATH 挡住 |
+| render_jsonl occurs>1 | PATH(k) 优先；k==1 缺失用原字段取裸路径/裸名 | 展开 elem 被自身 PATH 挡住，首元素 null |
+| __nibbles/__float_hex | 裸名允许自身 base 或非 field_paths | 手建 occurs>1 裸名旁路被静默丢 |
+| wasm-gc decode | 空检查前移；exit 2 闸门仅 data.length()>=rec_len 触发 | 空/短数据被报 exit 2，违反 exit 1 契约 |
+| API COMP Text | Text 原样显示，Float/FloatRaw 才格式化 | API 旧段称 parse_double/format_json_number |
+
+回归：`src/review28_test.mbt`（3 条），总计 1528。

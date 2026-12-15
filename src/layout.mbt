@@ -3237,8 +3237,9 @@ fn[T] field_value(
           Some(v) => if exact_paths.contains(base) { None } else { Some(v) }
           None =>
             // 裸名候选若同时是另一个字段的精确完整路径（例如顶层基本项 A
-            // 与另一个 01 的 B.A 同名），不得把该键再消费给 B.A（review26）。
-            if exact_paths.contains(field.name) {
+            // 与另一个 01 的 B.A 同名），不得把该键再消费给 B.A；但本字段
+            // 自身的基路径（手建 occurs>1 的 PATH==name）仍可作为首项后备。
+            if exact_paths.contains(field.name) && field.name != base {
               None
             } else {
               values.get(field.name)
@@ -3257,17 +3258,17 @@ fn[T] field_value(
 fn layout_exact_paths(layout : RecordLayout) -> Map[String, Bool] {
   let m : Map[String, Bool] = Map([])
   for f in layout.fields {
+    // 原始声明 path 也记为精确路径（用于挡住另一字段的裸名/裸路径后备）。
+    // 手建 occurs>1 的元素精确键另加 PATH(k)；对这类字段自身的裸路径首项
+    // 后备由调用方（render_jsonl k=1 用原字段取值、table 用列集合）负责，
+    // field_value 的裸路径回退不再为它放行（review28）。
+    m[f.path] = true
     if f.occurs > 1 {
-      // 手建未展开 OCCURS：元素的精确键是 PATH(k)，原始 PATH 只是第一项
-      // 的后备，不能把自身声明 path 当成「另一个字段的精确路径」而屏蔽
-      // 后备（review27）。
       let mut k = 1
       while k <= f.occurs {
         m["\{f.path}(\{k})"] = true
         k = k + 1
       }
-    } else {
-      m[f.path] = true
     }
   }
   m

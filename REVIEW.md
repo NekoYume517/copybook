@@ -598,3 +598,15 @@ unknown-key 提示改为规范的 `G.H.A(1)(1)` 形态并验证示例可解析�
 `!field_paths.contains(field.name)` 判定（顶层 A 的精确路径不再被 B.A 消费）；
 模板 ODO 计数解析对 `dep.name` 做精确路径判定（`01 CNT` 不再充当 `R.CNT`）。
 新增 `src/review27_test.mbt` 4 条，测试 1521 → 1525。
+
+---
+
+## 21. 第二十八轮（2026-12-15，第十六轮评审 · 收敛）
+
+评审对象 `0.1.30`，发行 `0.1.31`。4 条：手建 occurs>1 的精确路径/别名统一
+（layout_exact_paths 重新包含自身 PATH；field_value 自身基路径允许裸名后备；
+render_jsonl k==1 用原字段取裸路径/裸名；含显式下标优先级；__nibbles/__float_hex
+允许自身基路径裸名）——修复旁路经纬丢字节与多 01 精确键被另一字段消费；
+wasm-gc 空/过短数据在 --record-length 丢字节闸前先判空，闸门仅在存在完整记录
+时触发（exit 1 数据错误）；API.md 更正 COMP Text 原样显示（0.1.23 起）并同步
+review16_d3 注释。新增 `src/review28_test.mbt` 3 条，测试 1525 → 1528。

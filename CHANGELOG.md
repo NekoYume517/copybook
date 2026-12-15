@@ -6,6 +6,36 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.31] — 2026-12-15（第十六轮评审 · 收敛）
+
+第二十八轮复核修掉 4 条（手建 occurs>1 精确/别名统一、wasm-gc 解码退出码、
+API 旧描述），测试 1525 → 1528。
+
+### Fixed
+
+- **手建 occurs>1 的精确键集合与旁路裸名不一致**：
+  - `layout_exact_paths` 重新包含字段自身声明 `PATH`（同时保留 `PATH(k)`），
+    用于挡住另一字段的裸名/裸路径消费；`field_value` 对自身基路径
+    `field.name == base` 仍允许裸名首项后备。
+  - `render_jsonl` 的 occurs>1 元素循环改为：`PATH(k)` 显式键优先，k==1 缺失时
+    用**原字段**（未展开 path）调 field_value 取裸路径/裸名后备，避免展开后的
+    elem 被自身 PATH 判成另一字段精确路径而输出 null。
+  - `__nibbles`/`__float_hex` 裸名回退允许 `field.name == base`（本字段基路径）
+    或不在 `field_paths` 中；顶层手建 occurs>1 的裸名旁路不再被自身声明 PATH
+    屏蔽，B.A 也不会消费顶层 A 的精确键。
+- **wasm-gc 上空/过短数据被 --record-length 丢字节闸报 exit 2**：`cmd_decode`
+  把空文件检查前移到丢字节闸之前；wasm-gc 的 exit 2 闸门仅在
+  `data.length() >= rec_len`（确有完整记录）时触发；过短/残片交由
+  decode_records 报数据错误 exit 1。非机读输出的既有 warning 文案保持不变。
+- **API.md 仍称 COMP-1/COMP-2 的 Text 经 parse_double/format_json_number
+  归一化**：更新为 0.1.23 起 Text 原样显示、只有 Float/FloatRaw 走
+  format_json_number；同步 review16_d3 测试顶部注释。
+
+### Tests / Docs
+
+- 新增 `src/review28_test.mbt`（3 条：手建 occurs>1 裸名旁路、跨字段裸名不泄露、
+  手建裸路径 JSONL 首元素）；同步版本与测试数 1528。
+
 ## [0.1.30] — 2026-12-15（第十五轮评审 · 收敛）
 
 第二十七轮复核修掉 4 条 exact_paths 贯通/手建 OCCURS 回归，测试 1521 → 1525。

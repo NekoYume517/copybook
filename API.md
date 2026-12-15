@@ -868,14 +868,15 @@ R.N
 
 回归：`src/review16_d4_null_vs_empty_table_test.mbt`。
 
-**COMP-1 / COMP-2 的 `Text` 单元格在表格与 JSONL 同形（第十六轮）**：
-`parse_jsonl_row` 把 JSON number 存成原文 `Text`；旧实现表格直接印原串
-（指数被展开成 `0.00000000000000020848244276918748`），JSONL 印
-`2.0848244276918748e-16` —— 同一份数据两次导出列宽从 22 撑到 34。现在
-`cell_text(pic, v)` 对 COMP-1/COMP-2 上的 `Text` 先 `parse_double` 再
-`format_json_number`（解析失败退回原串），表格与 JSONL 同形；`PIC X` 上的
-`"007"` 仍原样输出。实测 `05 A COMP-1.`、记录 `33 F0 5D 28`：JSONL 与表格
-都印 `2.0848244276918748e-16`。回归：`src/review16_d3_comp_text_cell_test.mbt`。
+**COMP-1 / COMP-2 的 `Text` 单元格在表格与 JSONL 同形（0.1.23 起原样显示）**：
+`parse_jsonl_row` 把 JSON number 存成原文 `Text`；`cell_text(pic, v)` 对
+`Text` 直接返回原串（不再 `parse_double` 归一化），只有 `Float` / `FloatRaw`
+走 `format_json_number`。于是 `PIC X` 上的 `"007"`、COMP-1 上的
+`0.00000000000000020848244276918748` 都在表格与 JSONL 中保持原样；JSONL 对
+合法 JSON number 文本写 number、对其余文本写 JSON 字符串。实测
+`05 A COMP-1.`、记录 `33 F0 5D 28` 仍印 `2.0848244276918748e-16`（decode 给出
+`Float`）；而 parse 得到的固定十进制文本原样保留。回归：
+`src/review16_d3_comp_text_cell_test.mbt`、`src/review20_test.mbt`。
 
 `render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计；0.1.16 与数据面
 同源）：`digits` / `storage_digits` 非负，且 `Numeric` 的 `|scale|` 不超过

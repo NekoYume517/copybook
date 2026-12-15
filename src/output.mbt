@@ -777,7 +777,20 @@ pub fn render_jsonl(
             occurs: 1,
             total_length: field.byte_length,
           }
-          match field_value(elem, row, exact_paths) {
+          // k==1 先看显式 PATH(1)，缺失时用原字段（未展开 path）取裸路径/
+          // 裸名后备；layout_exact_paths 含原字段 path，不能拿展开后的
+          // elem 调 field_value，否则自身裸路径被误判为另一字段的精确路径
+          // （review27/28）。
+          let raw = match row.get(key) {
+            Some(v) => Some(v)
+            None =>
+              if k == 1 {
+                field_value(field, row, exact_paths)
+              } else {
+                None
+              }
+          }
+          match raw {
             Some(v) => emit(key, elem, v)
             None => if odo_resolved { emit(key, elem, Null) }
           }

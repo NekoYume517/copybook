@@ -1017,6 +1017,15 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   // 10` 反而会警告 —— 于是「丢 4 字节有警告、丢 3 字节没有」。
   // 各条记录的实际长度一致时口径与旧文案逐字相同（`layout length 6` + 单个数字）；
   // 不一致时给区间，绝不让「each record 的 trailing N 字节」这句话变成假的。
+  // 空文件不是「成功解码了 0 条记录」；必须先于丢字节闸判断，否则 wasm-gc
+  // 对空/过短数据报 exit 2（review28）。
+  if data.length() == 0 {
+    diag(
+      "decode: data file '\{data_path}' is empty (expected \{rec_len}-byte records)",
+    )
+    return EXIT_DATA
+  }
+  let has_complete_record = data.length() >= rec_len
   let (min_trailing, max_trailing) = record_trailing_span(layout, data, rec_len)
   // **被压掉的「丢弃字节」提示 = 静默丢字节**（第四轮评审 B1）。
   //
@@ -1027,7 +1036,7 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   // wasm-gc 0 B，exit 0、正文里什么都没有，调用方拿到的 16 字节文件被悄悄写成
   // 10 字节。这是「把失败伪装成什么都没发生」，按 CB-41 的口径不许压：
   // 在这里直接拒绝输出（Fatal 恒发），而不是让它变成无痕的 exit 0。
-  if max_trailing > 0 && !diag_enabled.val {
+  if has_complete_record && max_trailing > 0 && !diag_enabled.val {
     diag(
       "decode: --record-length \{rec_len} exceeds the layout length (\{trailing_phrase(min_trailing, max_trailing)} of each record are outside the copybook and would be silently dropped, and this backend has no stderr for the advisory while writing machine-readable JSONL); refusing to write output (use --record-length equal to the actual record length, or --format table)",
     )
@@ -1046,14 +1055,6 @@ fn cmd_decode(opts : Options, out : (String) -> Unit) -> Int32 {
   }
   warn_sync_layout(layout)
   warn_layout_holes(layout)
-  // 空文件不是「成功解码了 0 条记录」，而是没有数据可解。
-  // 静默返回 0 会让调用方（尤其是脚本）误以为文件正常。
-  if data.length() == 0 {
-    diag(
-      "decode: data file '\{data_path}' is empty (expected \{rec_len}-byte records)",
-    )
-    return EXIT_DATA
-  }
   match @lib.decode_records(layout, data, rec_len) {
     Err(e) => {
       // **失败要报记录号**（2026-12-12 第十轮评审）：同一份数据走 `verify`

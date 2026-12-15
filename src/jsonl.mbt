@@ -1430,7 +1430,11 @@ fn parse_jsonl_row_indexed(
         let float_bypass = match float_raw.get(field.path) {
           Some(bs) => Some((field.path, bs))
           None =>
-            if first_only && !field_paths.contains(field.name) {
+            if first_only &&
+              (
+                field.name == split_index_suffix(field.path).0 ||
+                !field_paths.contains(field.name)
+              ) {
               match float_raw.get(field.name) {
                 Some(bs) => Some((field.name, bs))
                 None => None
@@ -1721,7 +1725,11 @@ fn parse_jsonl_row_indexed(
             Some(np)
           }
           None =>
-            if first_only && !field_paths.contains(field.name) {
+            if first_only &&
+              (
+                field.name == split_index_suffix(field.path).0 ||
+                !field_paths.contains(field.name)
+              ) {
               match nibbles.get(field.name) {
                 Some(np) => {
                   nibbles.remove(field.name)
