@@ -475,7 +475,19 @@ fn check_numeric_pic_consistency(pic : PicClause) -> Unit raise ParseError {
             "\{label}: \{explain}; expected 1..\{scale} storage digit(s) (leading P keeps the scale larger than the stored digits)",
           )
         }
-      } else if pic.digits == 0 && scale <= 0L {
+      } else if pic.digits == 0 && scale < 0L {
+        // **零整数位 + 尾随 P**（review32 反打）：`V99PP` / `V9PP` 这类
+        // 「V 之后全是小数位，再接尾随 P」的合法形态。IBM 规定尾随 P 时
+        // 假定小数点移到 P 的右侧，于是 digits（整数位）=0、scale 为负，而
+        // 存储位数是 V 之后的那几个数字位（>=1）。旧实现把它并进下面的
+        // `scale<=0` 分支、要求 storage==0，于是 parse 成功、layout 必报
+        // 「expected 0 storage digit(s)」—— parser 与 layout 自相矛盾。
+        if storage < 1L {
+          raise InvalidLayout(
+            "\{label}: \{explain}; expected at least 1 storage digit for a zero-integer-digit trailing-P item",
+          )
+        }
+      } else if pic.digits == 0 && scale == 0L {
         // review18 L5：digits=0、scale=0 的普通数值项（不是 COMP-1/2 哨兵）
         // 只有零存储位才自洽。旧实现直接跳过，手建 storage_digits=5 得到
         // 一个 5 字节的「9(0)」字段，报告与实际宽度打架。

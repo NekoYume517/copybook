@@ -92,3 +92,26 @@ test "review32: 乱序 __tail_gap 在解析期被拒绝" {
     Err(e) => assert_true(e.to_display().contains("ascending"))
   }
 }
+
+///|
+test "review32: 零整数位 + 尾随 P 的数值 PIC（V99PP）parse 与 layout 自洽" {
+  // V99PP：V 之后全是小数位、再接尾随 P。IBM 规定尾随 P 时假定小数点移到
+  // P 右侧 → digits=0、scale=-2、storage=2（V 之后的两个数字位）。
+  // 旧实现：parse 成功但 compile_layout 报「expected 0 storage digit(s)」，
+  // parser 与 layout 自相矛盾。修复后 layout 接受，宽度 = 2 字节。
+  let p = parse_pic_clause("V99PP", 1, 1)
+  inspect(p.digits, content="0")
+  inspect(p.scale, content="-2")
+  inspect(p.storage_digits, content="2")
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A PIC V99PP.\n"))
+  inspect(layout.byte_length, content="2")
+  // 同族：V9PP（storage 1）、SV99PP（带符号）。
+  inspect(
+    compile_layout(parse_copybook("01 R.\n  05 A PIC V9PP.\n")).byte_length,
+    content="1",
+  )
+  inspect(
+    compile_layout(parse_copybook("01 R.\n  05 A PIC SV99PP.\n")).byte_length,
+    content="2",
+  )
+}

@@ -24,14 +24,14 @@ moon version
 
 ```bash
 moon check     # 类型检查，0 error
-moon test      # 1546 个测试，全绿
+moon test      # 1547 个测试，全绿
 moon build --target wasm
 ```
 
 预期输出（`moon test`）：
 
 ```
-Total tests: 1546, passed: 1546, failed: 0.
+Total tests: 1547, passed: 1547, failed: 0.
 ```
 
 > `Total tests` 由 `cmd/copybook/doc_test_count_lock_wbtest.mbt` 锁住（数源码树里
@@ -260,6 +260,7 @@ moon test
 ## 十、看到这里还没被说服？
 
 `docs/implementation.md` 记录了 17 节实现细节，其中 8 节是真实踩到的算术陷阱，每一条都对应一个曾经算错的具体数字（比如 REDEFINES 算出 35、`S9(4) COMP` 曾错算成 1 字节）；第 12、13 节是解析期报错的两批「静默取一个值」的输入（第十四轮五类 + 第十五轮九类），第 14 节是「同一个库的两个入口说法不同」的四条，第 15 节是第十六轮「公开 API / 载体 / 显示口径」的收口，第 16 节是第十七轮「数值桥 / 编辑型 / 手建布局」的收口，第 17 节是第十八轮「解析边界 / ODO 类型 / 精确浮点」的收口。这些不是假设性问题，是实际发生并被测试锁住的。
+
 
 
 

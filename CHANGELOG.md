@@ -6,6 +6,32 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.37] — 2026-12-15（第三轮反打 · 数值 PIC 尾随 P 自洽）
+
+第三轮评审（往返/数值 P 一致性/JSONL 幂等）反打，测试 1546 → 1547。
+
+### Fixed
+
+- **零整数位 + 尾随 P 的数值 PIC（`V99PP` / `V9PP` / `SV99PP`）parse 成功但
+  layout 拒绝**（layout）：`check_numeric_pic_consistency` 把 `digits==0 &&
+  scale<=0` 一律当成「零位零标度」要求 `storage==0`，于是合法的「V 之后全是
+  小数位、再接尾随 P」形态（digits=0、scale<0、storage>=1）被误拒 —— 同一份
+  copybook parse 成功、`compile_layout` 必报 `expected 0 storage digit(s)`，
+  parser 与 layout 自相矛盾。修后该形态按尾随 P 语义接受（宽度 = 存储位数）。
+
+### Tests
+
+- `src/review32_test.mbt` 补 1 条（V99PP/V9PP/SV99PP 的 digits/scale/storage
+  三投影与布局宽度自洽）。测试 1546 → 1547。
+
+### 说明
+
+- 第三轮另两条候选经复现判定为**误报**，未改代码：①「`9(3)V99PP` 的 V99 被
+  尾随 P 丢弃」——IBM 规定尾随 P 时假定小数点移到 P 右侧，V 的位置被 P 覆盖，
+  当前 `scale=-trailing_p` 正确；②「相邻 `__tail_gap` 区间 parse 接受、encode
+  拒绝」——这是本项目既定的两阶段校验（parse 做结构校验、encode 做语义校验，
+  见 `jsonl_tail_gap_occurs_view_test` 的「多区间带中洞」用例），非缺陷。
+
 ## [0.1.36] — 2026-12-15（第三十二轮评审 · 精简与遗留清理）
 
 以评审者视角对仓库做多面审查（parser / layout / codec / jsonl+output / CLI），
@@ -1805,3 +1831,5 @@ IBM 的 77 是 stand-alone item（分配在 WORKING-STORAGE，从不属于文件
 
 959 tests（+9：`odo_declared_bound_one` 3、`encode_variable_record_length` 3、
 `odo_record_length` 3），三后端（wasm / wasm-gc / js）全绿。
+
+

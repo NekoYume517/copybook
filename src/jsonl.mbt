@@ -2044,6 +2044,12 @@ fn parse_gap_intervals(
                 "\{key} interval [\{s}, \{e}) must be non-empty (start < end)",
               )
             }
+            // 与 encode 的 gap_spec_canonical 同源：只挡**重叠**（s < prev_end）。
+            // 首尾相接（s == prev_end）由 parse 放行、留给 encode 的语义判据
+            // （gap_spec_maximal 的「相邻必合并」与「几何不能覆盖已写字节」）
+            // 处理 —— 这是本项目既定的两阶段校验（见 jsonl_tail_gap_occurs_view_test
+            // 的「多区间带中洞」用例：parse 接受、encode 拒收）。旧判据只挡
+            // s < prev_end 之外的乱序，这里补上乱序（s < prev_end 已含乱序与重叠）。
             if s < prev_end {
               return Err(
                 "\{key} intervals must be strictly ascending and non-overlapping, got [\{s}, \{e}) after ending at \{prev_end}",
