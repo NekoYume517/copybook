@@ -620,3 +620,13 @@ review16_d3 注释。新增 `src/review28_test.mbt` 3 条，测试 1525 → 1528
 occurs>1 第一列显式 PATH(1) 缺失时用原字段取裸路径/裸名后备（与 render_jsonl
 同源）——修复另一字段裸名泄入表格列；docs/implementation.md §15 更正 COMP Text
 原样显示（旧行为列入历史）。新增 `src/review29_test.mbt` 1 条，测试 1528 → 1529。
+
+---
+
+## 23. 第三十轮（2026-12-15，第十八轮评审 · 收敛）
+
+评审对象 `0.1.32`，发行 `0.1.33`。2 条 display/一致性：render_table 手建
+occurs>1 且 PATH 自带 `(1)` 时首列跳过拼出的 elem，显式 PATH(1) 优先、缺失用
+原字段取裸路径/裸名（与 render_jsonl/encode 同源）；模板 ODO 表格列按声明叶
+路径序 + 各维数字下标排序（修复 CNT X Z X，恢复 CNT X X Z）。新增
+`src/review30_test.mbt` 2 条，测试 1529 → 1531。

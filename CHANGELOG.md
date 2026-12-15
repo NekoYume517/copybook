@@ -6,6 +6,26 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.33] — 2026-12-15（第十八轮评审 · 收敛）
+
+第三十轮复核修掉 2 条 render_table 一致性问题，测试 1529 → 1531。
+
+### Fixed
+
+- **手建 occurs>1 且 PATH 自带 `(1)` 时首列取错后备**：render_table 对
+  `occurs_originals` 命中的第一列不再先对拼出的 elem 调 field_value（会被
+  `split_index_suffix` 再剥一层下标），改为显式 `PATH(1)` 优先、缺失时用原
+  字段取裸路径/裸名后备，与 render_jsonl/encode 完全同源。
+- **模板 ODO 表格列序错乱**：静态列先推 + 实际列后补会把尾随字段插到新元素
+  之前（CNT X Z X）。ODO 分支收集列后按声明叶路径声明序 + 各维数字下标排序
+  （`table_decl_rank`/`compare_table_paths`），列序恢复为 CNT X X Z，与
+  JSONL/静态布局/字节序一致。
+
+### Tests / Docs
+
+- 新增 `src/review30_test.mbt`（2 条：带下标 PATH 的首列显式优先、模板 ODO
+  列序）；同步版本与测试数 1531。
+
 ## [0.1.32] — 2026-12-15（第十七轮评审 · 收敛）
 
 第二十九轮复核修掉 2 条（render_table 精确路径集合、implementation 文档），

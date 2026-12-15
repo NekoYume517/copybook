@@ -569,3 +569,12 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | implementation §15 | Text 原样显示（0.1.23 起），旧行为列入历史 | 仍称 Text 走 format_json_number |
 
 回归：`src/review29_test.mbt`（1 条），总计 1529。
+
+## 29. 第三十轮（第十八轮评审）：表格后备与列序
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 手建 occurs>1 首列（PATH 带 (1)） | 显式 PATH(1) 优先；缺失用原字段 field_value 取后备 | 先对拼出的 elem 查，split_index_suffix 剥全部下标，裸路径/裸名先命中 |
+| 模板 ODO 列序 | 列按声明叶路径序 + 各维数字下标排序（table_decl_rank） | 静态列先、实际列后补，尾随字段插到新元素前 CNT X Z X |
+
+回归：`src/review30_test.mbt`（2 条），总计 1531。

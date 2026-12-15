@@ -1097,6 +1097,68 @@ fn row_value_for_target(
 }
 
 ///|
+/// 声明叶路径的声明序（用于 ODO 模板表格列排序，review30）。
+fn table_decl_rank(layout : RecordLayout) -> Map[String, Int32] {
+  let entries : Array[(String, String)] = []
+  collect_declared_leaf_names(layout.source_specs, "", entries)
+  let m : Map[String, Int32] = Map([])
+  let mut i = 0
+  for e in entries {
+    if !m.contains(e.1) {
+      m[e.1] = i
+      i = i + 1
+    }
+  }
+  m
+}
+
+///|
+fn compare_table_paths(
+  rank : Map[String, Int32],
+  a_path : String,
+  b_path : String,
+) -> Int32 {
+  let (ba, sa) = split_index_suffix(a_path)
+  let (bb, sb) = split_index_suffix(b_path)
+  let ra = match rank.get(ba) {
+    Some(r) => r
+    None => 1073741823
+  }
+  let rb = match rank.get(bb) {
+    Some(r) => r
+    None => 1073741823
+  }
+  if ra != rb {
+    return ra - rb
+  }
+  let ia = match parse_subscript_list(sa) {
+    Some(x) => x
+    None => []
+  }
+  let ib = match parse_subscript_list(sb) {
+    Some(x) => x
+    None => []
+  }
+  let mut i = 0
+  while i < ia.length() && i < ib.length() {
+    if ia[i] != ib[i] {
+      return ia[i] - ib[i]
+    }
+    i = i + 1
+  }
+  if ia.length() != ib.length() {
+    return ia.length() - ib.length()
+  }
+  if a_path < b_path {
+    -1
+  } else if a_path > b_path {
+    1
+  } else {
+    0
+  }
+}
+
+///|
 pub fn render_table(
   layout : RecordLayout,
   rows : Array[Map[String, CellValue]],
@@ -1146,6 +1208,20 @@ pub fn render_table(
     append_table_columns(layout, None, col_fields, col_headers)
   }
   let ncol = col_fields.length()
+  // ODO 模板列序：静态列先推、实际列后补会把尾随字段插到新元素之前；
+  // 按声明叶路径顺序 + 各维数字下标排序，保持字节/JSONL 列序（review30）。
+  if layout_has_odo(layout) && layout.source_specs.length() > 0 && ncol > 1 {
+    let rank = table_decl_rank(layout)
+    let pairs : Array[(FieldLayout, String)] = []
+    for i = 0; i < ncol; i = i + 1 {
+      pairs.push((col_fields[i], col_headers[i]))
+    }
+    pairs.sort_by(fn(x, y) { compare_table_paths(rank, x.0.path, y.0.path) })
+    for i = 0; i < ncol; i = i + 1 {
+      col_fields[i] = pairs[i].0
+      col_headers[i] = pairs[i].1
+    }
+  }
   if ncol == 0 {
     // **全 FILLER 布局要能辨识**（C12，2026-11-17 审计）：`01 R. 05 FILLER
     // PIC X(4).` 是合法布局（`byte_length = 4`、`fields` 为空），JSONL 路径由
@@ -1190,15 +1266,23 @@ pub fn render_table(
       // 表格与 JSONL 上给出互相矛盾的结论 —— `{"A":"5"}` 让 `A OCCURS 3`
       // 的三个元素全显示 5（JSONL 是 5/null/null），而 `{"R.A":"7"}`
       // （裸路径，同样是第一项的后备）在表格里完全不认、三列全空。
-      let v = match field_value(field, row, table_exact) {
-        Some(x) => x
-        None =>
-          match occurs_originals.get(field.path) {
-            Some(orig) =>
+      // 手建 occurs>1 第一列：显式 PATH(1) 优先；缺失时用原字段取裸路径/
+      // 裸名后备（与 render_jsonl k==1 完全同源）。不能先对拼出的 elem 调
+      // field_value——PATH 自带 (1) 时 split_index_suffix 会再剥一层下标，
+      // 让裸路径/裸名先于显式 PATH 命中（review29/30）。
+      let v = match occurs_originals.get(field.path) {
+        Some(orig) =>
+          match row.get(field.path) {
+            Some(x) => x
+            None =>
               match field_value(orig, row, table_exact) {
                 Some(x) => x
                 None => Null
               }
+          }
+        None =>
+          match field_value(field, row, table_exact) {
+            Some(x) => x
             None => Null
           }
       }
