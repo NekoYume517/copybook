@@ -74,7 +74,7 @@
 
 ## 3. 标准兼容性验证
 
-- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1537）。
+- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1547）。
 - **数值入口**：HFP/IEEE 精确一次舍入，COMP-3/DISPLAY 31 位宽十进制，随机往返对照。
 - **布局**：`layout` 子命令与编译布局对 OCCURS/REDEFINES/SYNC/ODO/77/66/88 的判定；所有合法
   布局 `decode → JSONL → encode` 逐字节恒等（`verify`）。
@@ -89,3 +89,4 @@
    `DESCENDING KEY`），并更新 README/SCOPE/API；不再作为排除项。
 3. **“IBM ARITH(EXTEND) 下合法的 19 至 31 位 DISPLAY 字段判为超限”**：已实现
    DISPLAY 1..31 全量支持（解析、布局、编解码、JSONL、scale 域），回归测试锁定。
+
