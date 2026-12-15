@@ -655,6 +655,7 @@ pub fn render_jsonl(
   } else {
     None
   }
+  let static_exact = layout_exact_paths(layout)
   for row in rows {
     // **ODO：每条行按对象值重编译布局**（D3，2026-12-04 验收修复）：
     // 静态 layout 按上界展开，会把不存在的 X(3..5) 也渲染成 null、并把
@@ -676,6 +677,7 @@ pub fn render_jsonl(
     }
     let has_gaps = odo_resolved &&
       layout_static_gaps(actual_layout).length() > 0
+    let exact_paths = layout_exact_paths(actual_layout)
     let obj : Map[String, Json] = Map([])
     let nib : Map[String, Json] = Map([])
     let floats : Map[String, Json] = Map([])
@@ -775,7 +777,7 @@ pub fn render_jsonl(
             occurs: 1,
             total_length: field.byte_length,
           }
-          match field_value(elem, row) {
+          match field_value(elem, row, exact_paths) {
             Some(v) => emit(key, elem, v)
             None => if odo_resolved { emit(key, elem, Null) }
           }
@@ -785,7 +787,7 @@ pub fn render_jsonl(
       }
       // 取值口径与 encode_field / parse_jsonl_row / field_will_write 同一个
       // `field_value`（C4）：完整路径 → 裸路径 → 裸名，裸键只服务第一项。
-      let v = match field_value(field, row) {
+      let v = match field_value(field, row, exact_paths) {
         Some(x) => x
         None => {
           // **不编造 null**（review15 O3）：ODO 重编译失败时 `actual_layout`
@@ -860,7 +862,7 @@ pub fn render_jsonl(
               Some(pair) => {
                 let (target, pic) = pair
                 if !obj.contains(target) {
-                  match row_value_for_target(row, target) {
+                  match row_value_for_target(row, target, static_exact) {
                     Some(v) =>
                       obj[target] = match v {
                         Text(s) => numeric_text_json(pic, s)
@@ -891,7 +893,7 @@ pub fn render_jsonl(
           Some(pair) => {
             let (target, pic) = pair
             if !obj.contains(target) {
-              match row_value_for_target(row, target) {
+              match row_value_for_target(row, target, static_exact) {
                 Some(v) =>
                   obj[target] = match v {
                     Text(s) => numeric_text_json(pic, s)
@@ -1056,14 +1058,26 @@ fn append_table_columns(
 fn row_value_for_target(
   row : Map[String, CellValue],
   target : String,
+  exact_paths : Map[String, Bool],
 ) -> CellValue? {
   match row.get(target) {
     Some(v) => Some(v)
     None => {
       let (base, _) = split_index_suffix(target)
-      match row.get(base) {
-        Some(v) => Some(v)
-        None => row.get(last_name_segment(base))
+      if exact_paths.contains(base) {
+        None
+      } else {
+        match row.get(base) {
+          Some(v) => Some(v)
+          None => {
+            let name = last_name_segment(base)
+            if exact_paths.contains(name) {
+              None
+            } else {
+              row.get(name)
+            }
+          }
+        }
       }
     }
   }
@@ -1127,6 +1141,10 @@ pub fn render_table(
     // 不可区分。给一行说明并保留 exit 0（布局合法、解码成功，不是错误）。
     return "(no value fields; \{layout.byte_length} byte(s) of FILLER)\n"
   }
+  let table_exact : Map[String, Bool] = Map([])
+  for f in col_fields {
+    table_exact[f.path] = true
+  }
   let sb = StringBuilder()
   // 列宽：表头 vs 所有单元格
   let widths : Array[Int32] = []
@@ -1148,7 +1166,7 @@ pub fn render_table(
       // 表格与 JSONL 上给出互相矛盾的结论 —— `{"A":"5"}` 让 `A OCCURS 3`
       // 的三个元素全显示 5（JSONL 是 5/null/null），而 `{"R.A":"7"}`
       // （裸路径，同样是第一项的后备）在表格里完全不认、三列全空。
-      let v = match field_value(field, row) {
+      let v = match field_value(field, row, table_exact) {
         Some(x) => x
         None => Null
       }

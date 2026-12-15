@@ -3223,21 +3223,43 @@ fn only_first_indices(suffix : StringView) -> Bool {
 /// 编码 / `field_will_write` 空洞判定）**共用本函数**：前两次漏镜像的 P2
 /// （A2 的空串、2026-11-15 的空洞判定）都是"同一语义在一个方向写了、另一个
 /// 方向没写"。裸键只服务第一个元素（`only_first_indices`），`A(2)` 不会去碰 `A`。
-fn[T] field_value(field : FieldLayout, values : Map[String, T]) -> T? {
+fn[T] field_value(
+  field : FieldLayout,
+  values : Map[String, T],
+  exact_paths : Map[String, Bool],
+) -> T? {
   match values.get(field.path) {
     Some(v) => Some(v)
     None => {
       let (base, suffix) = split_index_suffix(field.path)
       if only_first_indices(suffix) {
         match values.get(base) {
-          Some(v) => Some(v)
-          None => values.get(field.name)
+          Some(v) => if exact_paths.contains(base) { None } else { Some(v) }
+          None =>
+            // 裸名候选若同时是另一个字段的精确完整路径（例如顶层基本项 A
+            // 与另一个 01 的 B.A 同名），不得把该键再消费给 B.A（review26）。
+            if exact_paths.contains(field.name) {
+              None
+            } else {
+              values.get(field.name)
+            }
         }
       } else {
         None
       }
     }
   }
+}
+
+///|
+/// 一份布局全部字段的精确路径集合（传给 field_value 判定裸名/裸路径是否
+/// 与另一个字段的完整路径重合）。
+fn layout_exact_paths(layout : RecordLayout) -> Map[String, Bool] {
+  let m : Map[String, Bool] = Map([])
+  for f in layout.fields {
+    m[f.path] = true
+  }
+  m
 }
 
 ///|

@@ -1734,6 +1734,7 @@ fn odo_counts_from_values(
   let pairs : Array[(String, String)] = []
   collect_odo_pairs(layout.source_specs, "", pairs)
   let counts : Map[String, Int32] = Map([])
+  let exact_paths = layout_exact_paths(layout)
   // 与 `layout_with_odo_counts_from_bytes` 同一条：raised 的计数越界
   // 错误要带**计数项自己的偏移**，而不是恒定的 0；对象同样按 `dep_ref`
   // 交给 `find` 解析（裸名 / 完整路径都行，见该函数顶部 D1 的说明）。
@@ -1751,7 +1752,7 @@ fn odo_counts_from_values(
         )
     }
     count_offset = dep.offset
-    let v = match field_value(dep, values) {
+    let v = match field_value(dep, values, exact_paths) {
       Some(v) => v
       None =>
         return Err(

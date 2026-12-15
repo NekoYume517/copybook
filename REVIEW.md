@@ -576,3 +576,14 @@ O(1) 别名/下标查询（render_table 静态 ODO 大布局 34s 回到 1s 量�
 前缀集合替代 #ODO×#叶子 扫描；check_odo_surplus_keys 先把裸别名解析到第一元素
 目标键，count=0 报 surplus（不再静默丢值），count=1 正确编码。新增
 `src/review25_test.mbt` 2 条，测试 1517 → 1519。
+
+---
+
+## 19. 第二十六轮（2026-12-15，第十四轮评审 · 收敛）
+
+评审对象 `0.1.28`，发行 `0.1.29`。2 条：`field_value`/`row_value_for_target`
+接收布局精确路径集合，裸路径/裸名候选若是另一字段的完整路径则不再作为后备
+（修复多 01 下 `{"A":"AB"}` 同时写入 A 与 B.A 的静默数据扩散；encode/decode
+ODO 计数/parse/render/table/field_will_write 全链路传入）；嵌套 OCCURS 的
+unknown-key 提示改为规范的 `G.H.A(1)(1)` 形态并验证示例可解析。新增
+`src/review26_test.mbt` 2 条，测试 1519 → 1521。

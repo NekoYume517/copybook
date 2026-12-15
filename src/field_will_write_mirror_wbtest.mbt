@@ -32,11 +32,11 @@ test "field_will_write honours the bare path for the first element only" {
   let row : Map[String, CellValue] = Map([])
   row["R.V"] = Text("CD")
   // 编码器会给 V(1) 写 "CD"（field_value 的裸路径后备）→ 空洞判定必须同答
-  assert_true(field_will_write(v1, Some(row)))
+  assert_true(field_will_write(v1, Some(row), Map([])))
   // 裸路径不服务第 2 个元素 → V(2) 不写，它那段仍是空洞
-  assert_false(field_will_write(v2, Some(row)))
+  assert_false(field_will_write(v2, Some(row), Map([])))
   row["R.V(2)"] = Text("EF")
-  assert_true(field_will_write(v2, Some(row)))
+  assert_true(field_will_write(v2, Some(row), Map([])))
 }
 
 ///|

@@ -526,3 +526,13 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | encode count=1 裸别名 | target 在 actual_paths，field_value 写值 | 同上 |
 
 回归：`src/review25_test.mbt`（2 条），总计 1519。
+
+## 25. 第二十六轮（第十四轮评审）：精确路径优先与提示一致性
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 裸路径/裸名后备 | `field_value(field, values, exact_paths)` / `row_value_for_target(..., exact_paths)`：候选本身是任意字段精确路径则跳过 | 顶层 A 的精确键被 B.A 当裸名重复消费，一值写两字段 |
+| 各入口传 exact_paths | encode_record/field_will_write/occurs_element_values/odo_counts_from_values/parse_jsonl_row_indexed/render_jsonl/render_table 均传所在布局或列集的精确路径集合 | 只按 name 回退 |
+| 嵌套 OCCURS 错误提示 | 说明每个维度按声明顺序追加规范 `(i)`，示例 `G.A(1)` / `G.H.A(1)(1)` | 建议 `G(1).A`，被同一解析器拒绝 |
+
+回归：`src/review26_test.mbt`（2 条），总计 1521。

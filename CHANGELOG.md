@@ -6,6 +6,30 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.29] — 2026-12-15（第十四轮评审 · 收敛）
+
+第二十六轮做最终收敛复核，修掉 2 条数据语义/提示缺陷，测试 1519 → 1521。
+
+### Fixed
+
+- **顶层基本项的完整路径与另一字段裸名重合时，一个键被写入两个字段**：
+  `01 A PIC X(5).` + `01 B. 05 FILLER... 05 A PIC X(2).` 下输入
+  `{"A":"AB"}` 会把 A 的值同时当成 B.A 的裸名后备，CLI exit 0 并把 B.A 字节
+  改成 AB。`field_value` 现在接收 `exact_paths`（`layout_exact_paths`）：裸路径/
+  裸名候选若本身是任意字段的精确完整路径则跳过该后备；encode、field_will_write、
+  occurs_element_values、decode ODO 计数、parse、render_jsonl、render_table 与
+  `row_value_for_target` 全部传入所在布局（或列集合）的精确路径集合。回归
+  `{"A":"AB"}` 只写 A，B.A 保持未赋值。
+- **嵌套 OCCURS 的 unknown-key 错误提示建议了被自己拒收的键形**：原文
+  `nested one G(1).A` 与实际键空间 `G.H.A(1)(1)` 不一致；提示改为「每个 OCCURS
+  维度按声明顺序在完整叶路径后追加规范 `(i)` 下标，如 `G.A(1)`、`G.H.A(1)(1)`」。
+
+### Tests / Docs
+
+- 新增 `src/review26_test.mbt`（2 条：路径/裸名重合只写精确字段、嵌套提示示例
+  可解析）；README/API/SCOPE/FIDELITY/INVARIANTS/implementation/REVIEW/PLAN/
+  DEMO/CHANGELOG 同步版本与测试数 1521。
+
 ## [0.1.28] — 2026-12-15（第十三轮评审 · 收敛）
 
 第二十五轮做最终收敛复核，修掉 3 条性能/数据完整性缺陷，测试 1517 → 1519。

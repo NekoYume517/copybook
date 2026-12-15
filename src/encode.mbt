@@ -804,6 +804,7 @@ fn encode_field(
   field : FieldLayout,
   values : Map[String, CellValue],
   float_mode : FloatMode,
+  exact_paths : Map[String, Bool],
 ) -> Result[Unit, DecodeError] {
   let pic = field.pic
   let offset = field.offset
@@ -817,7 +818,7 @@ fn encode_field(
   // 取值顺序统一收敛在 `field_value`（C4）：完整路径 → 裸路径 → 裸名，
   // 且裸键只服务第一个元素。手写 JSON 的宽容度与 render_jsonl /
   // parse_jsonl_row / field_will_write 完全同源。
-  let v = match field_value(field, values) {
+  let v = match field_value(field, values, exact_paths) {
     Some(x) => x
     None => Null
   }
@@ -1514,6 +1515,7 @@ fn primary_end_offset(layout : RecordLayout) -> Int32 {
 fn field_will_write(
   field : FieldLayout,
   values : Map[String, CellValue]?,
+  exact_paths : Map[String, Bool],
 ) -> Bool {
   if !field.is_redefining {
     return true
@@ -1523,7 +1525,7 @@ fn field_will_write(
     // 与 encode_field 同一个取值函数（C4）：空洞判定说「不写」而编码器说
     // 「写」是 CB-16 那一类两条路径结论矛盾的根源，取值口径必须同源。
     Some(m) =>
-      match field_value(field, m) {
+      match field_value(field, m, exact_paths) {
         Some(x) => x
         None => return false
       }
@@ -1553,6 +1555,7 @@ fn occurs_element_values(
   field : FieldLayout,
   k : Int32,
   values : Map[String, CellValue],
+  exact_paths : Map[String, Bool],
 ) -> Map[String, CellValue] {
   let key = "\{field.path}(\{k})"
   let scoped : Map[String, CellValue] = Map([])
@@ -1562,7 +1565,7 @@ fn occurs_element_values(
       if k == 1 {
         // 第一个元素的后备与 parser 展开的叶子同源（C4 的 `field_value`），
         // 不再另写一份 path → name 的查找。
-        match field_value(field, values) {
+        match field_value(field, values, exact_paths) {
           Some(v) => scoped[key] = v
           None => ()
         }
@@ -1578,6 +1581,7 @@ fn written_intervals(
   values : Map[String, CellValue]?,
 ) -> Array[(Int32, Int32)] {
   let ivs : Array[(Int32, Int32)] = []
+  let exact_paths = layout_exact_paths(layout)
   for f in layout.fields {
     // 公开 API 允许手工构造未展开的 OCCURS。视图的每个元素可以分别
     // 为 Null / "" / 有值，不能用一个裸路径查询代表整个字段：否则显式
@@ -1595,15 +1599,15 @@ fn written_intervals(
           total_length: f.byte_length,
         }
         let scoped = match values {
-          Some(m) => Some(occurs_element_values(f, k, m))
+          Some(m) => Some(occurs_element_values(f, k, m, exact_paths))
           None => None
         }
-        if field_will_write(elem, scoped) {
+        if field_will_write(elem, scoped, exact_paths) {
           ivs.push((elem.offset, elem.offset + elem.total_length))
         }
         k = k + 1
       }
-    } else if field_will_write(f, values) {
+    } else if field_will_write(f, values, exact_paths) {
       ivs.push((f.offset, f.offset + f.total_length))
     }
   }
@@ -2629,6 +2633,7 @@ fn encode_record_with(
     }
   }
   let w = Writer::new(actual_layout.byte_length)
+  let exact_paths = layout_exact_paths(actual_layout)
   for field in actual_layout.fields {
     // compile_layout 已展开 OCCURS；此分支兼容公开结构体手工构造的未展开布局。
     // OCCURS n>1：按元素逐个写回，键为 `PATH(i)`（1 起始），与 decode 的
@@ -2644,8 +2649,14 @@ fn encode_record_with(
           path: key,
           offset: field.offset + (k - 1) * field.byte_length,
         }
-        let scoped = occurs_element_values(field, k, values)
-        let r = encode_field(w, elem, scoped, actual_layout.float_mode)
+        let scoped = occurs_element_values(field, k, values, exact_paths)
+        let r = encode_field(
+          w,
+          elem,
+          scoped,
+          actual_layout.float_mode,
+          exact_paths,
+        )
         match r {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2654,7 +2665,13 @@ fn encode_record_with(
       }
       continue
     }
-    let r = encode_field(w, field, values, actual_layout.float_mode)
+    let r = encode_field(
+      w,
+      field,
+      values,
+      actual_layout.float_mode,
+      exact_paths,
+    )
     match r {
       Ok(_) => ()
       Err(e) => return Err(e)

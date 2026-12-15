@@ -1148,7 +1148,7 @@ fn parse_jsonl_row_indexed(
           })
         if !known {
           return Err(
-            "unknown field key '\{escape_control_string_for_message(k)}': this copybook has no field with that path or name (check OCCURS naming: a group OCCURS element is written G.A(1), a nested one G(1).A)",
+            "unknown field key '\{escape_control_string_for_message(k)}': this copybook has no field with that path or name (check OCCURS naming: every OCCURS dimension appends one canonical (i) subscript in declaration order to the full leaf path, e.g. G.A(1) for a leaf OCCURS and G.H.A(1)(1) for nested OCCURS)",
           )
         }
       }
@@ -1279,7 +1279,7 @@ fn parse_jsonl_row_indexed(
                 // 第一项的后备与 `occurs_element_values` 同源：都走
                 // `field_value`（显式下标 → 裸路径 → 裸名）
                 if k == 1 {
-                  field_value(field, obj)
+                  field_value(field, obj, field_paths)
                 } else {
                   None
                 }
@@ -1298,7 +1298,7 @@ fn parse_jsonl_row_indexed(
           }
           continue
         }
-        match field_value(field, obj) {
+        match field_value(field, obj, field_paths) {
           None => ()
           Some(v) =>
             match jsonl_cell_from_json(field, v) {
