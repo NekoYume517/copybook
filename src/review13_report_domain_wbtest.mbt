@@ -55,9 +55,8 @@ test "review13 报告域: numeric-edited 不展开 scale，报告域必须放过
 
 ///|
 /// 反向守卫：域放宽的是「有依据的那几支」，不是整条守卫。
-/// - `Numeric`（DISPLAY）仍按 18 位上界：手建 scale=19 依旧越域；
-/// - `Numeric + COMP-3` 的上界是 31：31 必须可报告、32 必须越域。
-test "review13 报告域: 放宽后越域判据仍在（19 / 31 / 32 三点）" {
+/// - `Numeric`（DISPLAY）与 `COMP-3` 上界均为 31：31 可报告、32 越域。
+test "review13 报告域: 放宽后越域判据仍在（31 / 32 三点）" {
   let base = compile_layout(parse_copybook("01 R.\n  05 A PIC 9(3).\n"))
   let f = base.fields[0]
   let with_scale = fn(scale : Int32, usage : Usage) -> String {
@@ -67,9 +66,9 @@ test "review13 报告域: 放宽后越域判据仍在（19 / 31 / 32 三点）" 
     }
     pic_type_name(patched.fields[0].pic)
   }
-  // DISPLAY：19 越域（上界仍是 18）
-  assert_true(with_scale(19, Display).contains("out of range"))
-  assert_false(with_scale(18, Display).contains("out of range"))
+  // DISPLAY：ARITH(EXTEND) 上界 31；31 可报告、32 越域
+  assert_false(with_scale(31, Display).contains("out of range"))
+  assert_true(with_scale(32, Display).contains("out of range"))
   // COMP-3：31 可报告、32 越域
   assert_false(with_scale(31, Comp3).contains("out of range"))
   assert_true(with_scale(32, Comp3).contains("out of range"))

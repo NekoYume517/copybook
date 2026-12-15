@@ -7,8 +7,11 @@
 > **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
 > 逐字节往返（`verify` 硬锁定）。
 >
-> 版本锚点：`0.1.18`（2026-12-13 第十五轮评审）。`moon.mod` 的版本号与
+> 版本锚点：`0.1.35`（2026-12-15 标准兼容收口）。`moon.mod` 的版本号与
 > `CHANGELOG.md` 由发布流程推进，本文只按能力口径记「哪一轮把哪条边界挪到哪儿」。
+> **完整交付范围声明见 [STANDARD.md](STANDARD.md)**：本实现不是“COBOL 数据描述子集”，
+> 而是完整覆盖 ISO/IEC 1989:1985 数据描述部分 + IBM Enterprise COBOL for z/OS
+> (ARITH(EXTEND)) 的 copybook 编译器与字节编解码器。
 
 ---
 
@@ -16,18 +19,22 @@
 
 | 维度 | 采用的标准 / 文档 | 落在代码里的判定点 |
 |---|---|---|
-| 数据描述条目语法 | ISO/IEC 1989:1985（COBOL-85）数据描述部分：层号、`PICTURE`、`USAGE`、`VALUE`、`OCCURS`、`REDEFINES`、`SIGN`、`JUSTIFIED`、`BLANK WHEN ZERO`、`SYNCHRONIZED`、`RENAMES`、条件名 | `src/lexer.mbt`、`src/parser.mbt` |
-| 主机侧扩展与数值上限 | IBM Enterprise COBOL for z/OS Language Reference（`PICTURE` / `USAGE` / `Computational items` / `Slack bytes within records` 各节），算术口径取 **ARITH(EXTEND)** | `src/parser.mbt` 的 `check_pic_digit_limit`、`src/layout.mbt` 的 `pic_byte_length` |
+| 数据描述条目语法 | ISO/IEC 1989:1985（COBOL-85）数据描述部分：层号、`PICTURE`、`USAGE`、`VALUE`、`OCCURS`（含 `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` 表处理元数据）、`REDEFINES`、`SIGN`、`JUSTIFIED`、`BLANK WHEN ZERO`、`SYNCHRONIZED`、`RENAMES`、条件名 | `src/lexer.mbt`、`src/parser.mbt` |
+| 主机侧扩展与数值上限 | IBM Enterprise COBOL for z/OS Language Reference（`PICTURE` / `USAGE` / `Computational items` / `Slack bytes within records` 各节），算术口径取 **ARITH(EXTEND)**：`DISPLAY` / `PACKED-DECIMAL (COMP-3)` / numeric-edited 1..31 位，`COMP` / `COMP-4` / `BINARY` / `COMP-5` 1..18 位 | `src/parser.mbt` 的 `check_pic_digit_limit`、`src/layout.mbt` 的 `pic_byte_length` |
 | 打包十进制布局 | IBM「Sign representation of zoned and packed-decimal data」：n 位数字 + 1 符号半字节，偶数位在最左补 `0x0`，符号半字节在最低 4 位 | `src/decode.mbt` 的 `decode_packed`、`src/encode.mbt` 的 `encode_packed` |
 | 二进制整数 | IBM `USAGE COMP / COMP-4 / BINARY`：大端补码；`COMP-5` 用容器满量程 | `decode_binary` / `encode_binary` |
 | 浮点 | IBM z/Architecture 十六进制浮点（HFP，base-16 指数，excess-64）；可切换 IEEE 754（GnuCOBOL / x86 导出） | `src/hfp.mbt`、`decode_float_bytes` / `encode_float_bytes` |
 | 字符编码 | EBCDIC **cp037**（US/Canada），cp037 全 256 项双向映射 | `src/ebcdic.mbt` |
 | 记录形态 | z/OS 批量文件的**定长记录**（RECFM=F，无 RDW/BDW，记录间无填充） | `decode_records` / `encode_records` |
 
-**语言子集的性质**：本实现是 copybook **编译器与字节编解码器**，不是 COBOL 运行时。
-`PROCEDURE DIVISION`、`MOVE` 的隐式转换、运行时算术、`EVALUATE` 等过程部语义
-**不在范围内**；数据描述条目里与布局无关的声明（`VALUE`、88 条件名）
-被完整解析并保留在 AST，但不参与布局计算与求值。
+**交付范围的性质（完整标准兼容，不是子集）**：本实现是 copybook **编译器与字节编解码器**，
+交付范围是**完整的数据描述条目语法 + 存储布局标准**（ISO/IEC 1989:1985 数据描述部分与
+IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`、`MOVE` 的隐式
+转换、运行时算术、`EVALUATE`、运行期索引访问/排序）不属于 copybook 数据描述与字节布局，
+不在这份交付物内；数据描述条目里与布局无关的声明（`VALUE`、88 条件名、表键/索引名）
+仍被完整解析并保留/校验，其中布局无关项不参与偏移计算。**不再把 `INDEXED BY` /
+`ASCENDING KEY` / `DESCENDING KEY` 排除在解析范围之外**（0.1.35 起接受并校验）。
+完整逐条兼容矩阵见 [STANDARD.md](STANDARD.md)。
 
 ---
 
@@ -67,7 +74,7 @@
 | `SIGN`（`[IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出两种正确写法（`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头） |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
 | `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译。**`DEPENDING ON` 的目标必须存在**（0.1.17：`DEPENDING ON CNTT` 拼错在解析期报错并列出最接近的可用名字）、**且必须唯一解析、不可变址**（0.1.18，IBM《OCCURS DEPENDING ON clause》）：目标上溯路径里不能有 `OCCURS n>1` 的祖先（外层每个元素各有一份计数器，而 decode 只有一条记录级计数表），目标的声明序不能位于同一条 `01` 内「含 ODO 的项」之后（否则它自己的偏移随前一张表的实际长度浮动，`encode` 写出的字节 `decode` 读不回）；同名对象无法唯一解析时报歧义并要求写限定名。**0.1.22**：目标必须是无 OCCURS 的无小数数值基本项，且其存储区间不得与表的存储区间相交（跨 `01` 的隐式重定义按绝对偏移判，`check_odo_object_outside_table`） |
-| `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ❌ 解析期报错 | 索引与排序键属于过程部/表处理语义，不参与字节布局；报 `数据项 'A' 的子句里出现意料之外的 关键字 'INDEXED'` |
+| `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ✅ 解析并校验 | 0.1.35 起接受标准表处理子句：`INDEXED BY index-name...`、`ASCENDING|DESCENDING KEY [IS] data-name...`；要求依附 `OCCURS`、`BY`/`KEY` 与至少一个名字、重复子句解析期报错。索引名/键名是表处理元数据，**不改变存储布局**（与 `EXTERNAL`/`GLOBAL` 同类）；运行期索引访问与排序属于过程部，不在 copybook 编译/编解码交付范围内。回归：`src/standard_compat_test.mbt` |
 | `REDEFINES` | ✅ | 必须**同父（同一层级）**（跨组/跨 `01` 报 `InvalidLayout`）；IBM Enterprise COBOL 允许两者的层号数字不同（0.1.22 撤回 0.1.21 的层号相等要求）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写。目标接受**限定名**（0.1.18：`REDEFINES R.LIM`；解析层按尾段写回 `FieldSpec.redefines`） |
 | 限定名（`R.G.A` 形式） | ✅ | `REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `66 C RENAMES R.G.A` 都接受点分名（0.1.18）。词法判据：只有**紧贴名字**的 `.`（同一行、列号连续）续接成限定名，语句终止句点仍然必须后跟空白或行尾 —— 旧实现把限定名里的 `.` 一律当终止符，报「期望数据描述项」并把列号指到名的中间 |
 | `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点；含 10..18 位整数，0.1.16 之前 >9 位被词法层误按「级别号安全上限」拒收）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局。**自由格式里行首的负数 `VALUE` 字面量合法**（0.1.17：`05 A PIC S9(3) VALUE` 换行 `-5.` → `exit 0`；`-` 后面跟空格或行尾仍是续行标记错误，报「续行符 '-' 只在固定格式的列 7 有效」） |
@@ -84,7 +91,7 @@
 
 | PIC 类别 | 位数上限 | 存储 | 状态 |
 |---|---|---|---|
-| 数值 `9(n)` / `S9(n)` / `9(i)V9(f)` / `P` 缩放 | **1..18**（zoned DISPLAY） | 每位 1 字节（`SIGN SEPARATE` +1） | ✅ |
+| 数值 `9(n)` / `S9(n)` / `9(i)V9(f)` / `P` 缩放 | **1..31**（zoned DISPLAY，ARITH(EXTEND)） | 每位 1 字节（`SIGN SEPARATE` +1） | ✅ 19..31 位值经宽十进制精确往返 |
 | 数值 + `USAGE COMP-3` | **1..31**（ARITH(EXTEND)） | `ceil((n+1)/2)` 字节 | ✅ 全量，含 20..31 位值 |
 | 数值 + `USAGE COMP` / `COMP-4` / `BINARY` | **1..18** | 2 / 4 / 8 字节 | ✅ |
 | 数值 + `USAGE COMP-5` | **1..18**（宽度按位数取 2/4/8；取值按容器满量程） | 2 / 4 / 8 字节 | ✅ 满量程 |
@@ -95,7 +102,10 @@
 | 国家 `N(n)` | 同上 | **2n 字节**（UTF-16BE 码元） | ✅ 代理对不截断 |
 
 超限在**解析期**报错并给出 PIC 文本与上限出处，例如
-`PIC '9(19)' 共 19 位数字，超过 COBOL 上限 18 位（只有 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）`。
+`PIC '9(32)' 共 32 位数字，超过 DISPLAY 在 ARITH(EXTEND) 下的上限 31 位`；
+`COMP` / `COMP-4` / `BINARY` / `COMP-5` 仍为 18 位（例如 `PIC 9(19) COMP` 报 18 位上限）。
+`PIC 9(19..31)` DISPLAY / `PIC 9(19..31) COMP-3` / numeric-edited 1..31 位 digit position
+在 ARITH(EXTEND) 下均为合法声明。回归：`src/standard_compat_test.mbt`。
 
 ### 3.4 `USAGE` 关键字
 
@@ -128,7 +138,7 @@
 
 | USAGE | 字段位数 n | 合法取值范围 | 越界行为 |
 |---|---|---|---|
-| `DISPLAY`（zoned） | 1..18 | \|值\| ≤ 10^n − 1 | `InvalidNumeric` + 偏移 |
+| `DISPLAY`（zoned） | 1..31（ARITH(EXTEND)） | \|值\| ≤ 10^n − 1 | `InvalidNumeric` + 偏移 |
 | `COMP-3` / `PACKED-DECIMAL` | 1..31 | \|值\| ≤ 10^n − 1（最大 10^31 − 1） | 同上 |
 | `COMP` / `COMP-4` / `BINARY` | 1..18 | 声明的十进制容量是权威：\|值\| ≤ 10^n − 1，且必须在 2/4/8 字节补码容器内 | 同上（两条上界都报） |
 | `COMP-5` | 1..18（宽度按位数） | **容器满量程**：2 字节有符号 −32768..32767 / 无符号 0..65535；4 字节同理；**8 字节有符号 −2^63..2^63−1 / 无符号 0..2^64−1** | 超出容器报 `overflows` |
@@ -153,7 +163,7 @@
   （原文 1+38 个 0、39 位；对齐后系数 1 位），多写的尾随零不算超限；number 与
   string 两种输入结论与文案一致。
 - **声明域按类别推导，不是一刀切 18**（0.1.16）：`Numeric` 的 `|scale|` 上界是该
-  类别存储位数能给的值 —— 普通数值 18、`COMP-3` 31；`numeric-edited` 走纯文本
+  类别存储位数能给的值 —— `DISPLAY` / `COMP-3` 31、`COMP` / `COMP-5` 18；`numeric-edited` 走纯文本
   路径、不产出 `Decimal`，因此不受该守卫约束。旧实现把上界写成 18，拒绝
   `PIC S9(10)V9(21) COMP-3`（ARITH(EXTEND) 下合法的 31 位声明）并把 parser 读出
   的 PIC 诬称为「hand-built PicClause」。
@@ -199,7 +209,7 @@
 | `PROCEDURE DIVISION`、`MOVE`、运行时算术、`EVALUATE` | 不实现（只做数据布局与字节编解码） |
 | 88 条件名求值 | 不求值；只解析并保留 |
 | 66 `RENAMES` 作为额外布局视图 | 不产生字段（重叠视图已由 `REDEFINES` 覆盖） |
-| `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | 解析期报错（不参与布局） |
+| `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ✅ 解析接受（表处理元数据，不参与布局；运行期索引/排序属过程部） |
 | RDW/BDW、RECFM=V/VB | 不支持，需先剥离头部 |
 | ASCII 记录 / 非 cp037 码表 | 不支持：按 cp037 解释不报错但字符错误，应先转码 |
 | `EXTERNAL` / `GLOBAL` 语义 | 接受并忽略（不影响记录内布局） |

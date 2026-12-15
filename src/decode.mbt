@@ -628,14 +628,14 @@ fn check_pic_scale(offset : Int32, pic : PicClause) -> DecodeError? {
     _ => return None
   }
   let limit = match pic.usage {
-    Comp3 => 31
+    Comp3 | Display => 31
     _ => MAX_DECIMAL_SCALE
   }
   if pic.scale > limit || pic.scale < -limit {
     return Some(
       InvalidNumeric(
         offset,
-        "PIC scale \{pic.scale} is outside the supported range [-\{limit}, \{limit}] for a \{pic.usage.name()} numeric item with \{pic.storage_digits} storage digit(s): decimal rendering would expand the scale unboundedly (COMP-3 allows 31 digits under ARITH(EXTEND), other numeric PICTUREs 18)",
+        "PIC scale \{pic.scale} is outside the supported range [-\{limit}, \{limit}] for a \{pic.usage.name()} numeric item with \{pic.storage_digits} storage digit(s): decimal rendering would expand the scale unboundedly (DISPLAY / COMP-3 allow 31 digits under ARITH(EXTEND), other numeric PICTUREs 18)",
       ),
     )
   }
@@ -752,8 +752,8 @@ fn decode_zoned(
       InvalidNumeric(base_offset, "empty zoned decimal digits (sign only)"),
     )
   }
-  // 手工 PicClause 可以声明任意宽度的 DISPLAY 数值（parser 的上限是 18 位）。
-  // 表示层承诺到 38 位（`max_decimal_coefficient_digits`），更宽的声明必须
+  /// `PIC 9(31)`（ARITH(EXTEND)）与手建 PicClause 都可声明更宽的 DISPLAY 数值。
+  /// 表示层承诺到 38 位（`max_decimal_coefficient_digits`），更宽的声明必须
   // 在这里显式失败 —— 否则 decode 会产出一个 JSONL 读不回来的值
   // （`parse_decimal_text` 只认 38 位），往返在文本路径上静默退化。
   if dn > max_decimal_coefficient_digits {

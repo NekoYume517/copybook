@@ -68,7 +68,7 @@ test "pic report guard: negative storage digits cannot overflow P runs" {
 
 ///|
 test "pic report guard: scales beyond the engine domain are rejected" {
-  for scale in [19, -19, 2147483647] {
+  for scale in [32, -32, 2147483647] {
     let name = pic_type_name(guard_layout(scale, 3, 3).fields[0].pic)
     assert_true(name.contains("<PIC out of range:"))
   }

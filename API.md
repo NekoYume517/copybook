@@ -454,12 +454,12 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 > 合法浮动插入串不变：`$$$9.99`（7 字节）、`***9`、`+++9`、`---9`、`ZZZ-`
 > （各 4 字节）。回归：`src/review15_pa8_edited_position_test.mbt`。
 >
-> **数值 PIC 的位数上限按最终 USAGE 判**（2026-12-04 验收修复）：
-> 普通数值项（zoned DISPLAY / COMP / COMP-4 / BINARY / COMP-5）最多 18 位；
-> `PACKED-DECIMAL` / `COMP-3` 在 `ARITH(EXTEND)` 下最多 **31 位**
-> （IBM「Computational items」）。判据在组级 USAGE 继承完成后执行，
-> 所以 `05 G USAGE COMP-3. 10 X PIC 9(25).` 与 `PIC 9(25) COMP-3` 都接受，
-> 而 `PIC 9(19)`（Display）仍被拒绝。
+> **数值 PIC 的位数上限按最终 USAGE 判**（0.1.35 起按 IBM ARITH(EXTEND) 完整口径）：
+> `DISPLAY`（zoned）与 `PACKED-DECIMAL` / `COMP-3` 最多 **31 位**；
+> `COMP` / `COMP-4` / `BINARY` / `COMP-5` 仍为 18 位（8 字节二进制容器上限）。
+> 判据在组级 USAGE 继承完成后执行，所以
+> `05 G USAGE COMP-3. 10 X PIC 9(25).`、`PIC 9(25) COMP-3` 与 `PIC 9(25) DISPLAY`
+> 都接受，而 `PIC 9(19) COMP` 与 `PIC 9(32)` 仍被拒绝。
 >
 > **位数上限就是取值上限的载体**（2026-12-11 复审修订）：系数的表示是
 > 任意精度十进制 —— 装得进 `Int64` 用窄表示（`coefficient`），装不进用宽表示
@@ -880,8 +880,8 @@ R.N
 
 `render_layout` / `pic_type_name` 的 PIC 数值域（2026-11-21 审计；0.1.16 与数据面
 同源）：`digits` / `storage_digits` 非负，且 `Numeric` 的 `|scale|` 不超过
-**该类别推导出来的上界** —— 普通数值 18（`MAX_DECIMAL_SCALE`）、
-`Numeric + COMP-3` 31（ARITH(EXTEND) 的存储上限）、非 `Numeric` 类别（编辑型走
+**该类别推导出来的上界** —— `DISPLAY` 与 `Numeric + COMP-3` 31（`ARITH(EXTEND)`）、
+其余普通数值 18（`MAX_DECIMAL_SCALE`）、非 `Numeric` 类别（编辑型走
 纯文本路径，`pic_type_name` 不展开 scale）不设 scale 上界。手建 `PicClause` 越域时
 `pic_type_name` 返回 `<PIC out of range: digits=… scale=… storage=…>`、
 `render_layout` 在该行追加 `[PIC: out of supported decimal domain]` 并在

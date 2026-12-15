@@ -1202,12 +1202,11 @@ fn is_numeric_category(c : PicCategory) -> Bool {
 ///|
 /// 数值项的**位数上限**（D7，2026-12-04 验收修复）。
 ///
-/// IBM「Computational items」：普通数值项最多 18 位；PACKED-DECIMAL /
-/// COMP-3 在 ARITH(EXTEND) 下最多 31 位。判据必须放在**建树之后**：
-/// `PIC 9(25) COMP-3` 的 USAGE 写在 PIC 之后，组级继承（`05 G USAGE
-/// COMP-3. 10 X PIC 9(25).`）更是要等 `build_children` 把 usage 下传后才
-/// 知道 —— 旧实现在 `parse_pic_clause` 里一刀切按 18 位拒绝，合法的
-/// ARITH(EXTEND) copybook 在解析期就失败。
+/// IBM Enterprise COBOL ARITH(EXTEND)：DISPLAY（zoned）与 PACKED-DECIMAL /
+/// COMP-3 最多 31 位；COMP / COMP-4 / BINARY / COMP-5 仍受 8 字节二进制
+/// 容器限制为 18 位。判据必须放在**建树之后**：`PIC 9(25) COMP-3` 的
+/// USAGE 写在 PIC 之后，组级继承（`05 G USAGE COMP-3. 10 X PIC 9(25).`）
+/// 更是要等 `build_children` 把 usage 下传后才知道。
 ///
 /// `PicClause` 是公开可手建的（`manual_pic_layout_overflow_test` 锁着
 /// 「位数极大时宽度公式仍用 Int64 算，不回绕」），所以这条只作用于 parser
@@ -1280,12 +1279,20 @@ fn check_pic_digit_limit(
           "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 PACKED-DECIMAL 在 ARITH(EXTEND) 下的上限 31 位",
         )
       }
+    Display =>
+      if total > 31 {
+        raise SyntaxError(
+          line,
+          col,
+          "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 DISPLAY 在 ARITH(EXTEND) 下的上限 31 位",
+        )
+      }
     _ =>
       if total > 18 {
         raise SyntaxError(
           line,
           col,
-          "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过 COBOL 上限 18 位（只有 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）",
+          "PIC '\{pic.pic_text}' 共 \{total} 位数字，超过上限 18 位（只有 DISPLAY 与 PACKED-DECIMAL 在 ARITH(EXTEND) 下允许到 31 位）",
         )
       }
   }
@@ -1601,6 +1608,15 @@ fn parse_entry_clauses(
   let mut is_synced = false
   // 是否写出了 OCCURS 子句（01/77 层校验约束子句本身，见 parse_program）
   let mut saw_occurs = false
+  // OCCURS 的表处理子句（INDEXED BY / ASCENDING KEY / DESCENDING KEY）：
+  // 解析并校验非空、不重复、必须依附 OCCURS；索引名/键名不改变存储布局，
+  // 按 IBM 的 table-processing 语义留给过程部（本项目不做索引访问）。
+  let mut indexed_declared = false
+  let mut indexed_line = 0
+  let mut ascending_declared = false
+  let mut ascending_line = 0
+  let mut descending_declared = false
+  let mut descending_line = 0
   // PIC 子句所在行（CB-B12 的报错定位用）。parse_entry_clauses 没有行号
   // 参数，这里就地记下唯一需要的那个位置。
   let mut pic_line = 0
@@ -1920,6 +1936,120 @@ fn parse_entry_clauses(
           occ_tok.column,
           "OCCURS 下界 \{occurs_min} 大于上界 \{occurs}",
         )
+      }
+      continue
+    }
+
+    // ---- OCCURS table-processing clauses: INDEXED BY / ASCENDING|DESCENDING KEY ----
+    if p.at_keyword("INDEXED") {
+      if indexed_declared {
+        reject_duplicate_clause(
+          name,
+          "INDEXED BY",
+          tok.line,
+          tok.column,
+          indexed_line,
+        )
+      }
+      if !saw_occurs {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "项 '\{name}' 的 INDEXED BY 只能用于带 OCCURS 的表项：索引名本身不改变存储布局，但没有 OCCURS 就没有表可以索引",
+        )
+      }
+      let idx_tok = p.advance()
+      if !p.eat_keyword("BY") {
+        raise SyntaxError(
+          idx_tok.line,
+          idx_tok.column,
+          "INDEXED 子句缺少 BY：IBM 语法是 INDEXED BY index-name-1 [index-name-2 ...]",
+        )
+      }
+      let mut count = 0
+      let mut more = true
+      while more {
+        match p.ident_here() {
+          Some(_) => {
+            let _ = p.advance()
+            count = count + 1
+          }
+          None => more = false
+        }
+      }
+      if count == 0 {
+        raise SyntaxError(
+          idx_tok.line,
+          idx_tok.column,
+          "INDEXED BY 缺少 index-name：IBM 语法要求至少一个索引名（如 INDEXED BY IDX-1）",
+        )
+      }
+      indexed_declared = true
+      indexed_line = idx_tok.line
+      continue
+    }
+    if p.at_keyword("ASCENDING") || p.at_keyword("DESCENDING") {
+      let is_asc = p.at_keyword("ASCENDING")
+      if is_asc && ascending_declared {
+        reject_duplicate_clause(
+          name,
+          "ASCENDING KEY",
+          tok.line,
+          tok.column,
+          ascending_line,
+        )
+      }
+      if !is_asc && descending_declared {
+        reject_duplicate_clause(
+          name,
+          "DESCENDING KEY",
+          tok.line,
+          tok.column,
+          descending_line,
+        )
+      }
+      if !saw_occurs {
+        let kw = if is_asc { "ASCENDING KEY" } else { "DESCENDING KEY" }
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "项 '\{name}' 的 \{kw} 只能用于带 OCCURS 的表项：键名属于表处理元数据，不改变存储布局，但没有 OCCURS 就没有表可排序",
+        )
+      }
+      let key_tok = p.advance()
+      if !p.eat_keyword("KEY") {
+        raise SyntaxError(
+          key_tok.line,
+          key_tok.column,
+          "\{key_tok.kind.describe()} 子句缺少 KEY：IBM 语法是 ASCENDING|DESCENDING KEY [IS] data-name-1 [data-name-2 ...]",
+        )
+      }
+      let _ = p.eat_keyword("IS")
+      let mut count = 0
+      let mut more = true
+      while more {
+        match p.ident_here() {
+          Some(_) => {
+            let _ = p.advance()
+            count = count + 1
+          }
+          None => more = false
+        }
+      }
+      if count == 0 {
+        let kw = if is_asc { "ASCENDING" } else { "DESCENDING" }
+        raise SyntaxError(
+          key_tok.line,
+          key_tok.column,
+          "\{kw} KEY 子句缺少键数据名：IBM 语法要求至少一个 data-name（如 \{kw} KEY IS T.KEY）",
+        )
+      }
+      if is_asc {
+        ascending_declared = true
+        ascending_line = key_tok.line
+      } else {
+        descending_declared = true
+        descending_line = key_tok.line
       }
       continue
     }
@@ -3080,20 +3210,17 @@ pub fn parse_pic_clause(
   // COBOL 数值项的位数上限**取决于 USAGE**（IBM「Computational items」）：
   //   · COMP / COMP-4 / BINARY / COMP-5：1..18 位
   //   · PACKED-DECIMAL / COMP-3：ARITH(COMPAT) 下 18 位，ARITH(EXTEND) 下 31 位
-  //   · DISPLAY（zoned）：18 位
+  //   · DISPLAY（zoned）：ARITH(EXTEND) 下 1..31 位
   // 解析 PIC 的时候 USAGE 可能还没读到（`PIC 9(25) COMP-3` 的 USAGE 在 PIC
   // 之后），也可能来自上层组项的 USAGE 继承 —— 所以这里 **只挡绝对不可能合法
-  // 的 >31**，真正的 18/31 分界放到布局层（`pic_byte_length`）按最终 usage 判。
-  //
-  // 旧实现在这里一刀切按 18 位拒绝，于是 `PIC 9(19..31) COMP-3`（ARITH(EXTEND)
-  // 下完全合法）在解析期就失败；改到布局层后 `PIC 9(19)`/`PIC 9(25) DISPLAY`
-  // 仍然被拒，报错文案与判据都在同一处（这同时让手建 PicClause 走同一条路）。
+  // 的 >31**，真正的 18/31 分界放到布局层（`check_pic_digit_limit`）按最终
+  // usage 判。
   let total_digits = int_digits + frac_digits + leading_p + trailing_p
   if total_digits > 31 {
     raise SyntaxError(
       line,
       column,
-      "PIC '\{text}' 共 \{total_digits} 位数字，超过 COBOL 上限 31 位（PACKED-DECIMAL 在 ARITH(EXTEND) 下的最大值）",
+      "PIC '\{text}' 共 \{total_digits} 位数字，超过 COBOL 上限 31 位（DISPLAY / PACKED-DECIMAL 在 ARITH(EXTEND) 下的最大值）",
     )
   }
 

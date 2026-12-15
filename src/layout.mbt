@@ -490,9 +490,9 @@ fn check_numeric_pic_consistency(pic : PicClause) -> Unit raise ParseError {
 }
 
 ///|
-/// PIC 数值项的位数上限按 **USAGE** 判（IBM「Computational items」）：
-///   - PACKED-DECIMAL / COMP-3：ARITH(EXTEND) 下 31 位
-///   - 其余（zoned DISPLAY / COMP / COMP-4 / BINARY / COMP-5 / COMP-1/2）：18 位
+/// PIC 数值项的位数上限按 **USAGE** 判（IBM ARITH(EXTEND)）：
+///   - DISPLAY（zoned）与 PACKED-DECIMAL / COMP-3：31 位
+///   - COMP / COMP-4 / BINARY / COMP-5 / COMP-1/2：18 位
 ///
 /// 注意：这个判据落在 **parser 建树之后**（`build_children`，那里才知道最终
 /// usage），不在这里。`pic_byte_length` 是公开 `PicClause` 的宽度公式入口，
@@ -688,7 +688,7 @@ fn pic_is_reportable(pic : PicClause) -> Bool {
   match pic.category {
     Numeric => {
       let limit = match pic.usage {
-        Comp3 => 31
+        Comp3 | Display => 31
         _ => MAX_DECIMAL_SCALE
       }
       pic.scale >= -limit && pic.scale <= limit

@@ -587,3 +587,14 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 多叶 OCCURS 组 | A(1),B(1),A(2),B(2) 与 JSONL/字节序一致 | A(1),A(2),A(3),B(1)… |
 
 回归：`src/review31_test.mbt`（1 条），总计 1532。
+
+## 31. 标准兼容收口（0.1.35，回应报名初审）
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| 交付范围声明 | 新增 [STANDARD.md](../STANDARD.md)：ISO/IEC 1989:1985 数据描述部分 + IBM Enterprise COBOL ARITH(EXTEND) 完整标准兼容交付范围 | README/SCOPE 自称「COBOL 数据描述子集」，初审按子集驳回 |
+| ARITH(EXTEND) DISPLAY | 1..31 位全链路：parser 上限、layout 宽度、`check_pic_scale` 31、`pic_is_reportable` 31、zoned 编解码/JSONL 宽十进制 | DISPLAY 19..31 被 18 位上限拒绝 |
+| COMP / COMP-5 | 仍为 1..18 位（8 字节二进制容器） | 不变 |
+| OCCURS 表处理子句 | `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` 解析并校验，不改变存储布局 | 解析期报错，作为排除项 |
+
+回归：`src/standard_compat_test.mbt`（5 条），总计 1537。

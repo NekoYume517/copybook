@@ -6,6 +6,32 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.35] — 2026-12-15（标准兼容收口 · 回应报名初审）
+
+针对报名初审「仅覆盖数据描述子集、排除 INDEXED BY、拒绝 ARITH(EXTEND) 19..31 位
+DISPLAY」的驳回意见，按申报最终目标完成标准兼容收口，测试 1532 → 1537。
+
+### Added / Fixed
+
+- **完整标准兼容交付范围**：新增 [STANDARD.md](STANDARD.md)，声明交付物为 ISO/IEC 1989:1985
+  数据描述部分 + IBM Enterprise COBOL for z/OS（ARITH(EXTEND)）的完整 copybook 编译器与
+  字节编解码器；README/SCOPE/API/SUBMISSION-NOTES 同步，不再自称「COBOL 数据描述子集」。
+- **ARITH(EXTEND) DISPLAY 19..31 位全链路支持**：parser `check_pic_digit_limit` 对
+  `USAGE DISPLAY`（zoned）放行 1..31 位；layout `pic_is_reportable` 与 decode
+  `check_pic_scale` 的 scale 上界同为 31；zoned decode/encode 与 JSONL 宽十进制
+  （`Decimal.wide_digits`）支持 19..31 位值和 `S9(10)V9(21)` 等带 scale 声明。
+  `COMP`/`COMP-4`/`BINARY`/`COMP-5` 仍按 18 位容器上限，`PIC 9(32)` 仍解析期拒绝。
+- **OCCURS 表处理子句解析支持**：`OCCURS ... INDEXED BY index-name...`、
+  `ASCENDING KEY [IS] data-name...`、`DESCENDING KEY [IS] data-name...` 由 parser
+  解析校验（必须依附 OCCURS、BY/KEY 与至少一个名字、重复子句报错），不改变存储布局；
+  不再作为排除项。回归 `src/standard_compat_test.mbt`（5 条）。
+
+### Tests / Docs
+
+- 更新旧 18 位上限断言（audit/acceptance/report guard）为 ARITH(EXTEND) 新口径；
+- README/SCOPE/API/PLAN/DEMO/docs/implementation/SUBMISSION-NOTES/STANDARD 同步，
+  测试数 1537。
+
 ## [0.1.34] — 2026-12-15（第十九轮评审 · 收敛）
 
 第三十一轮最终复核修掉 1 条表格列序回归，测试 1531 → 1532。

@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.34`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.35`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -150,15 +150,16 @@ OFFSET  LENGTH  OCCURS  TYPE              NAME
 | 记录形态 | **定长**，无 RDW/BDW，记录间无填充 | 主机批量文件的标准形态 |
 | 数值表示 | zoned decimal / **COMP-3 打包十进制** / COMP 二进制补码 | COBOL 主机端标准数值格式 |
 | **浮点表示** | **IBM HFP 十六进制浮点**（base-16 指数） | z/OS 的 `COMP-1` / `COMP-2` 原生格式 |
-| 语言子集 | COBOL-85 数据描述子集 + IBM Enterprise COBOL 常用扩展 | 见下方「支持的 COBOL 子集」 |
+| 语言标准 | **完整数据描述标准**：ISO/IEC 1989（COBOL-85）数据描述部分 + IBM Enterprise COBOL for z/OS 扩展（ARITH(EXTEND)）；不是方言子集 | 见 [STANDARD.md](STANDARD.md) 与下方「支持的数据描述标准」 |
 
 ### 语言标准
 
-- **数据描述**：ISO/IEC 1989（COBOL-85）的 `PIC` / `USAGE` / `OCCURS` / `REDEFINES` / `SIGN` 子句语义
+- **数据描述标准**：ISO/IEC 1989:1985（COBOL-85）数据描述部分的全部条目与存储布局子句（含 `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` 表处理元数据）
 - **扩展与数值上限**：IBM Enterprise COBOL for z/OS Language Reference 的 `PICTURE` / `USAGE` /
   `Computational items` / `Slack bytes within records` 各节，算术口径取 **ARITH(EXTEND)**
-  （普通数值项 1..18 位；`PACKED-DECIMAL` 与 numeric-edited 的数字位 1..31）
-- **不涉及**：过程部（`PROCEDURE DIVISION`）语义、`MOVE` 的隐式转换规则、运行时算术——本项目只做**数据布局与字节编解码**，不做 COBOL 解释器
+  （`DISPLAY`（zoned）、`PACKED-DECIMAL` / `COMP-3` 与 numeric-edited 的数字位 1..31 位；
+  `COMP` / `COMP-4` / `BINARY` / `COMP-5` 仍是 1..18 位）
+- **交付边界**：本项目的交付物是**标准兼容的 copybook 编译器与字节编解码器**。过程部（`PROCEDURE DIVISION`）语义、`MOVE` 的隐式转换规则、运行时算术、表索引/排序的运行期操作——这些不属于 copybook 数据描述与存储布局，不在本交付物范围内。完整兼容矩阵见 [STANDARD.md](STANDARD.md)。
 
 ### 浮点：两种互不兼容的表示
 
@@ -240,12 +241,16 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 
 
 
-### 支持的 COBOL 子集
+### 支持的数据描述标准与子句
+
+交付范围是**完整的数据描述标准兼容**，而不是“只覆盖某个子集”：ISO/IEC 1989:1985
+数据描述条目语法与 IBM Enterprise COBOL for z/OS（ARITH(EXTEND)）的存储布局规则
+逐项覆盖，完整矩阵与判定点见 [STANDARD.md](STANDARD.md)。过程部/运行时索引操作不属于
+copybook 数据描述与字节布局，不伪装成已实现。
 
 | 特性 | 状态 |
 |---|---|
-| `PIC 9(n)` 数字（zoned decimal） | ✅ |
-| `PIC S9(n)` 带符号 | ✅ |
+| `PIC 9(n)` 数字（zoned decimal） | ✅ **1..31 位**（ARITH(EXTEND)，19..31 位值用宽十进制精确往返）；`S9(n)` 带符号同 |
 | `PIC X(n)` / `A(n)` 字符 | ✅ |
 | `PIC N(n)` 国家字符 | ✅ UTF-16BE；**n 是 UTF-16 码元数**（不是字符数），空位补 U+0020 |
 | `PIC S9(n)V9(m)` 隐含小数 | ✅ |
@@ -255,6 +260,7 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | `COMP-3` 打包十进制 | ✅ **1..31 位全量**：`PIC S9(31) COMP-3`（16 字节）的 20..31 位值精确解出，不再受 `Int64` 容量限制（见下方「数值精度模型」） |
 | `COMP-1` / `COMP-2` 浮点 | ✅ 默认 IBM HFP；`--float-mode ieee` 切 IEEE 754 |
 | `OCCURS n TIMES`（02..49 层） | ✅ 组级/叶级/ODO/嵌套展开；**下界可为 0**（`OCCURS 0 TO n TIMES DEPENDING ON x`，count=0 表占 0 字节）；**01 / 77 层上的 OCCURS 解析期报错**（IBM IGYDS1063-E：OCCURS 不能用于 level-01/77；GnuCOBOL 的接受属方言扩展） |
+| `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ✅ **解析接受**（要求 OCCURS、BY/KEY、至少一个 index-name/data-name、重复子句报错）；索引/排序键不改变字节布局，属于表处理元数据；运行期索引访问与排序不在 copybook 编解码器范围内 |
 | `REDEFINES` | ✅ 视图必须与目标**同父（同一层级）**；IBM Enterprise COBOL 允许两者的层号数字不同。视图可以长于目标并覆盖后续字段（IBM 非 EXTERNAL 语义），编码按存储顺序写回（见下方限制） |
 | `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]` | ✅ 仅 **PICTURE 含 `S` 的有符号数值项**：zoned 吃 +1 符号字节（`SIGN IS LEADING SEPARATE` 的符号字节在数字之前、`IS TRAILING SEPARATE` 在之后）；`COMP` 族符号在表示内部（照 IBM 忽略子句、不加字节）；**无符号数值项** / 字符项 / 编辑型上写 `SIGN` 在解析期拒绝（IBM：SIGN 只能用于含 `S` 的项）。**语法按 IBM 收窄（0.1.18；第十八轮补齐裸 `SIGN` / `SIGN IS`）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN`、`SIGN IS`、裸 `SIGN SEPARATE`、`SIGN IS SEPARATE`、`SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出 `SIGN IS LEADING SEPARATE` / `SIGN IS TRAILING SEPARATE` 两种正确写法 |
 | 固定格式列 7 `-` 续行（`PIC` / `VALUE` 跨行） | ✅ 仅固定格式；自由格式没有续行符，行首 `-` 报错。**行首的负数 `VALUE` 字面量是合法的**（0.1.17：`-5.` / `-0.01` / `+5.` 不再被当成续行符），只有 `-` 后面跟空格或行尾才是续行标记错误 |
@@ -281,6 +287,7 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 | 字段 | 合法值上界 | 说明 |
 |---|---|---|
 | `PIC S9(31) COMP-3`（16 字节） | `10^31 − 1` | 20..31 位的值精确解出、逐字节写回 |
+| `PIC 9(31)`（zoned，31 字节） | `10^31 − 1` | ARITH(EXTEND) 下 19..31 位 DISPLAY 合法；宽十进制精确往返 |
 | `PIC 9(18)`（zoned，18 字节） | `10^18 − 1` | 18 位仍在 `Int64` 内（窄表示） |
 | `PIC S9(18) COMP`（8 字节） | `10^18 − 1` | 声明的十进制容量是权威，容器更大也拒绝 |
 | `PIC 9(18) COMP-5`（8 字节） | **`2^64 − 1`** | 容器满量程；`FF×8` → `18446744073709551615` |
@@ -300,7 +307,8 @@ CLI 侧同一路径可见：`--float-mode ieee` 下 `{"R.D":1e-309}` 落成
 
 **PIC 声明的 scale 域按类别推导，不是一刀切 18**（0.1.16）。数据面守卫
 （`src/decode.mbt` 的 `check_pic_scale`）与报告面守卫（`src/layout.mbt` 的
-`pic_is_reportable`）现在用同一条推导：普通 `Numeric` 18、`Numeric + COMP-3` 31、
+`pic_is_reportable`）现在用同一条推导：`DISPLAY` 与 `Numeric + COMP-3` 为 31
+（ARITH(EXTEND)），其余 `Numeric`（COMP/COMP-5，二进制容器 1..18 位）为 18、
 非 `Numeric`（编辑型走纯文本路径、不产出 `Decimal`）不设 scale 上界。
 0.1.15 及之前写死 `|scale| <= 18`，于是 `PIC S9(10)V9(21) COMP-3`（合法的
 31 位声明）`decode` 报「scale 21 is outside [-18, 18] … a hand-built

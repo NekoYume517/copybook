@@ -2000,7 +2000,7 @@ pub fn render_layout(layout : RecordLayout) -> String {
   if unreportable_count > 0 {
     sb.write_char('\n')
     sb.write_string(
-      "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (Numeric scale beyond [-18, 18], or [-31, 31] for COMP-3 under ARITH(EXTEND), or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
+      "WARNING: \{unreportable_count} field(s) carry a PIC outside the supported decimal domain (Numeric scale beyond [-18, 18], or [-31, 31] for DISPLAY / COMP-3 under ARITH(EXTEND), or negative digit counts). decode/encode reject such a layout with InvalidNumeric; their TYPE column above shows the raw triple instead of a PIC type.\n",
     )
   }
   // **standalone level-77 的说明行**（2026-12-10 评审）：有 01 时 77 不属于

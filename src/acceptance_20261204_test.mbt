@@ -220,23 +220,29 @@ test "SIGN clause: SEPARATE CHARACTER is parsed and adds exactly one byte" {
 // ---------------------------------------------------------------------------
 
 ///|
-test "PIC 9(19..31) COMP-3 is accepted under ARITH(EXTEND), but DISPLAY 19 is not" {
+test "PIC 9(19..31) DISPLAY and COMP-3 are accepted under ARITH(EXTEND)" {
   let l19 = acc20261204_layout("01 R.\n  05 P PIC 9(19) COMP-3.\n")
   let l25 = acc20261204_layout("01 R.\n  05 P PIC 9(25) COMP-3.\n")
   let l31 = acc20261204_layout("01 R.\n  05 P PIC 9(31) COMP-3.\n")
   assert_eq(l19.byte_length, 10)
   assert_eq(l25.byte_length, 13)
   assert_eq(l31.byte_length, 16)
-  // 非 packed 仍然是 18 位上限
+  // ARITH(EXTEND) 下 DISPLAY（zoned）同样允许 19..31 位
+  for digits in [19, 25, 31] {
+    let cpy = "01 R.\n  05 A PIC 9(\{digits}).\n"
+    let l = acc20261204_layout(cpy)
+    assert_eq(l.byte_length, digits)
+  }
+  // 超过 31 位仍拒收
   let msg = try {
-    let _ = acc20261204_layout("01 R.\n  05 A PIC 9(19).\n")
+    let _ = acc20261204_layout("01 R.\n  05 A PIC 9(32).\n")
     "ok"
   } catch {
     e => e.to_display()
   } noraise {
     _ => "ok"
   }
-  assert_true(msg.contains("18"))
+  assert_true(msg.contains("31"))
 }
 
 // ---------------------------------------------------------------------------
