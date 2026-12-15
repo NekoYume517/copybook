@@ -536,3 +536,13 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 嵌套 OCCURS 错误提示 | 说明每个维度按声明顺序追加规范 `(i)`，示例 `G.A(1)` / `G.H.A(1)(1)` | 建议 `G(1).A`，被同一解析器拒绝 |
 
 回归：`src/review26_test.mbt`（2 条），总计 1521。
+
+## 26. 第二十七轮（第十五轮评审）：exact_paths 贯通旁路与手建 OCCURS
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| layout_exact_paths | `occurs > 1` 字段展开为 `PATH(k)` 精确键，自身 `PATH` 只作首元素后备 | 含原始 PATH，render_jsonl 展开 elem 后误判为另一字段精确路径，首元素变 null |
+| __nibbles/__float_hex | 裸名回退要求 `!field_paths.contains(field.name)` | B.A 先消费顶层 A 的精确路径键 |
+| 模板 ODO 计数 | `dep.name` 是精确路径时不回退 | `01 CNT` 被当作 `R.CNT` 的 ODO 计数 |
+
+回归：`src/review27_test.mbt`（4 条），总计 1525。

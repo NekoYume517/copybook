@@ -265,6 +265,7 @@
 
 | 版本 | 日期 | 范围变化 |
 |---|---|---|
+| `0.1.30` | 2026-12-15 | 第二十七轮评审（收敛）：手建 occurs>1 裸路径 JSONL 首元素、`__nibbles`/`__float_hex` 精确路径优先、模板 ODO 计数精确路径优先。测试 1521 → 1525。 |
 | `0.1.29` | 2026-12-15 | 第二十六轮评审（收敛）：精确完整路径优先于另一字段裸名/裸路径后备（field_value 传 exact_paths）、嵌套 OCCURS unknown-key 提示修正。测试 1519 → 1521。 |
 | `0.1.28` | 2026-12-15 | 第二十五轮评审（收敛）：声明索引 DeclaredIndex 用于 render/parse/encode（线性化）、layout_is_odo_template 前缀集合 O(n)、encode count=0 裸别名报 surplus。测试 1517 → 1519。 |
 | `0.1.27` | 2026-12-15 | 第二十四轮评审（收敛）：普通布局裸名补循环只在模板执行、layout_is_odo_template 单趟 O(n)、render_table 模板富余别名与 JSONL 一致。测试 1515 → 1517。 |

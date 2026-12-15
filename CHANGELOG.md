@@ -6,6 +6,30 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.30] — 2026-12-15（第十五轮评审 · 收敛）
+
+第二十七轮复核修掉 4 条 exact_paths 贯通/手建 OCCURS 回归，测试 1521 → 1525。
+
+### Fixed
+
+- **手建未展开 OCCURS 的裸路径在 render_jsonl 渲染成 null**：`layout_exact_paths`
+  对 `occurs > 1` 字段把精确键展开为 `PATH(k)`、不再把自身声明 `PATH` 当精确路径；
+  `render_jsonl` 的 `R.A(1)` 重新能用裸路径 `R.A` 作为第一项后备，与 encode/
+  render_table/parse 同值（review27）。
+- **`__nibbles` / `__float_hex` 裸名回退不按精确路径判定**：字段循环增加
+  `!field_paths.contains(field.name)` 条件；顶层 `A` 的精确路径不再被 B.A 的
+  裸名消费，4 字节 `__float_hex` 正确落到 COMP-1 字段。
+- **模板 ODO 计数解析把另一字段的精确路径当裸名后备**：
+  `layout_with_odo_counts_from_json_line` 取对象值时若 `dep.name` 是布局精确路径
+  则不再回退；`01 CNT` 的精确键不能充当 `R.CNT` 的 ODO 计数。
+
+### Tests / Docs
+
+- 新增 `src/review27_test.mbt`（4 条：手建 occurs>1 JSONL 首元素裸路径、
+  `__nibbles`/`__float_hex` 精确路径优先、模板 ODO 计数精确路径优先）；同步
+  版本与测试数 1525 到 README/API/SCOPE/FIDELITY/INVARIANTS/implementation/
+  REVIEW/PLAN/DEMO/CHANGELOG。
+
 ## [0.1.29] — 2026-12-15（第十四轮评审 · 收敛）
 
 第二十六轮做最终收敛复核，修掉 2 条数据语义/提示缺陷，测试 1519 → 1521。

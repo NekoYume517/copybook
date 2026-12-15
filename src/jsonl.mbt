@@ -785,6 +785,7 @@ fn layout_with_odo_counts_from_json_line(
         return Ok(None)
       }
       let tmp : Map[String, CellValue] = Map([])
+      let exact_paths = layout_exact_paths(layout)
       for pair in pairs {
         let (_, dep_ref) = pair
         let dep = match layout.find(dep_ref) {
@@ -793,7 +794,12 @@ fn layout_with_odo_counts_from_json_line(
         }
         let jv = match obj.get(dep.path) {
           Some(j) => Some(j)
-          None => obj.get(dep.name)
+          None =>
+            if exact_paths.contains(dep.name) {
+              None
+            } else {
+              obj.get(dep.name)
+            }
         }
         match jv {
           Some(j) =>
@@ -1424,7 +1430,7 @@ fn parse_jsonl_row_indexed(
         let float_bypass = match float_raw.get(field.path) {
           Some(bs) => Some((field.path, bs))
           None =>
-            if first_only {
+            if first_only && !field_paths.contains(field.name) {
               match float_raw.get(field.name) {
                 Some(bs) => Some((field.name, bs))
                 None => None
@@ -1715,7 +1721,7 @@ fn parse_jsonl_row_indexed(
             Some(np)
           }
           None =>
-            if first_only {
+            if first_only && !field_paths.contains(field.name) {
               match nibbles.get(field.name) {
                 Some(np) => {
                   nibbles.remove(field.name)

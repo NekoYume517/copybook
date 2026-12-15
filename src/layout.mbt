@@ -3257,7 +3257,18 @@ fn[T] field_value(
 fn layout_exact_paths(layout : RecordLayout) -> Map[String, Bool] {
   let m : Map[String, Bool] = Map([])
   for f in layout.fields {
-    m[f.path] = true
+    if f.occurs > 1 {
+      // 手建未展开 OCCURS：元素的精确键是 PATH(k)，原始 PATH 只是第一项
+      // 的后备，不能把自身声明 path 当成「另一个字段的精确路径」而屏蔽
+      // 后备（review27）。
+      let mut k = 1
+      while k <= f.occurs {
+        m["\{f.path}(\{k})"] = true
+        k = k + 1
+      }
+    } else {
+      m[f.path] = true
+    }
   }
   m
 }

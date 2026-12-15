@@ -587,3 +587,14 @@ O(1) 别名/下标查询（render_table 静态 ODO 大布局 34s 回到 1s 量�
 ODO 计数/parse/render/table/field_will_write 全链路传入）；嵌套 OCCURS 的
 unknown-key 提示改为规范的 `G.H.A(1)(1)` 形态并验证示例可解析。新增
 `src/review26_test.mbt` 2 条，测试 1519 → 1521。
+
+---
+
+## 20. 第二十七轮（2026-12-15，第十五轮评审 · 收敛）
+
+评审对象 `0.1.29`，发行 `0.1.30`。4 条：`layout_exact_paths` 对 `occurs > 1`
+字段展开 `PATH(k)` 并排除自身声明 `PATH`（修复 render_jsonl 裸路径首元素被误判
+成另一字段精确路径而渲染 null）；`__nibbles`/`__float_hex` 裸名回退增加
+`!field_paths.contains(field.name)` 判定（顶层 A 的精确路径不再被 B.A 消费）；
+模板 ODO 计数解析对 `dep.name` 做精确路径判定（`01 CNT` 不再充当 `R.CNT`）。
+新增 `src/review27_test.mbt` 4 条，测试 1521 → 1525。
