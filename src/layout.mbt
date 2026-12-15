@@ -1584,7 +1584,13 @@ fn compile_field(
         let mut i = all_mark
         while i < b.all.length() {
           let lf = b.all[i]
-          if lf.is_synced {
+          // **只取基本项**（review32）：IBM「Slack bytes within records」原文是
+          // "the largest m required by **any elementary item** within the group"。
+          // 组项不是基本项，即使它被声明 SYNC 也不参与尾部 slack 的 m 计算。
+          // 旧实现只判 `is_synced`，靠「组项合成 PIC 恒为 X(n) DISPLAY、m=0」
+          // 这一巧合兜底；显式排除 `is_group` 与 sync_summary 的 `qualifies`
+          // 同源，不再依赖合成 PIC 的 usage。
+          if lf.is_synced && !lf.is_group {
             let m = sync_alignment_boundary(lf.pic)
             if m > max_m {
               max_m = m

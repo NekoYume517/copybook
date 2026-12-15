@@ -563,6 +563,16 @@ fn gap_bytes_through_spec(
   if stored.length() == 0 {
     return None
   }
+  // **载体长度必须等于几何总长**（review32）：字节序列只证明「有几个字节」，
+  // 位置由 stored 决定。长度对不上就退回 None（让 encode 显式拒绝），而不是
+  // 按几何前缀读出、把多余的字节静默丢弃 —— 那违反「绝不静默修正」。
+  let mut want : Int32 = 0
+  for (s, e) in stored {
+    want = want + (e - s)
+  }
+  if bs.length() != want {
+    return None
+  }
   let sb = StringBuilder()
   let mut si = 0
   // 存储区间起点的字节下标（每个区间在 bs 里按顺序占 `e - s` 个字节）

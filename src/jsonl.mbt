@@ -2001,6 +2001,10 @@ fn parse_gap_intervals(
   match j {
     Json::Array(items) => {
       let parts : Array[String] = []
+      // 上一区间的 end，用于校验升序且不重叠（与 encode 的 gap_spec_canonical
+      // 同源判据）。乱序/重叠几何若被接受，render 会静默丢弃整条载体 —— 与
+      // encode 明确拒绝相反，故在解析期就拒绝（review32）。
+      let mut prev_end = -1
       for it in items {
         match it {
           Json::Array(pair) => {
@@ -2040,6 +2044,12 @@ fn parse_gap_intervals(
                 "\{key} interval [\{s}, \{e}) must be non-empty (start < end)",
               )
             }
+            if s < prev_end {
+              return Err(
+                "\{key} intervals must be strictly ascending and non-overlapping, got [\{s}, \{e}) after ending at \{prev_end}",
+              )
+            }
+            prev_end = e
             parts.push(s.to_string() + ":" + e.to_string())
           }
           other =>

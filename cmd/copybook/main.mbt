@@ -610,15 +610,20 @@ fn machine_output_from_args(args : Array[String]) -> Bool {
     let a = args[i]
     if sub == "" && a.length() > 0 && a[0] != '-' {
       sub = a
-    } else if a == "--format" && i + 1 < args.length() {
+    } else if sub != "" && a == "--format" && i + 1 < args.length() {
+      // **只认子命令之后的 --format**（review32）：parse_options 只解析
+      // `args[2:]`，子命令之前的 `--format` 它根本看不到（按默认 jsonl 输出）。
+      // 旧实现不管位置都读，于是 `copybook --format table decode ...` 被误判成
+      // 非机读、在无 stderr 后端保留 advisory 污染纯 JSONL stdout。判据必须与
+      // parse_options 对「--format 属于谁」的口径一致。
       format = args[i + 1]
       i = i + 1
-    } else if a.has_prefix("--format=") {
+    } else if sub != "" && a.has_prefix("--format=") {
       format = a[9:a.length()].to_owned()
     }
     i = i + 1
   }
-  sub == "decode" && format == "jsonl"
+  sub == "decode" && format == "jsonl" && !help_in_key_position(args[2:])
 }
 
 ///|
@@ -1423,7 +1428,14 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
     )
     return EXIT_DATA
   }
-  if data.length() % rec_len != 0 {
+  // **ODO 各记录 count 不同时按每条自己的实际长度前进**（review32）：
+  // 旧实现固定用首条记录算出的 `rec_len` 切分，各条 count 不同时（record0
+  // CNT=1 实际 2 字节、record1 CNT=3 实际 4 字节）会错位解读后续记录，可能
+  // 报假 byte mismatch 或假通过。库层 encode_records 已显式拒绝变长记录，
+  // verify 的默认路径必须同源：只有「ODO 且未显式给 --record-length」时才
+  // 逐条重算长度，非 ODO / 显式长度仍按固定 `rec_len`（保持旧行为）。
+  let odo_variable = has_odo && opts.record_length is None
+  if !odo_variable && data.length() % rec_len != 0 {
     diag(
       "verify: data length \{data.length()} is not a multiple of record length \{rec_len}",
     )
@@ -1437,9 +1449,38 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
     // **每条记录按自己的实际布局长度夹取覆盖区间**（第十五轮评审 C2）：
     // ODO 上 `rec_len` 可能等于静态上界而实际只有 6 字节，此时喂 9 字节给
     // `roundtrip_check` 会得到一个指向记录之外的 `Some(9)`。
-    let full = data[pos:pos + rec_len]
-    let record_actual = record_layout_length(layout, full)
-    let check_len = if rec_len < record_actual {
+    let record_actual = if odo_variable {
+      // 从剩余缓冲区探本条记录的实际长度。**探测失败必须报真实错误**（review32
+      // 反打）：`record_layout_length` 在 `record_length_for_data` 返回 Err 时
+      // 静默退回静态上界，于是「计数越界」会被当成「这条记录有上界那么长」，
+      // 先造出一个用户没写过的长度、再撞上越界守卫，报出假措辞（指向 --record-length）
+      // 与错误退出码（EXIT_USAGE 而非数据错误）。这里直接取 Err 并归因到记录号。
+      match layout.record_length_for_data(data[pos:]) {
+        Ok(n) => n
+        Err(e) => {
+          diag(
+            "verify: record \{checked}: cannot determine the ODO record length: " +
+            e.to_display(),
+          )
+          return EXIT_DATA
+        }
+      }
+    } else {
+      let full = data[pos:pos + rec_len]
+      record_layout_length(layout, full)
+    }
+    // 本条记录在文件里实际占用的字节数：ODO 变长时就是实际长度；否则是 rec_len。
+    let advance = if odo_variable { record_actual } else { rec_len }
+    if advance <= 0 || pos + advance > data.length() {
+      diag(
+        "verify: record \{checked}: ODO record length \{record_actual} at offset \{pos} does not fit the remaining \{data.length() - pos} byte(s)",
+      )
+      return EXIT_DATA
+    }
+    let check_len = if odo_variable {
+      // 变长 ODO：整条记录就是它的实际长度，全部参与往返（不按首条 rec_len 夹取）。
+      record_actual
+    } else if rec_len < record_actual {
       rec_len
     } else {
       record_actual
@@ -1471,7 +1512,7 @@ fn cmd_verify(opts : Options, _out : (String) -> Unit) -> Int32 {
       Ok(None) => ()
     }
     checked = checked + 1
-    pos = pos + rec_len
+    pos = pos + advance
   }
   // 结论句的「布局长度」用**实际覆盖长度**（`cover_len`），不是静态
   // `byte_length`（第十五轮评审 C2）：否则 ODO 上「实际只校验了 6 字节」

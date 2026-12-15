@@ -74,8 +74,12 @@ test "wasm-gc: 命令行形状决定这条命令是不是在写机读正文" {
   assert_false(
     machine_output_from_args(["copybook", "verify", "--copybook", "a.cpy"]),
   )
-  // 子命令之前的全局参数不能让它把 decode 认错。
-  assert_true(
+  // **子命令之前的 `--format` 不是全局选项**（review32）：`run_cli` 用
+  // `args[1]` 当子命令字面值、`parse_options` 只解析 `args[2:]`，所以
+  // `copybook --format jsonl decode` 的「子命令」其实是 `--format`（未知子命令，
+  // 走错误分支，不写机读正文）。判据必须与 run_cli 同源：`--format` 只在子命令
+  // 之后才算数。旧测试把这条形状锁成 true，与 run_cli 的真实行为相反。
+  assert_false(
     machine_output_from_args(["copybook", "--format", "jsonl", "decode"]),
   )
 }

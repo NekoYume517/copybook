@@ -6,6 +6,58 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.36] — 2026-12-15（第三十二轮评审 · 精简与遗留清理）
+
+以评审者视角对仓库做多面审查（parser / layout / codec / jsonl+output / CLI），
+修复确认的缺陷、清理误置的历史遗留文件，测试 1537 → 1546。
+
+### Fixed
+
+- **numeric-edited 的零插入字符 `0` 被当成数字位**（parser）：`PIC 0` / `PIC 00` /
+  `PIC 0B` 这类「没有任何真实数字位」的非法 COBOL 被整份接受，且公开字段
+  `PicClause.digits` 被 `0` 的个数虚增（`PIC 9(3)0` → digits=4）。`0` 是
+  zero-insertion 字符，占存储但非 digit position；只有 `9/Z/*/P` 才是数字位
+  （与同文件 `edited_digit_position_count` 口径一致）。修后 `PIC 0` 解析期拒绝，
+  `PIC 90` 的 `digits` 正确为 1。
+- **numeric-edited 的缩放位 `P` 未折算 scale**（parser）：`PIC ZZ9PP` 的 `scale`
+  恒为 0（应为 -2）。P 是 digit position，位置决定小数点落点；修后尾随 P →
+  负 scale、前导 P → 正 scale，与数值分支同一套折算。
+- **`gap_bytes_through_spec` 载体比几何长时静默截断**（output）：`__tail_hex` /
+  `__filler_hex` 长度大于几何时，多余字节被无声丢弃，与 `gap_bytes_from_row`
+  docstring「长度不符 → 无载体(None)」相反。修后长度必须等于几何总长，否则退回
+  None 让 encode 显式拒绝。
+- **`__tail_gap` / `__filler_gap` 乱序/重叠区间被接受**（jsonl）：解析期只校验单项，
+  乱序几何随后被 render 静默丢弃，与 encode 明确拒绝相反。修后解析期即按 encode
+  同源判据拒绝非升序/重叠区间。
+- **verify 对变长 ODO 记录按首条长度切分**（CLI）：各记录 count 不同时（record0
+  CNT=1 实际 2 字节、record1 CNT=3 实际 4 字节）会错位解读、假通过或假 mismatch。
+  修后「ODO 且未显式给 `--record-length`」时逐条按各自实际长度前进。
+- **verify ODO 探测失败被当成静态上界**（CLI，第二轮反打）：`record_layout_length`
+  在计数越界时静默退回静态上界，造出用户没写过的长度、撞越界守卫后报假
+  `--record-length` 措辞与错误退出码（EXIT_USAGE）。修后直接取
+  `record_length_for_data` 的 Err，归因到记录号并 return EXIT_DATA。
+- **`machine_output_from_args` 忽略 `-h`/`--help`**（CLI，第二轮反打）：`decode -h`
+  的 stdout 是用法文本而非 jsonl，却被判成机读、在无 stderr 后端压掉 advisory。
+  修后 `help_in_key_position` 命中时一律非机读。
+- **SYNC 组级 OCCURS 尾部 slack 的 m 计算未排除组项**（layout）：靠「组项合成 PIC
+  恒为 Display、m=0」的巧合兜底；显式排除 `is_group`，与 `sync_summary` 的
+  `qualifies` 及 IBM「any elementary item」口径同源。
+- **`machine_output_from_args` 读取子命令之前的 `--format`**（CLI）：`run_cli` 用
+  `args[1]` 当子命令、`parse_options` 只解析 `args[2:]`，子命令前的 `--format`
+  根本不被消费；判据改为只认子命令之后的 `--format`，与 `parse_options` 同源。
+
+### Removed
+
+- **`CONTRACT-FIX.md`**：内容全部关于 recall / lincheck 兄弟仓（Scheduler /
+  CardState / ReviewLog / Model / Sm2），与 copybook 的 COBOL 编解码无关，属误置的
+  历史遗留文件，从仓库删除。
+
+### Tests
+
+- 新增 `src/review32_test.mbt`（6 条）与 `cmd/copybook/review32_verify_odo_wbtest.mbt`
+  （3 条）；同步 `cmd/copybook/wasm_gc_diag_policy_wbtest.mbt` 中把「子命令前
+  `--format`」锁成旧行为的断言（该形状实为未知子命令，不写机读正文）。测试 1537 → 1546。
+
 ## [0.1.35] — 2026-12-15（标准兼容收口 · 回应报名初审）
 
 针对报名初审「仅覆盖数据描述子集、排除 INDEXED BY、拒绝 ARITH(EXTEND) 19..31 位

@@ -3345,8 +3345,8 @@ fn parse_edited(
     }
     crdb_i = crdb_i + 1
   }
-  let mut int_digits = 0
-  let mut frac_digits = 0
+  let mut digit_int = 0
+  let mut digit_frac = 0
   let mut after_point = false
   for c in chars {
     match c {
@@ -3387,14 +3387,30 @@ fn parse_edited(
         }
         after_point = true
       }
-      '9' | 'Z' | '*' | '0' =>
+      // `0` 是**零插入字符**（zero-insertion），占存储但**不是**数字位；
+      // 只有 9 / Z / * / P 才是 digit position（见 edited_digit_position_count）。
+      // 旧实现把 `0` 与数字位一起计入，于是 `PIC 0` / `PIC 00` / `PIC 0B` 这类
+      // 「没有任何真实数字位」的非法 COBOL 被整份接受，且公开字段 digits 被 0
+      // 的个数虚增（`PIC 9(3)0` → digits=4）。存储宽度由 edited_storage_len 从
+      // pic_text 逐字符算（含 0），这里只统计真正的数字位。
+      '9' | 'Z' | '*' =>
         if after_point {
-          frac_digits = frac_digits + 1
+          digit_frac = digit_frac + 1
         } else {
-          int_digits = int_digits + 1
+          digit_int = digit_int + 1
+        }
+      // 零插入字符：占一个存储位，不占数字位。
+      '0' => ()
+      // 缩放位 P：是 digit position（占数字位计数），但**不占存储**。
+      // 它的位置决定小数点落点（前导 P → 整项是小数；尾随 P → 整数放大）。
+      'P' =>
+        if after_point {
+          digit_frac = digit_frac + 1
+        } else {
+          digit_int = digit_int + 1
         }
       // 插入字符与 CR/DB 的字母，不占数字位
-      'C' | 'D' | 'R' | 'B' | '+' | '-' | '$' | ',' | '/' | 'P' => ()
+      'C' | 'D' | 'R' | 'B' | '+' | '-' | '$' | ',' | '/' => ()
       other =>
         raise SyntaxError(
           line,
@@ -3443,13 +3459,13 @@ fn parse_edited(
       _ => ()
     }
   }
-  // 2) 至少一个数字位：`$$` / `PIC .` / `PIC B` 只有插入字符与符号，
-  //    存储宽度为 0 或纯插入，没有任何位置能装数字。
-  if int_digits + frac_digits == 0 {
+  // 2) 至少一个数字位：`$$` / `PIC .` / `PIC B` / `PIC 0` 只有插入字符与符号，
+  //    没有任何位置能装数字（`0` 是零插入字符，不是数字位）。
+  if digit_int + digit_frac == 0 {
     raise SyntaxError(
       line,
       column,
-      "numeric-edited PIC '\{text}' 里没有任何数字位（9 / Z / * / 0）：只有插入字符（$ , . / B）或符号（+ - CR DB）的模式串没有位置能装数字，宽度有意义而值永远是空的 —— IBM 的 numeric-edited 至少需要一个数字位",
+      "numeric-edited PIC '\{text}' 里没有任何数字位（9 / Z / * / P）：只有插入字符（$ 0 , . / B）或符号（+ - CR DB）的模式串没有位置能装数字，宽度有意义而值永远是空的 —— IBM 的 numeric-edited 至少需要一个数字位",
     )
   }
   // 3) 逗号只能在小数点左侧。
@@ -3518,12 +3534,40 @@ fn parse_edited(
       )
     }
   }
+  // P（缩放位）折算：与数值分支同一套语义（见 parse_numeric 的注释）。
+  // 编辑型的 P 是 digit position，但不占存储；位置决定小数点落点：
+  //   - 前导 P（`PP9`）：整项是小数位 → digits=0，scale 增大；
+  //   - 尾随 P（`9PP`）：小数点右移 → scale 为负。
+  // 旧实现把 P 当普通插入字符丢弃，`PIC ZZ9PP` 的 scale 恒为 0（应为 -2）。
+  let mut leading_p = 0
+  let mut trailing_p = 0
+  if p_pos.length() > 0 {
+    // 前导：从下标 0 起连续 P
+    while leading_p < chars.length() && chars[leading_p] == 'P' {
+      leading_p = leading_p + 1
+    }
+    // 尾随：从末尾向前连续 P
+    let mut k = chars.length() - 1
+    while k >= 0 && chars[k] == 'P' {
+      trailing_p = trailing_p + 1
+      k = k - 1
+    }
+  }
+  let eff_digits = if leading_p > 0 { 0 } else { digit_int }
+  let eff_scale = if trailing_p > 0 {
+    -trailing_p
+  } else {
+    digit_frac + leading_p + (if leading_p > 0 { digit_int } else { 0 })
+  }
   {
     category: Edited,
-    // 与数字型保持同一契约：digits 是整数位，scale 是小数位
-    digits: int_digits,
-    scale: frac_digits,
-    storage_digits: int_digits + frac_digits,
+    // 与数字型保持同一契约：digits 是整数位（数字位，不含零插入 0），
+    // scale 是小数位（P 折算后可为负）。
+    digits: eff_digits,
+    scale: eff_scale,
+    // 存储位数 = 占字节的字符数（9/Z/*/0 与插入字符，不含 V/P/S），
+    // 与 layout 的 edited_storage_len 同源，供 pic_type_name 报告。
+    storage_digits: edited_storage_len(text),
     // numeric-edited 没有 S（见上面的拒绝分支），符号由编辑符号表达。
     signed: false,
     usage: Display,
