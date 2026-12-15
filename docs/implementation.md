@@ -362,7 +362,7 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | `decode_records` 的空输入 | `b""` → `RecordTooShort(n, 0)`；`record_length <= 0` → `InvalidRecordLength` | 空缓冲 `Ok([])`；非正记录长度借 `RecordTooShort` 说成数据太短 |
 | `roundtrip_check` 的 cover | 用 `record_length_for_data` 的实际布局长度；ODO 9 字节静态 / 6 字节实际 → `Ok(None)` | 用静态 `byte_length` 返回 `Ok(Some(9))`，偏移越界 |
 | 表格 `Null` | `render_table` 印 `<null>`，空串仍空白 | 两者都空白，但在 encode 上一个写默认零、一个报数据错误 |
-| COMP-1/2 的 `Text` 单元格 | 表格与 JSONL 都走 `format_json_number` | 表格印展开式 `0.000000000000000208…`、JSONL 印 `2.08…e-16`，同一行两次导出列宽不同 |
+| COMP-1/2 的 `Text` 单元格 | Text 在表格与 JSONL 原样显示（0.1.23 起）；只有 `Float`/`FloatRaw` 走 `format_json_number` | 0.1.23 前表格对 Text `parse_double` 再格式化（印展开式），JSONL 印指数式，同一行两次导出列宽不同 |
 | ODO 富余键 | `render_jsonl` 按原值写出，让 encode 用既有 surplus 报错拒绝 | 静默删键，把会被拒收的行洗成能接受的行 |
 | 手建 `occurs > 1` 的 JSONL | `parse_jsonl_row(s)` 接受 `R.A(1)` / `R.A(2)` / …；裸路径 / 裸名仍是第一项后备 | 报 `unknown field key 'R.A(1)'`，而它建议的写法正是自己拒收的 |
 | 坏 JSON | detail 带底层行列：`invalid JSON: Invalid character '"' at line 1, column 12` | 三种坏法一律 `invalid JSON` |
@@ -559,3 +559,13 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | API COMP Text | Text 原样显示，Float/FloatRaw 才格式化 | API 旧段称 parse_double/format_json_number |
 
 回归：`src/review28_test.mbt`（3 条），总计 1528。
+
+## 28. 第二十九轮（第十七轮评审）：表格精确路径同源
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| table_exact | `layout_exact_paths(layout)` 并入列路径 | 只由展开列路径构造，手建 occurs>1 原 PATH 丢失，B.A 裸名显示值 |
+| occurs>1 首列取值 | 显式 PATH(1) 优先；缺失用原字段（occurs_originals）取裸路径/裸名后备 | 展开 elem 被自身 PATH 挡住或误用别字段裸名 |
+| implementation §15 | Text 原样显示（0.1.23 起），旧行为列入历史 | 仍称 Text 走 format_json_number |
+
+回归：`src/review29_test.mbt`（1 条），总计 1529。

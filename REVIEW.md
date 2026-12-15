@@ -610,3 +610,13 @@ render_jsonl k==1 用原字段取裸路径/裸名；含显式下标优先级；_
 wasm-gc 空/过短数据在 --record-length 丢字节闸前先判空，闸门仅在存在完整记录
 时触发（exit 1 数据错误）；API.md 更正 COMP Text 原样显示（0.1.23 起）并同步
 review16_d3 注释。新增 `src/review28_test.mbt` 3 条，测试 1525 → 1528。
+
+---
+
+## 22. 第二十九轮（2026-12-15，第十七轮评审 · 收敛）
+
+评审对象 `0.1.31`，发行 `0.1.32`。2 条：render_table 的 table_exact 改为
+`layout_exact_paths(layout)` 并入列路径（手建 occurs>1 原字段 PATH 不再丢失），
+occurs>1 第一列显式 PATH(1) 缺失时用原字段取裸路径/裸名后备（与 render_jsonl
+同源）——修复另一字段裸名泄入表格列；docs/implementation.md §15 更正 COMP Text
+原样显示（旧行为列入历史）。新增 `src/review29_test.mbt` 1 条，测试 1528 → 1529。

@@ -3,19 +3,6 @@
 // ============================================================================
 
 ///|
-fn r28_occurs3(cpy : String) -> RecordLayout raise ParseError {
-  let compiled = compile_layout(parse_copybook(cpy))
-  let f0 = compiled.fields[0]
-  let f1 = { ..f0, occurs: 2, total_length: f0.byte_length * 2, }
-  {
-    ..compiled,
-    byte_length: f0.byte_length * 2,
-    fields: [f1],
-    all_fields: [f1],
-  }
-}
-
-///|
 test "review28: manual occurs>1 bare name nibbles/float_hex still apply" {
   let base = compile_layout(parse_copybook("01 A PIC S9(3).\n"))
   let f0 = base.fields[0]

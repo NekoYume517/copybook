@@ -1154,9 +1154,20 @@ pub fn render_table(
     // 不可区分。给一行说明并保留 exit 0（布局合法、解码成功，不是错误）。
     return "(no value fields; \{layout.byte_length} byte(s) of FILLER)\n"
   }
-  let table_exact : Map[String, Bool] = Map([])
+  // 与 layout_exact_paths 同源（含手建 occurs>1 的原字段 PATH），再并入
+  // 渲染列路径（模板 ODO 的实际/声明列）。只从列路径构造会漏原 PATH，
+  // 使另一字段的裸名消费该键（review29）。
+  let table_exact = layout_exact_paths(layout)
   for f in col_fields {
     table_exact[f.path] = true
+  }
+  // 手建 occurs>1 的第一列：显式 PATH(1) 优先，缺失时用原字段取裸路径/
+  // 裸名后备（与 render_jsonl 的 k==1 分支同源）。
+  let occurs_originals : Map[String, FieldLayout] = Map([])
+  for f in layout.fields {
+    if f.occurs > 1 {
+      occurs_originals["\{f.path}(1)"] = f
+    }
   }
   let sb = StringBuilder()
   // 列宽：表头 vs 所有单元格
@@ -1181,7 +1192,15 @@ pub fn render_table(
       // （裸路径，同样是第一项的后备）在表格里完全不认、三列全空。
       let v = match field_value(field, row, table_exact) {
         Some(x) => x
-        None => Null
+        None =>
+          match occurs_originals.get(field.path) {
+            Some(orig) =>
+              match field_value(orig, row, table_exact) {
+                Some(x) => x
+                None => Null
+              }
+            None => Null
+          }
       }
       // **单元格必须净化控制字符**（2026-12-12 第十轮评审）。
       //

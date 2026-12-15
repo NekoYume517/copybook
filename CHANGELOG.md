@@ -6,6 +6,26 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.32] — 2026-12-15（第十七轮评审 · 收敛）
+
+第二十九轮复核修掉 2 条（render_table 精确路径集合、implementation 文档），
+测试 1528 → 1529。
+
+### Fixed
+
+- **render_table 的 table_exact 只由列路径构造**：手建 occurs>1 字段展开后丢失
+  原字段 PATH，另一字段的裸名仍会消费该键（表格 B.A 显示 AB，而 render_jsonl/
+  encode 为 null/忽略）。table_exact 改为 `layout_exact_paths(layout)` 并入列
+  路径；手建 occurs>1 第一列在显式 PATH(1) 缺失时用原字段取裸路径/裸名后备
+  （occurs_originals 映射），与 render_jsonl k==1 同源。
+- **docs/implementation.md §15 仍称 COMP Text 走 format_json_number**：更正为
+  0.1.23 起 Text 原样显示、仅 Float/FloatRaw 格式化，旧行为列入历史列。
+
+### Tests / Docs
+
+- 新增 `src/review29_test.mbt`（1 条：render_table 不泄露另一字段裸名）；
+  同步版本与测试数 1529。
+
 ## [0.1.31] — 2026-12-15（第十六轮评审 · 收敛）
 
 第二十八轮复核修掉 4 条（手建 occurs>1 精确/别名统一、wasm-gc 解码退出码、
