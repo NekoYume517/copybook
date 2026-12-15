@@ -29,7 +29,7 @@
 
 ## 安装与运行
 
-**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.37`）：
+**作为库依赖**（已发布到 [mooncakes.io](https://mooncakes.io/docs/NekoYume517/copybook)，当前版本 `0.1.39`）：
 
 ```bash
 moon add NekoYume517/copybook
@@ -575,6 +575,8 @@ MoonBit 语法要点见 [MOONBIT-GUIDE.md](MOONBIT-GUIDE.md)。
 ## License
 
 Apache-2.0，见 [LICENSE](LICENSE)。
+
+
 
 
 

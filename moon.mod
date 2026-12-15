@@ -1,6 +1,6 @@
 name = "NekoYume517/copybook"
 
-version = "0.1.38"
+version = "0.1.39"
 
 readme = "README.md"
 
@@ -17,4 +17,5 @@ description = "COBOL copybook compiler: fixed-length EBCDIC/COMP-3 record decodi
 import {
   "moonbitlang/x@0.5.5",
 }
+
 

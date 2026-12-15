@@ -1,6 +1,6 @@
 # 报名复审补充说明
 
-> **最新复审（2026-12-15，当前版本 `0.1.37`）**：针对「仅覆盖数据描述子集、排除 `INDEXED BY`、
+> **最新复审（2026-12-15，当前版本 `0.1.39`）**：针对「仅覆盖数据描述子集、排除 `INDEXED BY`、
 > 拒绝 ARITH(EXTEND) 下 19..31 位 DISPLAY」的驳回意见，已完成三项收口：
 > 1) 完整标准兼容交付范围见新增的 [STANDARD.md](STANDARD.md)（ISO/IEC 1989:1985 数据描述部分 +
 >    IBM Enterprise COBOL for z/OS ARITH(EXTEND)）；2) `OCCURS ... INDEXED BY` /
@@ -262,5 +262,7 @@ exit=1
 **回归**：`src/wide_decimal_test.mbt`（8 条）+ 三处旧契约改写
 （`packed_standard_test.mbt` / `comp5_range_test.mbt` /
 `manual_numeric_overflow_test.mbt`），当前 1038 / 1038 全绿。
+
+
 
 
