@@ -1097,65 +1097,94 @@ fn row_value_for_target(
 }
 
 ///|
-/// 声明叶路径的声明序（用于 ODO 模板表格列排序，review30）。
-fn table_decl_rank(layout : RecordLayout) -> Map[String, Int32] {
-  let entries : Array[(String, String)] = []
-  collect_declared_leaf_names(layout.source_specs, "", entries)
-  let m : Map[String, Int32] = Map([])
-  let mut i = 0
-  for e in entries {
-    if !m.contains(e.1) {
-      m[e.1] = i
-      i = i + 1
+fn split_dotted_path(path : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut sb = StringBuilder()
+  for ch in path.to_array() {
+    if ch == '.' {
+      out.push(sb.to_string())
+      sb = StringBuilder()
+    } else {
+      sb.write_char(ch)
     }
   }
-  m
+  out.push(sb.to_string())
+  out
 }
 
 ///|
-fn compare_table_paths(
-  rank : Map[String, Int32],
-  a_path : String,
-  b_path : String,
-) -> Int32 {
-  let (ba, sa) = split_index_suffix(a_path)
-  let (bb, sb) = split_index_suffix(b_path)
-  let ra = match rank.get(ba) {
-    Some(r) => r
-    None => 1073741823
+/// 按声明树计算列的存储序键：进入每个兄弟列表时记兄弟序号，若该项带
+/// OCCURS 维度（编译摊平会产生下标的维度）则紧随其后记该层的元素下标。
+/// 这给出 occurrence-major 顺序：T.A(1),T.B(1),T.A(2),T.B(2)，而不是
+/// 叶主序 T.A(1),T.A(2),T.B(1),T.B(2)（review31）。
+fn table_order_key_find(
+  specs : Array[FieldSpec],
+  segs : Array[String],
+  seg_i : Int32,
+  indices : Array[Int32],
+  idx_pos : Int32,
+  out : Array[Int32],
+) -> Bool {
+  let want = segs[seg_i]
+  let mut sib = 0
+  for s in specs {
+    if s.name == want {
+      out.push(sib)
+      let mut next_pos = idx_pos
+      if s.occurs > 1 || s.occurs_depending_on is Some(_) {
+        if next_pos >= indices.length() {
+          return false
+        }
+        out.push(indices[next_pos])
+        next_pos = next_pos + 1
+      }
+      if seg_i == segs.length() - 1 {
+        return true
+      }
+      return table_order_key_find(
+        s.children,
+        segs,
+        seg_i + 1,
+        indices,
+        next_pos,
+        out,
+      )
+    }
+    sib = sib + 1
   }
-  let rb = match rank.get(bb) {
-    Some(r) => r
-    None => 1073741823
+  false
+}
+
+///|
+fn table_order_key(layout : RecordLayout, path : String) -> Array[Int32] {
+  if layout.source_specs.length() == 0 {
+    return []
   }
-  if ra != rb {
-    return ra - rb
-  }
-  let ia = match parse_subscript_list(sa) {
+  let (base, suffix) = split_index_suffix(path)
+  let indices = match parse_subscript_list(suffix) {
     Some(x) => x
     None => []
   }
-  let ib = match parse_subscript_list(sb) {
-    Some(x) => x
-    None => []
+  let segs = split_dotted_path(base)
+  let out : Array[Int32] = []
+  if segs.length() > 0 &&
+    table_order_key_find(layout.source_specs, segs, 0, indices, 0, out) {
+    out
+  } else {
+    []
   }
+}
+
+///|
+fn compare_order_keys(a : Array[Int32], b : Array[Int32]) -> Int32 {
   let mut i = 0
-  while i < ia.length() && i < ib.length() {
-    if ia[i] != ib[i] {
-      return ia[i] - ib[i]
+  while i < a.length() && i < b.length() {
+    if a[i] != b[i] {
+      return a[i] - b[i]
     }
     i = i + 1
   }
-  if ia.length() != ib.length() {
-    return ia.length() - ib.length()
-  }
-  if a_path < b_path {
-    -1
-  } else if a_path > b_path {
-    1
-  } else {
-    0
-  }
+  a.length() - b.length()
 }
 
 ///|
@@ -1208,18 +1237,35 @@ pub fn render_table(
     append_table_columns(layout, None, col_fields, col_headers)
   }
   let ncol = col_fields.length()
-  // ODO 模板列序：静态列先推、实际列后补会把尾随字段插到新元素之前；
-  // 按声明叶路径顺序 + 各维数字下标排序，保持字节/JSONL 列序（review30）。
+  // ODO 表格列序：按声明树的 occurrence-major 存储序排序（兄弟项序号 +
+  // 各层 OCCURS 下标），修复模板列序错乱，同时保证多叶 OCCURS 组是
+  // A(1),B(1),A(2),B(2) 而不是叶主序（review30/31）。
   if layout_has_odo(layout) && layout.source_specs.length() > 0 && ncol > 1 {
-    let rank = table_decl_rank(layout)
-    let pairs : Array[(FieldLayout, String)] = []
+    let entries : Array[(FieldLayout, String, Array[Int32])] = []
     for i = 0; i < ncol; i = i + 1 {
-      pairs.push((col_fields[i], col_headers[i]))
+      entries.push(
+        (
+          col_fields[i],
+          col_headers[i],
+          table_order_key(layout, col_fields[i].path),
+        ),
+      )
     }
-    pairs.sort_by(fn(x, y) { compare_table_paths(rank, x.0.path, y.0.path) })
+    entries.sort_by(fn(x, y) {
+      let c = compare_order_keys(x.2, y.2)
+      if c != 0 {
+        c
+      } else if x.0.path < y.0.path {
+        -1
+      } else if x.0.path > y.0.path {
+        1
+      } else {
+        0
+      }
+    })
     for i = 0; i < ncol; i = i + 1 {
-      col_fields[i] = pairs[i].0
-      col_headers[i] = pairs[i].1
+      col_fields[i] = entries[i].0
+      col_headers[i] = entries[i].1
     }
   }
   if ncol == 0 {

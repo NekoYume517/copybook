@@ -578,3 +578,12 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | 模板 ODO 列序 | 列按声明叶路径序 + 各维数字下标排序（table_decl_rank） | 静态列先、实际列后补，尾随字段插到新元素前 CNT X Z X |
 
 回归：`src/review30_test.mbt`（2 条），总计 1531。
+
+## 30. 第三十一轮（第十九轮评审）：occurrence-major 表格列序
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| ODO 表格列排序 | `table_order_key` 遍历声明树：兄弟序号 + 各层 OCCURS 下标作为排序键（occurrence-major） | 按声明叶路径 rank 排序，多叶 OCCURS 组排成 A(1),A(2),B(1)（叶主序） |
+| 多叶 OCCURS 组 | A(1),B(1),A(2),B(2) 与 JSONL/字节序一致 | A(1),A(2),A(3),B(1)… |
+
+回归：`src/review31_test.mbt`（1 条），总计 1532。

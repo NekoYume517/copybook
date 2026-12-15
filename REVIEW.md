@@ -630,3 +630,13 @@ occurs>1 且 PATH 自带 `(1)` 时首列跳过拼出的 elem，显式 PATH(1) �
 原字段取裸路径/裸名（与 render_jsonl/encode 同源）；模板 ODO 表格列按声明叶
 路径序 + 各维数字下标排序（修复 CNT X Z X，恢复 CNT X X Z）。新增
 `src/review30_test.mbt` 2 条，测试 1529 → 1531。
+
+---
+
+## 24. 第三十一轮（2026-12-15，第十九轮评审 · 收敛）
+
+评审对象 `0.1.33`，发行 `0.1.34`。1 条：ODO 表格列序由「声明叶路径 rank +
+下标」改为 `table_order_key` 的声明树 occurrence-major 存储序（兄弟项序号，
+遇 OCCURS 维度插入该层元素下标）——修复多叶 OCCURS 组 A(1),A(2),B(1),B(2)
+的叶主序回归，恢复与 JSONL/编码字节序一致的 A(1),B(1),A(2),B(2)。新增
+`src/review31_test.mbt` 1 条，测试 1531 → 1532。
