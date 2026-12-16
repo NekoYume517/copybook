@@ -15,7 +15,7 @@
 | `S9(n)V9(m)` | COMP-3 | `ceil((n+m+1)/2)` | 总位数 = 整数位 + 小数位 |
 | `N(n)` | DISPLAY | n*2 | 国家字符（UTF-16BE），n 为码元数，填充 U+0020 |
 | 数值（DISPLAY / zoned） | `SIGN ... SEPARATE` | **+1** | 唯一的"额外占用"情况：符号独占一个 EBCDIC 字节（`S9(3)` → 4 字节） |
-| `COMP` / `COMP-3` / `COMP-1` / `COMP-2` | `SIGN ... SEPARATE` | **+0** | 符号编在表示内部，照 IBM 忽略该子句（`S9(3) COMP` 仍是 2 字节） |
+| `COMP` / `COMP-3` / `COMP-5` / `COMP-1` / `COMP-2` | `SIGN` 任意写法 | 解析期拒绝 | IBM《SIGN clause》只允许 PIC 含 `S` 的 DISPLAY/NATIONAL 数值基本项；0.1.41 起不再「照收后忽略」（`S9(3) COMP` 不带 SIGN 仍是 2 字节） |
 | 字符（`X` / `A` / `N`）/ 编辑型 | `SIGN` 任意写法 | 解析期拒绝 | 字符项没有符号位置；编辑型的符号由模式串自己写 |
 
 **最容易错的两个**：
@@ -598,3 +598,17 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | OCCURS 表处理子句 | `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` 解析并校验，不改变存储布局 | 解析期报错，作为排除项 |
 
 回归：`src/standard_compat_test.mbt`（5 条），总计 1537。
+
+## 32. 第三十四轮（2026-12-16）：COBOL 数据描述语义修正
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| COMP-1/2 带 PIC | 解析期拒绝（IBM《Computational items》：内部浮点不得写 PICTURE）；手建 PicClause 非零 digits/scale/storage 也在布局层拒绝 | `PIC S9(4) COMP-1` 被接受，报告印 `S9(4) COMP-1`，实际宽度固定 4/8，位数/scale 全是摆设 |
+| 组级 COMP-1/2 | 无 PIC 的浮动项在建树确认有子项后转为组项，子项继承固定 4/8 字节宽度 | 解析期直接合成浮点 PIC，合法组项被误报「基本项不能有下级项」 |
+| 无 PIC 叶子继承 COMP/COMP-3 | 按有效 USAGE（显式或组级继承）解析期拒绝，要求补 PIC | 仅检查本项 group_usage，继承形态被静默当零宽度空组丢弃，后续字段偏移前移 |
+| SIGN 写在 COMP 族 | 非 DISPLAY 数值 USAGE 解析期拒绝；组级 SIGN 须有可作用的带 S DISPLAY 数值叶子 | 照收后静默忽略，调用方误以为 SIGN IS SEPARATE 生效 |
+| 纯 77 copybook | 各独立项按声明顺序连续分配（3 + 5 = 8，B 偏移 3） | 每个 77 都重置到偏移 0，长度取最大值 5，B 覆盖 A |
+
+同时删除内部遗留脚本 `scripts/commit-with-date.ps1`；测试中的约 50 处
+`PIC ... COMP-1/2` 非法写法改为裸 `COMP-1/2`。回归：`src/review34_cobol_semantics_test.mbt`
+（6 条），总计 1553。

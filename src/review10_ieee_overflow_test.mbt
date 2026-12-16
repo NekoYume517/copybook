@@ -3,7 +3,7 @@
 // ## 缺陷形态（修复前）
 //
 //    01  R.
-//        05  F  PIC S9 COMP-1.
+//        05  F  COMP-1.
 //
 //    {"R.F":1e40}  --float-mode ieee  → exit 0，字节 7F 80 00 00（记录里是 +∞）
 //    {"R.F":1e-50} --float-mode ieee  → exit 0，字节 00 00 00 00（非零被冲成 0）
@@ -21,7 +21,7 @@ fn r10_float_layout(double_precision : Bool) -> RecordLayout raise ParseError {
   let src = if double_precision {
     "01 R.\n  05 D COMP-2.\n"
   } else {
-    "01 R.\n  05 F PIC S9 COMP-1.\n"
+    "01 R.\n  05 F COMP-1.\n"
   }
   compile_layout_with_float_mode(parse_copybook(src), Ieee754)
 }

@@ -241,7 +241,7 @@ test "usage: COMP-3 / PACKED-DECIMAL" {
 
 ///|
 test "usage: COMP-1 / COMP-2 浮点" {
-  let src = "05 A PIC S9(4) COMP-1.\n05 B PIC S9(9) COMP-2."
+  let src = "05 A COMP-1.\n05 B COMP-2."
   let roots = @src.parse_copybook(src)
   assert_eq(usage_of(roots[0]), "COMP-1")
   assert_eq(usage_of(roots[1]), "COMP-2")

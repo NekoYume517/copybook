@@ -1,16 +1,17 @@
 # 报名复审补充说明
 
-> **最新复审（2026-12-15，当前版本 `0.1.40`）**：针对「仅覆盖数据描述子集、排除 `INDEXED BY`、
-> 拒绝 ARITH(EXTEND) 下 19..31 位 DISPLAY」的驳回意见，已完成三项收口：
-> 1) 完整标准兼容交付范围见新增的 [STANDARD.md](STANDARD.md)（ISO/IEC 1989:1985 数据描述部分 +
->    IBM Enterprise COBOL for z/OS ARITH(EXTEND)）；2) `OCCURS ... INDEXED BY` /
->    `ASCENDING KEY` / `DESCENDING KEY` 现由 parser 解析校验（不改变存储布局），不再是排除项；
-> 3) DISPLAY（zoned）数值 1..31 位全链路支持（解析、宽度、scale 域、编解码、JSONL、宽十进制），
->    新增 `src/standard_compat_test.mbt`。当前测试 **1547**（wasm/wasm-gc/js 全绿），
->    发布版本见 `moon.mod` / `CHANGELOG.md`。以下为历史存档（早期版本）。
+> **最新复审（2026-12-16，当前版本 `0.1.41`）**：在完整数据描述标准兼容收口之上，继续修正
+> COMP-1/2 与 PIC 的组合、组级 COMP-1/2 继承、无 PIC 叶子继承 COMP/COMP-3 被静默丢弃、
+> 纯 77 copybook 多项重叠、COMP 族上 SIGN 被静默忽略五类语义缺陷（回归见
+> `src/review34_cobol_semantics_test.mbt` 与更新后的 SIGN 用例）。
+> 标准兼容范围见 [STANDARD.md](STANDARD.md)（ISO/IEC 1989:1985 数据描述部分 +
+> IBM Enterprise COBOL for z/OS ARITH(EXTEND)）；`OCCURS ... INDEXED BY` /
+> `ASCENDING KEY` / `DESCENDING KEY` 由 parser 解析校验（不改变存储布局）；
+> DISPLAY（zoned）数值 1..31 位全链路支持。当前测试 **1553**（wasm/wasm-gc/js 全绿），
+> 发布版本见 `moon.mod` / `CHANGELOG.md`。以下为历史存档（早期版本）。
 
 > 本文件是**第二轮复审**（2026-10-30）提交的材料，逐条回应初审驳回意见。
-> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（1547 测试 / `0.1.37`）见 `README.md`、`PLAN.md`、`SCOPE.md`、`STANDARD.md` 与 mooncakes 页面。
+> **历史存档**：367 条测试与 `0.1.0` 发布对应当时状态；当前状态（1553 测试 / `0.1.41`）见 `README.md`、`PLAN.md`、`SCOPE.md`、`STANDARD.md` 与 mooncakes 页面。
 > 仓库：<https://github.com/NekoYume517/copybook> · 发布包：<https://mooncakes.io/docs/NekoYume517/copybook>
 > 当时 HEAD：`869de1e` · 测试 **367 / 367** · CI 四门全绿
 > **最新一轮（2026-12-11 第七轮复审）的两条意见见文末第六节**：范围声明补进 `SCOPE.md`，

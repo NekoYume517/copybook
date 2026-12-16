@@ -177,7 +177,7 @@ test "audit: 只有 CR 没有换行的 copybook 可解析" {
 ///|
 test "audit: COMP-1 IEEE 754 大端解码与编码（显式 Ieee754）" {
   let layout = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 A PIC S9(4) COMP-1.\n"),
+    parse_copybook("01 R.\n  05 A COMP-1.\n"),
     Ieee754,
   )
   inspect(layout.byte_length, content="4")
@@ -212,7 +212,7 @@ test "audit: COMP-1 IEEE 754 大端解码与编码（显式 Ieee754）" {
 ///|
 test "audit: COMP-2 IEEE 754 大端解码与编码（显式 Ieee754）" {
   let layout = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 A PIC S9(9) COMP-2.\n"),
+    parse_copybook("01 R.\n  05 A COMP-2.\n"),
     Ieee754,
   )
   inspect(layout.byte_length, content="8")
@@ -245,7 +245,7 @@ test "audit: COMP-2 IEEE 754 大端解码与编码（显式 Ieee754）" {
 ///|
 test "audit: COMP-2 编码接受数值文本（JSONL 路径，显式 Ieee754）" {
   let layout = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 A PIC S9(9) COMP-2.\n"),
+    parse_copybook("01 R.\n  05 A COMP-2.\n"),
     Ieee754,
   )
   let m : Map[String, CellValue] = Map([])
@@ -271,16 +271,14 @@ test "audit: COMP-2 编码接受数值文本（JSONL 路径，显式 Ieee754）"
 // 默认模式必须是 HFP（本项目目标平台是 IBM 主机）。这条测试锁定默认值，
 // 防止有人把默认改回 IEEE 而静默改变所有主機数据的解释方式。
 test "audit: COMP-1/COMP-2 默认是 IBM HFP 表示" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(4) COMP-1.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   assert_true(layout.float_mode == Hfp)
 }
 
 ///|
 // HFP 与 IEEE 的**同一数值、不同字节**对照 —— 这是驳回意见要求的关键案例。
 test "audit: 同一数值 1.5 在 HFP 与 IEEE 下字节完全不同" {
-  let cb = "01 R.\n  05 A PIC S9(4) COMP-1.\n"
+  let cb = "01 R.\n  05 A COMP-1.\n"
   let hfp_layout = compile_layout_with_float_mode(parse_copybook(cb), Hfp)
   let ieee_layout = compile_layout_with_float_mode(parse_copybook(cb), Ieee754)
   // HFP: 1.5 = 0x180000/2^24 × 16^1 → 符号0 指数65 尾数18 00 00

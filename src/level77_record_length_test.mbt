@@ -21,7 +21,8 @@
 // 文件记录。它之所以出现在本实现的布局里，是为了支持「只写 77 的 copybook」
 // （`77 WS-FLAG PIC X(1).` 当作单字段布局），所以：
 //   - 存在 level-01 时，记录长度**只由 01 决定**，77 只作为可查看的独立项；
-//   - 没有任何 01 时（全 77 copybook），记录长度取各 77 的最大值；
+//   - 没有任何 01 时（全 77 copybook），各 77 是彼此独立的 Working-Storage
+//     项，按声明顺序连续分配（3 + 5 = 8 字节），不是互相覆盖后取最大值；
 //   - 报告标题取**第一个 level-01** 的名字，没有 01 时退回第一个顶层项。
 //
 // 77 与 01 都从存储起点 0 开始这条不变（与「多个 01 = 隐式重定义」同一手法）。
@@ -56,12 +57,12 @@ test "77 写在 01 之前时报告名仍是 01 的名字" {
 }
 
 ///|
-test "纯 77 copybook：记录长度取各 77 的最大值" {
+test "纯 77 copybook：各独立项顺序分配，偏移与长度不重叠" {
   let layout = l77rl_compile("77 A PIC X(3).\n77 B PIC X(5).\n")
   inspect(layout.name, content="A")
-  assert_eq(layout.byte_length, 5)
+  assert_eq(layout.byte_length, 8)
   assert_eq(layout.find("A").unwrap().offset, 0)
-  assert_eq(layout.find("B").unwrap().offset, 0)
+  assert_eq(layout.find("B").unwrap().offset, 3)
 }
 
 ///|

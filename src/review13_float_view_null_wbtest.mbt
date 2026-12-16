@@ -1,7 +1,7 @@
 // 第十二轮评审 E2：`__float_hex` 把 **null / 缺键 / 空串的重定义视图**
 // 物化成 FloatRaw，静默覆盖主视图刚写出的字节（exit 0）。
 //
-// 形状：`05 M PIC X(8).` 与 `05 V REDEFINES M. 10 F PIC S9(9) COMP-2.` 共享
+// 形状：`05 M PIC X(8).` 与 `05 V REDEFINES M. 10 F COMP-2.` 共享
 // 同一段 8 字节。decode 因 F 的尾数低 3 位非零写出 `__float_hex`。用户把 M
 // 编辑成 "ZZZZZZZZ"、把视图 F 置 null（或删键/空串）后再 encode：旧实现
 // 在 `value_text is None` 分支无条件 `out[field.path] = FloatRaw(...)`，
@@ -14,7 +14,7 @@
 fn r13_e2_layout() -> RecordLayout raise ParseError {
   compile_layout(
     parse_copybook(
-      "01 R.\n  05 M PIC X(8).\n  05 V REDEFINES M.\n    10 F PIC S9(9) COMP-2.\n",
+      "01 R.\n  05 M PIC X(8).\n  05 V REDEFINES M.\n    10 F COMP-2.\n",
     ),
   )
 }

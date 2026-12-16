@@ -121,16 +121,23 @@ test "CB-B6: 组级裸 SEPARATE 写法也生效（SIGN IS 省略）" {
 
 ///|
 test "CB-B6: 组级 SIGN 不把无符号字段变成有符号（IBM 语义）" {
+  // 组级 SIGN 合法前提：组内至少有一个带 S 的 DISPLAY 数值叶子（B）。
+  // 无符号 A 的 PIC 没有 S：组级 SIGN 不生效，3 字节照旧、仍按未符号化解。
   let layout = gsign_layout(
-    "01 R.\n    05 G SIGN IS LEADING.\n        10 A PIC 9(3).\n",
+    "01 R.\n    05 G SIGN IS LEADING.\n        10 A PIC 9(3).\n        10 B PIC S9(3).\n",
   )
-  // 无符号 PIC 没有 S：组级 SIGN 不生效，3 字节照旧、仍按 TRAILING 解。
-  // 未符号化 zoned（末字节区号 F）按既有契约解成 Int，不是 Decimal。
-  inspect(layout.byte_length, content="3")
-  let row = decode_record(layout, b"\xF1\xF2\xF3").unwrap()
+  inspect(layout.byte_length, content="6")
+  let row = decode_record(layout, b"\xF1\xF2\xF3\xC1\xF2\xF3").unwrap()
   match row.get("R.G.A") {
     Some(Int(i)) => assert_eq(i, 123L)
     _ => fail("unsymbolized zoned must decode to Int")
+  }
+  match row.get("R.G.B") {
+    Some(Decimal(d)) => {
+      assert_eq(d.coefficient, 123L)
+      assert_false(d.negative)
+    }
+    _ => fail("signed display leaf must decode to Decimal")
   }
 }
 

@@ -6,6 +6,50 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.41] — 2026-12-16（COBOL 数据描述语义修正 + 遗留清理）
+
+评审者视角审查 parser / layout / 文档契约，修复 5 类会把声明语义静默改写的缺陷，
+测试 1547 → 1553（新增 `src/review34_cobol_semantics_test.mbt` 6 条，并重写旧用例）。
+
+### Fixed
+
+- **SIGN 子句写在 COMP 族上被接受并忽略**（parser）：`PIC S9(3) COMP-3 SIGN IS ...`、
+  `COMP-1 SIGN ...` 等被当成合法声明，实际一个字节都不改。IBM《SIGN clause》只允许
+  在 PIC 含 `S` 的 DISPLAY/NATIONAL 数值基本项（或至少含一个这种基本项的组项）上写 SIGN，
+  其余 USAGE 解析期拒绝；组级 SIGN 没有可作用的 DISPLAY 数值叶子也拒绝。
+- **COMP-1 / COMP-2 基本项带 PIC 被接受**（parser + layout）：`PIC S9(4) COMP-1`
+  曾被接受，报告印 `S9(4) COMP-1`，实际宽度却固定为 4/8 字节，位数、scale、SIGN
+  全是摆设。按 IBM《Computational items》改为解析期拒绝；手建 `PicClause` 走
+  `compile_layout` 时也拒绝非零 digits/scale/storage。
+- **组级 COMP-1 / COMP-2 继承失效**（parser）：`05 G USAGE COMP-1. 10 A.`
+  曾把 `G` 当作浮动基本项，子项被误报「基本项不能有下级项」。现在无 PIC 的
+  COMP-1/2 先按浮动基本项解析，建树确认有子项后转为组项并正常下传宽度 4/8 字节；
+  组项上的 VALUE / JUSTIFIED / BLANK WHEN ZERO 仍按组项专属子句拒绝。
+- **无 PIC 叶子继承 COMP / COMP-3 被静默丢弃**（parser）：`05 G USAGE COMP-3. 10 A.`
+  中 `A` 没有 PIC、没有子项，旧实现把它当零宽度空组从布局里抹掉，后续字段偏移全部
+  前移且 `verify` 仍自洽通过。现在按有效 USAGE（显式或继承）在解析期拒绝并要求补 PIC。
+- **纯 77 copybook 多个独立项互相覆盖**（layout）：`77 A PIC X(3). 77 B PIC X(5).`
+  曾把 `B` 的偏移也报成 0、记录长度取最大值 5。77 是 Working-Storage 独立项，
+  现在按声明顺序连续分配（偏移 0 / 3，长度 8），并补了解码/编码往返回归。
+
+### Changed
+
+- 旧测试中约 50 处 `PIC ... COMP-1/2` 的非法写法改为裸 `COMP-1/2`；`SIGN` 相关旧用例
+  改为验证 COMP 族/组级空 SIGN 的解析期拒绝（zoned SIGN 行为不变）。
+- 删除不再使用、也不随包发布的内部提交脚本 `scripts/commit-with-date.ps1`。
+- 文档同步：`README.md` / `SCOPE.md` / `STANDARD.md` / `API.md` / `docs/DEMO.md` /
+  `PLAN.md` / `SUBMISSION-NOTES.md` / 申报书版本 `0.1.41`、测试数 `1553`。
+
+## [0.1.39] — 2026-12-15（文档：版本一致性 · 无代码变更）
+
+- 版本号推进到 `0.1.39`，README / SCOPE / SUBMISSION-NOTES 的当前版本与测试数
+  （1547）与 `moon.mod` 对齐。无源码与测试变更。
+
+## [0.1.38] — 2026-12-15（文档：测试数与版本一致性 · 无代码变更）
+
+- README / SCOPE / STANDARD / SUBMISSION-NOTES 的版本与测试数（1547）收口；
+  无源码与测试变更。该版本补记历史条目，避免 CHANGELOG 与 Git 发布记录脱节。
+
 ## [0.1.40] — 2026-12-15（文档一致性 + moon.mod 格式 · 无代码变更）
 
 评审会视角的一致性收口：把随包发布的文档里「当前版本 / 当前测试数」更新到 `0.1.40` / `1547`，

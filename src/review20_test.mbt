@@ -4,9 +4,7 @@
 
 ///|
 test "review20 A1: HFP COMP-2 exact text edit beats stale __float_hex" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 F PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
   let plain = r19_encode_json(layout, "{\"R.F\":\"8.0000000000000002\"}").unwrap()
   assert_eq(plain.to_array(), [
     b'\x41', b'\x80', b'\x00', b'\x00', b'\x00', b'\x00', b'\x00', b'\x01',
@@ -19,9 +17,7 @@ test "review20 A1: HFP COMP-2 exact text edit beats stale __float_hex" {
 
 ///|
 test "review20 A2: render_jsonl keeps non-JSON float text as strings (valid JSON)" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 F PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
   for token in ["inf", "nan", "INFINITY", "+NaN", "1_000", ".5"] {
     let line = "{\"R.F\":\"" + token + "\"}"
     let row = parse_jsonl_row(layout, line).unwrap()
@@ -121,9 +117,7 @@ test "review20 C3: render_jsonl accepted for normalized unsigned COMP-3 negative
 
 ///|
 test "review20 C4: table and JSONL print the same exact COMP-2 text" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 F PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
   let text = "8.0000000000000002220446049250313080847263336181640625"
   let row = parse_jsonl_row(layout, "{\"R.F\":\"" + text + "\"}").unwrap()
   assert_true(render_jsonl(layout, [row]).contains(text))

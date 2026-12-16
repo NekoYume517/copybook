@@ -432,15 +432,20 @@ fn checked_pic_width(width : Int64, pic : PicClause) -> Int32 raise ParseError {
 ///     所以 `storage_digits >= digits`（多出来的是 `V` 之后的小数位）；
 ///   - **前导 P**（`digits == 0 && scale > 0`）：`scale = 前导P数 + storage`，
 ///     所以 `1 <= storage_digits <= scale`；
-///   - **COMP-1 / COMP-2**：定长 4 / 8 字节，`digits` 和 `storage_digits` 是
-///     哨兵（parser 给全 0），不参与判据。
+///   - **COMP-1 / COMP-2**：固定 4 / 8 字节，不得带 PIC；`digits`、`scale`
+///     与 `storage_digits` 必须是全 0 哨兵（parser 与组级继承都这样构造）。
 ///
 /// parser 路径恒自洽（`parser.mbt` 用同一套规则算出这三个数），所以这条判据
 /// 只拦手建 pic —— 它拦下的每一种形态都是「宽度由一个数决定、报告由另一个数
 /// 印出」的自相矛盾布局。
 fn check_numeric_pic_consistency(pic : PicClause) -> Unit raise ParseError {
   match pic.usage {
-    Comp1 | Comp2 => ()
+    Comp1 | Comp2 =>
+      if pic.digits != 0 || pic.scale != 0 || pic.storage_digits != 0 {
+        raise InvalidLayout(
+          "COMP-1 / COMP-2 items must not specify a PICTURE clause: their width is fixed at 4 / 8 bytes and digits/scale have no storage meaning (got digits=\{pic.digits}, scale=\{pic.scale}, storage_digits=\{pic.storage_digits})",
+        )
+      }
     _ => {
       let digits = pic.digits.to_int64()
       let scale = pic.scale.to_int64()
@@ -2432,7 +2437,16 @@ pub fn compile_layout_with_counts_mode(
   // 报 `LENGTH: 200`，真实 4 字节记录被 `decode` 拒收（expected 200, got 4）：
   // 只要 copybook 里带一个比记录长的 77 常量，这份 copybook 就读不了任何真实
   // 数据。现在：有主项（level-01，或没有 01 时的任一非 77 顶层项）时记录长度
-  // 只由主项决定；全 77 copybook 才用 77 的最大值。
+  // **全 77 时按声明顺序连续分配**：77 是 Working-Storage 的独立项，
+  // 彼此没有任何 REDEFINES 关系。旧实现把每个 77 的游标都重置到 0、
+  // 记录长度取最大值，于是 `77 A PIC X(3). 77 B PIC X(5).` 把 B 的
+  // 偏移也报成 0、长度报 5 —— B 的前 3 个字节被 A 覆盖，属于发明存储。
+  // 现在只有作为主记录的 01 才重置到 0（多个 01 是隐式重定义）；全 77
+  // 的记录是各独立项的顺序拼接。有主项时 77 仍从 0 起供查询，但
+  // 不进 `fields`/数据面，也不撑大记录长度（见下）。
+  //
+  // 有主项（level-01，或没有 01 时的任一非 77 顶层项）时记录长度只由
+  // 主项决定；全 77 copybook 的记录长度是各独立项长度之和。
   let mut record_len_primary : Int64 = 0L
   let mut record_len_77 : Int64 = 0L
   let mut saw_primary = false
@@ -2466,9 +2480,10 @@ pub fn compile_layout_with_counts_mode(
     // 各 01 的最大值；旧实现把它们并列拼接（偏移连续、长度相加），第二个 01
     // 的所有字段与记录长度都错。
     //
-    // **level-77 同起点**（2026-12-10 修正）：77 是独立项，与 01 不属于同一条
-    // 记录的存储，也从 0 开始。这样 77 的偏移与「写在 01 之前还是之后」无关。
-    if spec.level == 1 || is_77 {
+    // **level-77 同起点**（有主项时）：77 是独立项，与 01 不属于同一条
+    // 记录的存储，查询视图从 0 开始，偏移与写在 01 之前还是之后无关。
+    // 全 77 copybook 没有主项：各独立项顺序分配，不能互相覆盖。
+    if spec.level == 1 || (is_77 && has_primary) {
       b.cursor = 0
       // 高水位也要按顶层项重置：`max_end` 是「视图末端」的全局高水位，
       // 不重置就不会有「本项自己的长度」这个概念——77 比 01 长时会把它的

@@ -77,23 +77,18 @@ test "character width is unaffected once SIGN is gone" {
 }
 
 ///|
-test "numeric SIGN ... SEPARATE still adds exactly one sign byte" {
+test "numeric SIGN ... SEPARATE adds one byte only for DISPLAY" {
   let zoned = compile_layout(
     parse_copybook("01 R.\n    05 A PIC S9(3) SIGN IS TRAILING SEPARATE.\n"),
   )
   inspect(zoned.find("R.A").unwrap().byte_length, content="4")
-  // COMP / COMP-3 / COMP-1 的符号在表示内部：SIGN 不产生额外字节（照 IBM 忽略）
+  // COMP / COMP-3 / COMP-1 的符号在表示内部，IBM 不允许写 SIGN 子句
+  // （见 sign_separate_non_display_test）；合法形式不带 SIGN。
   let packed = compile_layout(
-    parse_copybook(
-      "01 R.\n    05 A PIC S9(3) COMP-3 SIGN IS TRAILING SEPARATE.\n",
-    ),
+    parse_copybook("01 R.\n    05 A PIC S9(3) COMP-3.\n"),
   )
   inspect(packed.find("R.A").unwrap().byte_length, content="2")
-  let float = compile_layout(
-    parse_copybook(
-      "01 R.\n    05 A PIC S9(4) COMP-1 SIGN IS TRAILING SEPARATE.\n",
-    ),
-  )
+  let float = compile_layout(parse_copybook("01 R.\n    05 A COMP-1.\n"))
   inspect(float.find("R.A").unwrap().byte_length, content="4")
 }
 

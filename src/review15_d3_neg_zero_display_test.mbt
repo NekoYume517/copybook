@@ -6,7 +6,7 @@
 // ## 缺陷形态（修复前实测）
 //
 //     01 R.
-//         05 A PIC S9(7) COMP-1.
+//         05 A COMP-1.
 //
 // 记录 `80 00 00 00`（HFP 负零）：
 //   - `decode`（jsonl）    → `{"R.A":-0}`          ← 对
@@ -74,9 +74,7 @@ test "D3: to_display 与 Show 必须保住浮点负零的符号位" {
 
 ///|
 test "D3: 表格单元格与 JSONL 对同一条 COMP-1 记录必须是同一个 `-0`" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(7) COMP-1.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   let rec = r15d3_hex("80000000")
   let row = decode_record(layout, rec).unwrap()
   match row.get("R.A") {
@@ -128,9 +126,7 @@ test "D3 回归：非零浮点的文本形态一点不动（含 NaN / ±Infinity
   let nan = 1.0 / 0.0 - 1.0 / 0.0
   assert_eq(CellValue::to_display(Float(nan)), "NaN")
   // JSONL 与表格对普通浮点也必须同文本（cell_to_json 与 to_display 同源）
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(7) COMP-1.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   let row = decode_record(layout, r15d3_hex("42F00000")).unwrap()
   let cell = CellValue::to_display(row.get("R.A").unwrap())
   assert_true(render_table(layout, [row]).contains(cell))

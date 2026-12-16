@@ -223,6 +223,11 @@ priv struct RawEntry {
   has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
+  /// 是否写了 JUSTIFIED / BLANK WHEN ZERO。无 PIC 的 COMP-1/2 既可能是
+  /// 浮动基本项、也可能是组项，解析单条时无法判定；建树确认它有下级项后，
+  /// 再按「组项专属子句」拒绝，避免把声明静默吞掉。
+  justified_declared : Bool
+  blank_when_zero : Bool
   group_usage : Usage?
   /// 组项上写的 SIGN 子句，`(leading, separate)`，供子项继承（CB-B6）。
   ///
@@ -593,6 +598,8 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
       has_occurs: entry.saw_occurs,
       occurs_depending_on: entry.occurs_depending_on,
       value_literal: entry.value_literal,
+      justified_declared: entry.justified_declared,
+      blank_when_zero: entry.blank_when_zero,
       group_usage: entry.group_usage,
       group_sign: entry.group_sign,
       sign_declared: entry.sign_declared,
@@ -1313,6 +1320,27 @@ fn usage_same(a : Usage, b : Usage) -> Bool {
 }
 
 ///|
+/// 组级 SIGN 的语法前提：组内至少有一个带 `S` 的 DISPLAY 数值基本项
+/// （IBM《SIGN clause》）。否则 SIGN 是一个没有任何作用对象的声明，
+/// 旧实现照收并静默忽略。
+fn has_signed_display_leaf(specs : Array[FieldSpec]) -> Bool {
+  for s in specs {
+    match s.pic {
+      Some(pc) =>
+        match pc.category {
+          Numeric =>
+            if pc.signed && usage_same(pc.usage, Display) {
+              return true
+            }
+          _ => ()
+        }
+      None => if has_signed_display_leaf(s.children) { return true }
+    }
+  }
+  false
+}
+
+///|
 fn build_children(
   flat : Array[RawEntry],
   start : Int32,
@@ -1374,9 +1402,39 @@ fn build_children(
     // 77 时停下（见该函数 while 条件），所以 77 永远不会以 `parent_level != 0`
     // 的身份进入这里 —— 它只会由根层当作顶层项消费。此处不再需要「组内 77
     // 报错」的分支（2026-12-10 修正：IBM 层面 `01` 之后写 77 合法）。
+    // 组级 SIGN 只能作用于带 S 的 DISPLAY 数值基本项；组内一个都没有时
+    // 该子句是空声明，按 IBM 语法直接拒绝（而不是照收后静默忽略）。
+    match e.group_sign {
+      Some(_) =>
+        if !has_signed_display_leaf(kids) {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "组项 '\{e.name}' 的 SIGN 子句没有可作用的子项：IBM 规定 SIGN 只能用于 PIC 含 S 的 DISPLAY/NATIONAL 数值基本项（或至少包含一个这种基本项的组项）；该组内没有带 S 的 DISPLAY 数值基本项（COMP / COMP-3 / COMP-1 / COMP-2 的符号在表示内部）。请删掉组级 SIGN 或给子项改用 DISPLAY + PIC S9(...)",
+          )
+        }
+      None => ()
+    }
+    // **无 PIC 的 COMP-1/2 既可能是基本项，也可能是组项的 USAGE 继承源**。
+    // 解析单条时无法预知后面有没有更深层级，所以 `parse_entry_clauses` 先
+    // 按基本项合成一个浮动 PIC；建树一旦发现它有下级项，就必须把这个合成
+    // PIC 撤掉，否则会误报「基本项不能有下级项」，同时丢掉合法的组级继承
+    // （`05 G USAGE COMP-1. 10 A. 10 B.`）。
+    let synthetic_float = match e.pic {
+      Some(pc) =>
+        (usage_same(pc.usage, Comp1) || usage_same(pc.usage, Comp2)) &&
+        pc.digits == 0 &&
+        pc.storage_digits == 0
+      None => false
+    }
+    let parsed_pic : PicClause? = if kids.length() > 0 && synthetic_float {
+      None
+    } else {
+      e.pic
+    }
     // 基本项（有 PIC）不能再挂子项
     if kids.length() > 0 {
-      match e.pic {
+      match parsed_pic {
         Some(_) =>
           raise SyntaxError(
             e.line,
@@ -1388,11 +1446,38 @@ fn build_children(
           )
         None => ()
       }
+      // 组级 COMP-1/2 在解析单条时被当作可能的浮动基本项，跳过了
+      // 「基本项专属子句」的拒绝；确认它是组项后补上同一判据。
+      if synthetic_float {
+        match e.value_literal {
+          Some(_) =>
+            raise SyntaxError(
+              e.line,
+              e.col,
+              "VALUE 只能用于基本项，不能用在组项 '\{e.name}' 上（IBM 规则）：组项的字节完全由子项决定，没有位置承载这个值",
+            )
+          None => ()
+        }
+        if e.justified_declared {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "JUSTIFIED 只能用于基本字符项（alphabetic / alphanumeric / national），不能用在组项 '\{e.name}' 上（IBM 规则）",
+          )
+        }
+        if e.blank_when_zero {
+          raise SyntaxError(
+            e.line,
+            e.col,
+            "BLANK WHEN ZERO 只能用于基本数值项（numeric / numeric-edited），不能用在组项 '\{e.name}' 上（IBM 规则）",
+          )
+        }
+      }
     }
     // 组级 USAGE 落到基本项：仅有 PIC、**未显式声明 USAGE**、且继承到的
     // usage 与自身不同时改写。显式声明过的一律保留 parse_entry_clauses
     // 合并后的结果（那里已把 explicit_usage 覆盖进 pic.usage）。
-    let final_pic : PicClause? = match e.pic {
+    let final_pic : PicClause? = match parsed_pic {
       Some(pc) => {
         let base = if e.explicit_usage is Some(_) {
           pc
@@ -1421,7 +1506,8 @@ fn build_children(
           Some((leading, separate)) =>
             if !e.sign_declared &&
               base.signed &&
-              is_numeric_category(base.category) {
+              is_numeric_category(base.category) &&
+              usage_same(base.usage, Display) {
               Some({ ..base, sign_leading: leading, sign_separate: separate, })
             } else {
               Some(base)
@@ -1431,50 +1517,46 @@ fn build_children(
       }
       None => None
     }
-    // **无 PIC、无子项的 COMP / COMP-3 是零宽度项**（CB-46，2026-12-03
-    // 第四十三轮审计）。这两个 USAGE 的字节宽度**完全由 PIC 位数决定**
-    // （COMP-3 = `ceil((digits+1)/2)`；COMP 按位数取 2/4/8），没有 PIC 就
-    // 没有宽度可言。旧实现让它一路变成 `pic == None` 且 `children == []`
-    // 的组项：不进 leaves、不占字节、不报错。
+    // **无 PIC 的叶子必须靠 USAGE 决定是否有固定宽度**（CB-46 的扩展）。
+    // COMP-1/2 宽度固定 4 / 8，合法；COMP / COMP-3 的宽度完全由 PIC 位数
+    // 决定，没有 PIC 就没有宽度可言。旧判据只看本项自己声明的 group_usage，
+    // 漏掉了**从组项继承**的形态：
     //
     //     01 R.
-    //        05 A PIC X(1).
-    //        05 B COMP-3.
-    //        05 C PIC X(1).
+    //       05 G USAGE COMP-3.
+    //         10 A.                 <- 无 PIC、无子项，继承 COMP-3
+    //         10 B PIC 9(2).
     //
-    //     layout  -> LENGTH 2、只有 A 和 C，exit 0，stderr 零字节
-    //     decode  -> 从偏移 1 读 C，那是真实记录里 B 的字节
-    //
-    // 危害不在「少了一个字段」，而在于**它后面每个字段的偏移都错**，而
-    // verify 按这份错布局自洽往返、照旧报 byte-identical。与 CB-19-2
-    // （裸 COMP-1/COMP-2 曾被当空组丢弃）同族：区别是 COMP-1/2 的宽度与
-    // 位数无关、能安全合成 PIC，这两个不能 —— 所以取**显式拒绝**，
-    // 既不静默丢字段，也不去猜一个方言相关的默认位数。
-    //
-    // 判据必须在**建树之后**：`05 G USAGE COMP-3. 10 X PIC 9(3).` 是合法的
-    // 组级继承（`review_test.mbt` / `group_clause_reject_test.mbt` 已锁定），
-    // 有子项时 USAGE 是继承源，不是宽度声明。
-    if kids.length() == 0 && e.pic is None {
-      match e.group_usage {
-        Some(u) =>
-          match u {
-            Comp | Comp3 =>
-              raise SyntaxError(
-                e.line,
-                // 列号取该条目的级别号列（第十四轮评审 P7）：原先硬写 1，
-                // 缩进 copybook 里 `decode` 拿到的是行首空格的坐标。
-                e.col,
-                "项 '\{e.name}' 声明了 \{u.name()} 但没有 PIC 子句、也没有下级项：\{u.name()} 的字节宽度由 PIC 的位数决定（COMP-3 是 ceil((位数+1)/2)，COMP 按位数取 2/4/8），没有 PIC 就没有宽度可言。补上 PIC（如 PIC 9(5)），或删掉这条声明（只有 COMP-1 / COMP-2 可以不写 PIC，其宽度固定为 4 / 8）",
-              )
-            _ => ()
+    // A 被静默当成零宽度空组丢弃，记录长度只剩 B 的 2 字节，其后字段全部
+    // 前移；`verify` 仍按错布局自洽往返。COMP 同理。现在用 `down`
+    // （本项显式 USAGE 或祖先继承）对叶子统一判据，宁可显式拒绝。
+    let leaf_pic : PicClause? = match final_pic {
+      Some(_) => final_pic
+      None =>
+        if kids.length() == 0 {
+          match down {
+            Some(Comp1) => Some(float_pic(Comp1))
+            Some(Comp2) => Some(float_pic(Comp2))
+            Some(u) =>
+              match u {
+                Comp | Comp3 =>
+                  raise SyntaxError(
+                    e.line,
+                    e.col,
+                    "项 '\{e.name}' 没有 PIC 子句、也没有下级项，但（自身声明或从组项继承的）USAGE 是 \{u.name()}：\{u.name()} 的字节宽度由 PIC 的位数决定（COMP-3 是 ceil((位数+1)/2)，COMP 按位数取 2/4/8），没有 PIC 就没有宽度可言。补上 PIC（如 PIC 9(5)），或删掉这条声明（只有 COMP-1 / COMP-2 可以不写 PIC，其宽度固定为 4 / 8）",
+                  )
+                _ => None
+              }
+            None => None
           }
-        None => ()
-      }
+        } else {
+          None
+        }
     }
     // **数值位数上限按最终 USAGE 判**（D7，2026-12-04 验收修复）：
-    // 到这里 `final_pic` 已经合并了显式 USAGE 与组级继承，是唯一权威的
+    // 到这里 `leaf_pic` 已经合并了显式 USAGE 与组级继承，是唯一权威的
     // 最终 shape。`PIC 9(25) COMP-3` 合法；`PIC 9(19)`（Display）仍拒绝。
-    match final_pic {
+    match leaf_pic {
       Some(pc) => check_pic_digit_limit(pc, e.line, e.col)
       None => ()
     }
@@ -1495,7 +1577,7 @@ fn build_children(
     // 模式串（Z * $ , . + - CR DB）固定，没有数字位可编码成二进制/打包格式。
     //
     // `layout.mbt` 的同名守卫保留：手建 `PicClause`（公开 API）不走这里。
-    match final_pic {
+    match leaf_pic {
       Some(pc) =>
         match pc.usage {
           Display => ()
@@ -1521,7 +1603,7 @@ fn build_children(
     out.push({
       level: e.level,
       name: e.name,
-      pic: final_pic,
+      pic: leaf_pic,
       redefines: e.redefines,
       occurs: e.occurs,
       occurs_min: e.occurs_min,
@@ -1530,7 +1612,14 @@ fn build_children(
       value_literal: e.value_literal,
       children: kids,
       line: e.line,
-      group_usage: e.group_usage,
+      // 只有组项才对外暴露继承源；无 PIC 的 COMP-1/2 叶子在解析期曾被
+      // 当作可能的组项保留 group_usage，合成叶 PIC 后必须清掉，保持
+      // `FieldSpec.group_usage` 的公开契约（组项上的 USAGE）。
+      group_usage: if leaf_pic is None {
+        e.group_usage
+      } else {
+        None
+      },
       // 组级 SYNC 已向下 OR 进本项（见上面的 down_sync），两者取并。
       is_synced: e.is_synced || inherited_sync,
     })
@@ -1551,6 +1640,8 @@ priv struct EntryClauses {
   occurs_min : Int32
   occurs_depending_on : String?
   value_literal : String?
+  justified_declared : Bool
+  blank_when_zero : Bool
   group_usage : Usage?
   /// 组项上写的 SIGN 子句 `(leading, separate)`（CB-B6）：无 PIC 的项上
   /// 那两个标志原本被原地丢弃，导致组级 SIGN 完全失效。
@@ -1585,6 +1676,30 @@ fn reject_duplicate_clause(
     col,
     "数据项 '\{name}' 有重复的 \{clause} 子句（第 \{first_line} 行已声明）：同一个数据项上每个子句只允许出现一次；静默采用后者会让前一份声明凭空消失，其后所有字段的偏移整体错位",
   )
+}
+
+///|
+/// 无 PIC 的内部浮点项的合成 shape。COMP-1/2 的宽度固定为 4 / 8 字节，
+/// IBM 规定其基本项不得写 PICTURE；这里用 digits=0 的 Numeric 哨兵承载
+/// usage，供布局/编解码识别。
+fn float_pic(usage : Usage) -> PicClause {
+  let (u, text) = match usage {
+    Comp1 => (Comp1, "COMP-1")
+    _ => (Comp2, "COMP-2")
+  }
+  {
+    category: Numeric,
+    digits: 0,
+    scale: 0,
+    storage_digits: 0,
+    signed: false,
+    usage: u,
+    sign_separate: false,
+    sign_leading: false,
+    justified_right: false,
+    blank_when_zero: false,
+    pic_text: text,
+  }
 }
 
 ///|
@@ -1627,6 +1742,7 @@ fn parse_entry_clauses(
   // 各子句首次出现的行，用于「重复子句」的定位（2026-12-10 评审）。
   let mut usage_line = 0
   let mut sign_line = 0
+  let mut sign_col = 0
   let mut occurs_line = 0
   let mut redefines_line = 0
   let mut value_line = 0
@@ -1753,6 +1869,7 @@ fn parse_entry_clauses(
         reject_duplicate_clause(name, "SIGN", tok.line, tok.column, sign_line)
       }
       sign_line = tok.line
+      sign_col = tok.column
       let _ = p.advance()
       let _ = p.eat_keyword("IS")
       // 叶子自己写了 SIGN：这决定组级 SIGN 能否被继承（CB-B6）。
@@ -2293,6 +2410,30 @@ fn parse_entry_clauses(
         Some(u) => u
         None => pc.usage
       }
+      // IBM《USAGE clause》/《Computational items》：COMP-1 / COMP-2 是
+      // 固定 4 / 8 字节的内部浮点项，**不得带 PICTURE 子句**。旧实现照收
+      // `PIC S9(4) COMP-1`，报告印成 `S9(4) COMP-1`、宽度却由浮点决定，
+      // 位数与 scale 全是摆设 —— 与「声明的属性必须生效，否则拒绝」冲突。
+      // 必须在 PIC 分支内拒绝：无 PIC 的 COMP-1/2 仍合法（浮动项或组级继承）。
+      if usage_same(u, Comp1) || usage_same(u, Comp2) {
+        raise SyntaxError(
+          pic_line,
+          pic_col,
+          "PIC 子句 '\{pc.pic_text}' 不能与 USAGE \{u.name()} 一起使用：COMP-1 / COMP-2 是固定 4 / 8 字节的内部浮点项，IBM 明确规定不得写 PICTURE 字符串（位数与小数位没有存储落点）。删掉 PIC 子句，例如 `05 A \{u.name()}.`",
+        )
+      }
+      // IBM《SIGN clause》：SIGN 只能用于（1）PIC 含 S 的 DISPLAY/NATIONAL
+      // 数值基本项，或（2）至少含一个这种基本项的组项。内部表示自带符号的
+      // COMP / COMP-3 / COMP-5 / COMP-1 / COMP-2 上写 SIGN 是语法错误，不是
+      // 「照 IBM 忽略」。旧实现照收并忽略，用户以为 SIGN IS SEPARATE 生效，
+      // 实际字节一个都没变。
+      if sign_declared && !usage_same(u, Display) {
+        raise SyntaxError(
+          sign_line,
+          sign_col,
+          "USAGE \{u.name()} 上不允许 SIGN 子句：IBM 规定 SIGN 只能用于 PIC 含 S 的 DISPLAY/NATIONAL 数值基本项（或包含至少一个这种基本项的组项）；\{u.name()} 的符号在内部表示里，写 SIGN 不会生效。请删掉 SIGN 子句",
+        )
+      }
       // **无符号 DISPLAY 数值项不许写 SIGN**（2026-12-10 修正）。IBM：SIGN
       // 子句只能用于 PICTURE 含 `S` 的项。旧实现对 `PIC 9(3) SIGN IS SEPARATE`
       // 凭空加 1 个符号字节（4 字节，其后所有字段整体错位），对 `SIGN IS
@@ -2349,6 +2490,12 @@ fn parse_entry_clauses(
     None =>
       match explicit_usage {
         Some(Comp1) | Some(Comp2) => {
+          // IBM：SIGN 不得出现在内部浮点项上（COMP-1/2 没有分离式符号位置）。
+          if sign_declared {
+            raise SyntaxError(
+              sign_line, sign_col, "COMP-1 / COMP-2 不允许 SIGN 子句：IBM 规定 SIGN 只能用于 PIC 含 S 的 DISPLAY/NATIONAL 数值基本项（或包含至少一个这种基本项的组项）；内部浮点的符号位在 IEEE/HFP 位模式里，写 SIGN 不会生效。请删掉 SIGN 子句",
+            )
+          }
           // **COMP-1 / COMP-2 上写 JUSTIFIED 也必须拒绝**（CB-20-2，
           // 2026-11-28 审计）：这两个 USAGE 走的是「没有 PIC 的浮动项」这条
           // 分支，CB-19-2 把 JUSTIFIED 的判据补到了 `pc.category` 两条支路上，
@@ -2362,25 +2509,14 @@ fn parse_entry_clauses(
               justified_line, justified_col, "COMP-1 / COMP-2 不允许 JUSTIFIED 子句（无论 RIGHT 还是 LEFT）：浮点字段存储的是位模式，没有字符类的填充方向；JUSTIFIED 只对基本字符项（alphabetic / alphanumeric / national）有意义（IBM 规则）",
             )
           }
-          Some({
-            category: Numeric,
-            digits: 0,
-            scale: 0,
-            storage_digits: 0,
-            signed: false,
-            usage: match explicit_usage {
-              Some(Comp1) => Comp1
-              _ => Comp2
-            },
-            sign_separate: false,
-            sign_leading: false,
-            justified_right: false,
-            blank_when_zero: false,
-            pic_text: match explicit_usage {
-              Some(Comp1) => "COMP-1"
-              _ => "COMP-2"
-            },
-          })
+          Some(
+            float_pic(
+              match explicit_usage {
+                Some(Comp1) => Comp1
+                _ => Comp2
+              },
+            ),
+          )
         }
         // `COMP` / `COMP-3` 没有 PIC 时**不能在这里判**：组级 USAGE 是合法的
         // 继承源（`05 G USAGE COMP-3.` 下面挂 `10 X PIC 9(3).`，子项继承
@@ -2434,11 +2570,10 @@ fn parse_entry_clauses(
   }
   let group_usage = match pic {
     Some(_) => None
-    None =>
-      match explicit_usage {
-        Some(Comp1) | Some(Comp2) => None
-        other => other
-      }
+    // 无 PIC 的 COMP-1/2 既可能是浮动基本项，也可能是组项（IBM 允许在
+    // 组级写 USAGE COMP-1/2 并要求子项继承）。这里必须保留继承源；
+    // 建树后若发现它有子项，再把解析期合成的浮点 PIC 撤掉当组项。
+    None => explicit_usage
   }
 
   // 组项上的 SIGN 子句单独记下来供子项继承（CB-B6）：无 PIC 的项上
@@ -2461,6 +2596,8 @@ fn parse_entry_clauses(
     occurs_min,
     occurs_depending_on,
     value_literal,
+    justified_declared,
+    blank_when_zero: is_blank_when_zero,
     group_usage,
     group_sign,
     sign_declared,

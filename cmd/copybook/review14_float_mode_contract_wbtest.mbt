@@ -24,7 +24,7 @@
 
 ///|
 /// COMP-1 一份记录：4 字节。
-const R14K3_CPY_TEXT : String = "01 R.\n  05 A PIC S9(4) COMP-1.\n"
+const R14K3_CPY_TEXT : String = "01 R.\n  05 A COMP-1.\n"
 
 ///|
 /// HFP 下的 1.5（`0x41 0x18 0x00 0x00`）。

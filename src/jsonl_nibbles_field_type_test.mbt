@@ -39,7 +39,7 @@ test "__nibbles on NATIONAL / edited / COMP / float fields is rejected" {
     "01 R.\n  05 A PIC S9(3) COMP.\n", "{\"R.A\":\"123\",\"__nibbles\":{\"R.A\":{\"sign\":13}}}",
   )
   nbt_rejects(
-    "01 R.\n  05 A PIC S9(4) COMP-1.\n", "{\"R.A\":\"1.5\",\"__nibbles\":{\"R.A\":{\"sign\":15}}}",
+    "01 R.\n  05 A COMP-1.\n", "{\"R.A\":\"1.5\",\"__nibbles\":{\"R.A\":{\"sign\":15}}}",
   )
 }
 

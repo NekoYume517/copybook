@@ -30,7 +30,7 @@
 test "CB-20-2: COMP-1 / COMP-2 上的 JUSTIFIED 在解析期拒绝" {
   let cases : Array[String] = [
     "01 R.\n    05 A COMP-1 JUSTIFIED RIGHT.\n", "01 R.\n    05 A COMP-1 JUSTIFIED.\n",
-    "01 R.\n    05 A COMP-1 JUST.\n", "01 R.\n    05 A PIC S9(4) COMP-1 JUSTIFIED RIGHT.\n",
+    "01 R.\n    05 A COMP-1 JUST.\n", "01 R.\n    05 A COMP-1 JUSTIFIED RIGHT.\n",
     "01 R.\n    05 A COMP-2 JUSTIFIED RIGHT.\n", "01 R.\n    05 A COMP-2 SYNCHRONIZED JUSTIFIED RIGHT.\n",
   ]
   for src in cases {
@@ -82,7 +82,7 @@ test "CB-20-2: 不误伤 —— 不带 JUSTIFIED 的 COMP-1/COMP-2 照常编译"
     content="12",
   )
   inspect(
-    compile_layout(parse_copybook("01 R.\n    05 A PIC S9(4) COMP-2.\n")).byte_length,
+    compile_layout(parse_copybook("01 R.\n    05 A COMP-2.\n")).byte_length,
     content="8",
   )
 }

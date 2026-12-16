@@ -7,7 +7,7 @@
 > **显式报错**（带绝对字节偏移）；范围之内的输入不是「大致能读」，而是
 > 逐字节往返（`verify` 硬锁定）。
 >
-> 版本锚点：`0.1.40`（2026-12-15 标准兼容收口 + 评审者视角三轮修复）。`moon.mod` 的版本号与
+> 版本锚点：`0.1.41`（2026-12-16 COBOL 数据描述语义修正 + 历史遗留清理）。`moon.mod` 的版本号与
 > `CHANGELOG.md` 由发布流程推进，本文只按能力口径记「哪一轮把哪条边界挪到哪儿」。
 > **完整交付范围声明见 [STANDARD.md](STANDARD.md)**：本实现不是“COBOL 数据描述子集”，
 > 而是完整覆盖 ISO/IEC 1989:1985 数据描述部分 + IBM Enterprise COBOL for z/OS
@@ -47,7 +47,7 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | 变长记录（RDW/BDW 头，RECFM=V/VB） | ❌ 不支持 | 需先剥离头部再喂入；本实现不解析记录头 |
 | 记录内含 `OCCURS DEPENDING ON`（行内变长） | ✅ 单行按对象值重编译布局 | 产出定长流；`encode` 拒绝长度不一致的行（`VariableRecordLength`），不写出自己读不回的文件 |
 | 一个文件多个记录型态（多个 `01`） | ✅ IBM 隐式重定义 | 所有 `01` 从同一存储起点 0 开始，记录长度取各 `01` 的最大值；**第 2 个及以后的 `01` 是视图**：解不出置 `Null`、没给值不覆盖主视图（2026-12-14） |
-| `level-77` 独立项 | ✅ 解析并报告，**不进记录数据面** | 有 `01` 时记录长度只由 `01` 决定；只有全 77 的 copybook 才把 77 当记录 |
+| `level-77` 独立项 | ✅ 解析并报告，**不进记录数据面** | 有 `01` 时记录长度只由 `01` 决定；只有全 77 的 copybook 才把 77 当记录，多个 77 按声明顺序连续分配（互不覆盖，0.1.41） |
 | 字符编码 | EBCDIC cp037（仅此一种） | **ASCII 输入不在范围内**：不做编码探测，按 cp037 解释会得到错误字符且**不会报错**，应先转码 |
 | 字节序 | 大端（主机序） | 全部数值路径实现为显式大端 |
 
@@ -69,9 +69,9 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 
 | 子句 | 状态 | 边界与判定点 |
 |---|---|---|
-| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠。**字符类（`A` / `X` / `N`）里出现 `S` / `V` / `P` 解析期拒绝**（0.1.17：`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)` 都报「S / V / P 只能出现在数值类 PICTURE 里」；旧实现静默丢弃、字段变窄、其后偏移整体前移） |
-| `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先。**numeric-edited 的 `PIC` 不接受数值 USAGE**（0.1.17：`PIC Z(3) COMP-3` 报「基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3」；编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式，旧实现静默忽略 USAGE 而报告 TYPE 列照印 `COMP-3`） |
-| `SIGN`（`[IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`） | ✅ | 仅 `PIC` 含 `S` 的数值项；组级继承；`COMP` 族符号在表示内部（照 IBM 忽略，不加字节）；无符号项/字符项/编辑型上写 `SIGN` 在解析期拒绝。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出两种正确写法（`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头） |
+| `PICTURE` / `PIC` | ✅ | 数字、字母、字母数字、国家、编辑型五类；见 3.3。`PIC[TURE] [IS] picture` —— `IS` 可省略也可写出（IBM / GnuCOBOL 同一语法）；模式串**大小写不敏感**（`pic x(3)` = `PIC X(3)`），字符集校验前先折叠。**字符类（`A` / `X` / `N`）里出现 `S` / `V` / `P` 解析期拒绝**（0.1.17：`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)` 都报「S / V / P 只能出现在数值类 PICTURE 里」；旧实现静默丢弃、字段变窄、其后偏移整体前移）。**COMP-1 / COMP-2 基本项不得写 `PICTURE`**（0.1.41，IBM《Computational items》）：`PIC 9(4) COMP-1` 解析期拒绝，位数/scale/SIGN 不再被静默忽略 |
+| `USAGE` / `USAGE IS` | ✅ | 6 种；可写组级并由子项继承，子项显式声明优先。**numeric-edited 的 `PIC` 不接受数值 USAGE**（0.1.17：`PIC Z(3) COMP-3` 报「基本项 'A' 的 PIC 'Z(3)' 不能配 USAGE COMP-3」；编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式，旧实现静默忽略 USAGE 而报告 TYPE 列照印 `COMP-3`）。**0.1.41**：`COMP-1` / `COMP-2` 可作组级继承源（子项无 PIC，宽度固定 4 / 8 字节）；无 PIC 的叶子继承 `COMP` / `COMP-3` 时解析期报错，不再静默成为零宽度空组 |
+| `SIGN`（`[IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`） | ✅ | 仅 PIC 含 `S` 的 DISPLAY/NATIONAL 数值基本项，或至少含一个这种基本项的组项；组级继承只作用于 DISPLAY 数值叶子；**COMP / COMP-3 / COMP-5 / COMP-1 / COMP-2 上写 SIGN 解析期拒绝**（0.1.41，IBM《SIGN clause》）；无符号项/字符项/编辑型上写 `SIGN` 同样拒绝。**语法按 IBM 收窄（0.1.18）**：`LEADING` / `TRAILING` 是必需词 —— 裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` 与错序的 `SIGN SEPARATE LEADING` 全部解析期拒绝，消息给出两种正确写法（`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头） |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；`02`..`49` |
 | `OCCURS min TO max [DEPENDING ON x]` | ✅ | 下界可为 0（`OCCURS 0 TO n`）；静态布局按上界，`decode`/`encode`/`JSONL` 按运行时 count 重编译。**`DEPENDING ON` 的目标必须存在**（0.1.17：`DEPENDING ON CNTT` 拼错在解析期报错并列出最接近的可用名字）、**且必须唯一解析、不可变址**（0.1.18，IBM《OCCURS DEPENDING ON clause》）：目标上溯路径里不能有 `OCCURS n>1` 的祖先（外层每个元素各有一份计数器，而 decode 只有一条记录级计数表），目标的声明序不能位于同一条 `01` 内「含 ODO 的项」之后（否则它自己的偏移随前一张表的实际长度浮动，`encode` 写出的字节 `decode` 读不回）；同名对象无法唯一解析时报歧义并要求写限定名。**0.1.22**：目标必须是无 OCCURS 的无小数数值基本项，且其存储区间不得与表的存储区间相交（跨 `01` 的隐式重定义按绝对偏移判，`check_odo_object_outside_table`） |
 | `OCCURS ... INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ✅ 解析并校验 | 0.1.35 起接受标准表处理子句：`INDEXED BY index-name...`、`ASCENDING|DESCENDING KEY [IS] data-name...`；要求依附 `OCCURS`、`BY`/`KEY` 与至少一个名字、重复子句解析期报错。索引名/键名是表处理元数据，**不改变存储布局**（与 `EXTERNAL`/`GLOBAL` 同类）；运行期索引访问与排序属于过程部，不在 copybook 编译/编解码交付范围内。回归：`src/standard_compat_test.mbt` |
@@ -95,7 +95,7 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | 数值 + `USAGE COMP-3` | **1..31**（ARITH(EXTEND)） | `ceil((n+1)/2)` 字节 | ✅ 全量，含 20..31 位值 |
 | 数值 + `USAGE COMP` / `COMP-4` / `BINARY` | **1..18** | 2 / 4 / 8 字节 | ✅ |
 | 数值 + `USAGE COMP-5` | **1..18**（宽度按位数取 2/4/8；取值按容器满量程） | 2 / 4 / 8 字节 | ✅ 满量程 |
-| 数值 + `USAGE COMP-1` / `COMP-2` | 宽度固定 4 / 8 字节，PIC 可省 | 4 / 8 字节 | ✅ |
+| 数值 `USAGE COMP-1` / `COMP-2` | 宽度固定 4 / 8 字节；**不得写 PIC** | 4 / 8 字节 | ✅ 裸项与组级继承；`PIC ... COMP-1/2` 解析期拒绝（0.1.41） |
 | 编辑型（`ZZ9.99`、`$9,999.99`、`9(5)CR`、`9(5)DB`、`B`/`0`/`/`/`*`） | digit position **1..31**（9/Z/*/P；`0` 是插入字符不计） | 按 IBM 符号表：`V`/`P`/`S` 不占存储位，`CR`/`DB` 各占 2 位 | ✅ 文本路径往返；`CR`/`DB` **各只能出现一次且必须在模式串最右端**，`C`+`R` / `D`+`B` 必须成对，违反时解析期拒绝（0.1.16：`PIC 9(5)CRCR` 曾被接受成 9 字节，后续字段整体后移）。**位置判据补齐（0.1.18）**：`P` 必须是最左/最右的连续一段（`Z9P9` 拒）、数字位至少 1 个（`PIC $$` / `PIC V` 拒）、`,` 只能在小数点左侧（`9.99,99` 拒）、`+`/`-` 只能是一段同字符且在最左或最右端（`++-9` / `9++9` 拒）；合法浮动插入串 `$$$9.99` / `***9` / `+++9` / `---9` / `ZZZ-` 不变。**编辑型上写任何 `SIGN` 子句解析期拒绝**（0.1.18，不只是 `SEPARATE`：符号位置由模式串自身表达）。**0.1.22 digit-position 口径**：`0` 不算、`P` 算，因此 `PIC 9(31)0` 合法（宽 32）、`PIC Z(31)P` 因 32 位被拒 |
 | 字母数字 `X(n)` | 1..（受布局 Int32 上限约束） | n 字节 | ✅ |
 | 字母 `A(n)` | 同上 | n 字节 | ✅ |
@@ -221,7 +221,7 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | numeric-edited `PIC` 配数值 `USAGE`（`PIC Z(3) COMP-3`） | 解析期报错（0.1.17）：编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式；旧实现静默忽略 USAGE，报告 TYPE 列却印 `COMP-3` |
 | 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | 解析期报错（0.1.17）：字符类没有符号位、隐含小数点与缩放位；旧实现静默丢弃，字段变窄、其后偏移整体前移 |
 | `OCCURS ... DEPENDING ON` 的目标名不存在（拼错） | 解析期报错（0.1.17）：报错点名最接近的可用名字；旧实现 layout 按上界静默展开 |
-| `SIGN` on `COMP` 族 | 接受并忽略（符号在表示内部，不加字节） |
+| `SIGN` on `COMP` 族 / 无符号 `DISPLAY` | 解析期报错（0.1.41 修正）：IBM《SIGN clause》只允许 DISPLAY/NATIONAL 的带 `S` 数值基本项（或至少含一个这种基本项的组项）；旧实现把 COMP 族上的 SIGN 照收后静默忽略，调用方误以为声明生效 |
 | 裸 `SIGN` / `SIGN IS` / `SIGN IS VALUE 1`、裸 `SIGN SEPARATE` / `SIGN IS SEPARATE` / `SIGN SEPARATE CHARACTER` / `SIGN SEPARATE LEADING` | 解析期报错（0.1.18 / 第十八轮补齐裸 SIGN）：IBM 的语法是 `SIGN [IS] {LEADING\|TRAILING} [SEPARATE [CHARACTER]]`，位置词必需；`SEPARATE` 只说明符号独占一个字节、不说明它在哪一头，缺了它字节布局无从确定 |
 | `SIGN` 写在**编辑型** PIC 上（`PIC 9(3)- SIGN IS TRAILING`） | 解析期报错（0.1.18）：编辑型的符号位置由模式串自身表达（`+` / `-` / `CR` / `DB`），独立 `SIGN` 没有落点。旧实现只拒 `SEPARATE` 一种，`LEADING` / `TRAILING` 照收后原地丢弃 |
 | `VALUE` / `VALUES` 写在**组项**上 | 解析期报错（0.1.18）：组项不占存储，没有位置承载它 |

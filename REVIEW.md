@@ -640,3 +640,47 @@ occurs>1 且 PATH 自带 `(1)` 时首列跳过拼出的 elem，显式 PATH(1) �
 遇 OCCURS 维度插入该层元素下标）——修复多叶 OCCURS 组 A(1),A(2),B(1),B(2)
 的叶主序回归，恢复与 JSONL/编码字节序一致的 A(1),B(1),A(2),B(2)。新增
 `src/review31_test.mbt` 1 条，测试 1531 → 1532。
+
+---
+
+## 25. 第三十四轮（2026-12-16，最终评审 · 语义与遗留清理）
+
+评审对象 `0.1.40` → 发行 `0.1.41`。以申报书的最终目标「ISO/IEC 1989:1985 数据描述部分 +
+IBM Enterprise COBOL for z/OS ARITH(EXTEND)」为准，重点核对**语法接受面与存储/报告是否一致**、
+跨入口一致性，以及仓库遗留文件。结论：**修复后通过**。
+
+### 25.1 确认的缺陷（均已修）
+
+| # | 严重度 | 缺陷 | 修法 |
+|---|---|---|---|
+| 1 | P1 | `PIC S9(4) COMP-1` / `PIC S9(9) COMP-2` 被接受并报告成带位数的 TYPE；IBM 规定 COMP-1/2 基本项不得写 PICTURE，位数/scale/SIGN 实际全是摆设 | 解析期拒绝 PIC 与 COMP-1/2 组合；手建 `PicClause` 带非零 digits/scale/storage 时 `compile_layout` 也拒绝 |
+| 2 | P1 | 合法的组级继承 `05 G USAGE COMP-1. 10 A. 10 B.` 被误判为「基本项 G 带 PIC 不能有下级项」 | 无 PIC 的 COMP-1/2 建树确认有子项后转组项并下传 USAGE；组上的 VALUE/JUSTIFIED/BLANK WHEN ZERO 仍拒绝 |
+| 3 | P1 | `05 G USAGE COMP-3. 10 A.`（A 无 PIC、无子项）中 A 被静默当零宽度空组丢弃，后续字段偏移整体前移，而 `verify` 仍自洽通过 | 按有效 USAGE（本项显式或组级继承）检查无 PIC 叶子；继承 COMP/COMP-3 解析期报错并要求补 PIC |
+| 4 | P2 | 纯 77 copybook `77 A PIC X(3). 77 B PIC X(5).` 把两个独立项都放在偏移 0、长度取最大值 5，B 覆盖 A | 全 77 时按声明顺序连续分配（偏移 0 / 3，长度 8），补 decode/encode 回归 |
+| 5 | P1 | `PIC S9(3) COMP-3 SIGN IS ...`、`COMP-1 SIGN ...` 等被接受后静默忽略；IBM《SIGN clause》只允许 PIC 含 S 的 DISPLAY/NATIONAL 数值基本项（或含至少一个的组项） | 非 DISPLAY 数值 USAGE 上写 SIGN 解析期拒绝；组级 SIGN 无可作用 DISPLAY 数值叶子也拒绝；zoned SIGN 行为不变 |
+
+### 25.2 精简与历史遗留
+
+- 删除未引用、且本就不随包发布的内部脚本 `scripts/commit-with-date.ps1`。
+- 公开 API 与生产代码未发现可安全删除的死函数；本轮以「收口语义」为主，没有为了行数删测试。
+- 测试中约 50 处 `PIC ... COMP-1/2` 的非法写法改成裸 `COMP-1/2`；解析器新增的合成 PIC 逻辑抽成
+  `float_pic()` 单点，避免两处构造漂移。
+- 版本/测试数/范围文档同步到 `0.1.41` / `1553`，并补记 `CHANGELOG` 缺失的 `0.1.38` / `0.1.39`
+  发布条目。
+
+### 25.3 验证
+
+- `moon check`：0 错误；`moon fmt --check`、`moon info`：干净。
+- `moon test --release`：**1553 / 1553**（wasm）；`--target js` / `--target wasm-gc` 同绿。
+- 新增回归 `src/review34_cobol_semantics_test.mbt`（6 条）覆盖前四类缺陷及手建布局守卫；
+  第五类（SIGN 适用面）更新 `src/sign_separate_non_display_test.mbt` / `sign_on_char_item_test.mbt` /
+  `group_sign_inherit_test.mbt` 的旧契约断言，并在 `review2_20261210_test.mbt` 补拒绝用例。
+- 回归有效性：`PIC + COMP-1/2`、组级 COMP-1/2、继承 COMP-3 无 PIC 叶子、纯 77 顺序分配
+  四个探针在修复前均能稳定复现错误（分别 exit 0 接受 / 误报 / 静默少字段 / 重叠偏移）；
+  `COMP-3 SIGN`、`COMP-1 SIGN`、空组 SIGN 三个旧用例在修复前均 exit 0 被静默忽略。
+
+### 25.4 仍属申报边界的项
+
+过程部运行时（索引/排序/88 求值）、RDW/BDW 与 ASCII 输入仍是申报书明确的非目标；
+numeric-edited 采用文本往返、不做数值编辑语义，也已在 `SCOPE.md` 声明。它们不影响本轮通过，
+但不应在宣传中写成「完整 COBOL 运行时」。

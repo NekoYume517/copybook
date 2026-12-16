@@ -16,7 +16,7 @@
 ///|
 fn float_repr_layout() -> RecordLayout raise ParseError {
   compile_layout_with_float_mode(
-    parse_copybook("01 R.\n    05 A PIC S9(9) COMP-2.\n"),
+    parse_copybook("01 R.\n    05 A COMP-2.\n"),
     Ieee754,
   )
 }

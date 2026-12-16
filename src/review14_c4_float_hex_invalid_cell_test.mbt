@@ -4,7 +4,7 @@
 // ## 缺陷形态（修复前，主仓复验）
 //
 //    01  R.
-//        05  F  PIC S9(9) COMP-2.
+//        05  F  COMP-2.
 //
 //    {"R.F":true}                                  → exit 1
 //        expected a numeric value, got a non-numeric cell   （正确）
@@ -30,7 +30,7 @@
 
 ///|
 fn r14c4_layout() -> RecordLayout raise ParseError {
-  compile_layout(parse_copybook("01 R.\n  05 F PIC S9(9) COMP-2.\n"))
+  compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
 }
 
 ///|

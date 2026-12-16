@@ -68,9 +68,7 @@ test "review22: render_jsonl keeps declared keys when ODO recompile fails" {
 
 ///|
 test "review22: equivalent spelling of HFP display text keeps raw bytes" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 D PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 D COMP-2.\n"))
   let line = "{\"R.D\":\"6.9089348440755560e-77\",\"__float_hex\":{\"R.D\":\"0180000000000000\"}}"
   let row = parse_jsonl_row(layout, line).unwrap()
   let b = encode_record(layout, row).unwrap()

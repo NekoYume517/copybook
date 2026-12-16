@@ -410,9 +410,7 @@ test "R2: 嵌套 OCCURS 键名下标按外层→内层顺序" {
 ///|
 test "R3: COMP-1/2 的 Inf/NaN 输出合法 JSON 并可回读" {
   let layout = compile_layout(
-    parse_copybook(
-      "01 R.\n  05 F1 PIC 9 USAGE COMP-1.\n  05 F2 PIC 9 USAGE COMP-2.\n",
-    ),
+    parse_copybook("01 R.\n  05 F1 USAGE COMP-1.\n  05 F2 USAGE COMP-2.\n"),
   )
   // 构造 +Inf / -Inf / NaN 行
   let pos_inf = 1.0 / 0.0

@@ -385,9 +385,7 @@ test "fidelity: 新建值的默认符号写法符合文档契约" {
 
 ///|
 test "fidelity: HFP 拒绝 NaN / Infinity（主机格式无这两种特殊值）" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(4) COMP-1.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   let m : Map[String, CellValue] = Map([])
   m["R.A"] = Float(1.0 / 0.0)
   let r = encode_record(layout, m)
@@ -399,9 +397,7 @@ test "fidelity: HFP 拒绝 NaN / Infinity（主机格式无这两种特殊值）
 ///|
 // HFP 的 ±0 靠符号位区分（与 packed 的 -0 同理）。
 test "fidelity: HFP 的 +0 与 -0 符号位不同且各自还原" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC S9(4) COMP-1.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 A COMP-1.\n"))
   let pos : Bytes = b"\x00\x00\x00\x00"
   let neg : Bytes = b"\x80\x00\x00\x00"
   let bp = encode_record(layout, decode_record(layout, pos).unwrap()).unwrap()

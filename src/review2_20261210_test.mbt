@@ -101,14 +101,19 @@ test "复审2: 有符号 PIC S9(3) 写 SIGN 子句仍然合法（不误伤）" {
 }
 
 ///|
-test "复审2: COMP 族上无符号写 SIGN SEPARATE 仍按已声明限制忽略（不破坏 C2）" {
-  // 这条不改成报错：COMP 族的 SIGN 在表示内部，本实现已声明「照 IBM 忽略、
-  // +0 字节」且有 C2 回归锁着。只收紧 DISPLAY（zoned）会凭空加字节的形态。
-  let l = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC 9(2) COMP SIGN IS TRAILING SEPARATE.\n"),
-  )
-  assert_eq(l.fields[0].byte_length, 2)
-  assert_true(!l.fields[0].pic.signed)
+test "复审2: COMP 族上写 SIGN SEPARATE 解析期拒绝（第三十四轮修正）" {
+  // IBM《SIGN clause》只允许 DISPLAY/NATIONAL 的带 S 数值基本项写 SIGN；
+  // COMP 的符号在表示内部，旧实现「照收后忽略」让用户误以为声明生效。
+  let msg = try {
+    let _ = parse_copybook(
+      "01 R.\n  05 A PIC 9(2) COMP SIGN IS TRAILING SEPARATE.\n",
+    )
+    ""
+  } catch {
+    e => e.to_display()
+  }
+  assert_true(msg.contains("SIGN"))
+  assert_true(msg.contains("COMP"))
 }
 
 ///|

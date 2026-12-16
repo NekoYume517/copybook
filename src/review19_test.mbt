@@ -129,9 +129,7 @@ test "review19 P4b: duplicate level-01 names are rejected" {
 
 ///|
 test "review19 C1: HFP COMP-2 JSONL roundtrip keeps 56-bit bytes via conditional __float_hex" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 F PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
   let rec : Bytes = b"\x01\x80\x00\x00\x00\x00\x00\x00"
   let rows = decode_records(layout, rec, layout.byte_length).unwrap()
   let line = render_jsonl(layout, rows)
@@ -142,9 +140,7 @@ test "review19 C1: HFP COMP-2 JSONL roundtrip keeps 56-bit bytes via conditional
 
 ///|
 test "review19 C2: render_jsonl preserves exact COMP-2 decimal text precision" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 F PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 F COMP-2.\n"))
   let line = "{\"R.F\":\"8.0000000000000002220446049250313080847263336181640625\"}"
   let row = parse_jsonl_row(layout, line).unwrap()
   let direct = encode_record(layout, row).unwrap()
@@ -179,13 +175,13 @@ test "review19 C3: unsigned COMP-3 negative-zero Decimal is normalized to decoda
 ///|
 test "review19 C4: NaN text produces canonical IEEE bit patterns" {
   let l1 = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 F PIC 9(3) COMP-1.\n"),
+    parse_copybook("01 R.\n  05 F COMP-1.\n"),
     Ieee754,
   )
   let b1 = r19_encode_json(l1, "{\"R.F\":\"NaN\"}").unwrap()
   assert_eq(b1.to_array(), [b'\x7F', b'\xC0', b'\x00', b'\x00'])
   let l2 = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 F PIC 9(3) COMP-2.\n"),
+    parse_copybook("01 R.\n  05 F COMP-2.\n"),
     Ieee754,
   )
   let b2 = r19_encode_json(l2, "{\"R.F\":\"NaN\"}").unwrap()

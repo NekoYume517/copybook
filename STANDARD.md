@@ -22,7 +22,7 @@
 |---|---|---|
 | `01`..`49` | ✅ | 组项、基本项、OCCURS（02..49）、REDEFINES、嵌套展开、SYNC slack |
 | `66 RENAMES ... [THRU ...]` | ✅ | 解析保留，不占存储布局 |
-| `77` | ✅ | stand-alone 项，解析报告；记录面按 IBM 语义处理 |
+| `77` | ✅ | stand-alone 项，解析报告；有 01 时不进记录数据面；全 77 copybook 按声明顺序连续分配（0.1.41） |
 | `88` 条件名 | ✅ | `VALUE/VALUES [IS/ARE]` 解析保留，支持多值；不求值（过程部） |
 | 其他层号 | ❌ | 解析期报错（不伪装接受） |
 
@@ -30,15 +30,15 @@
 
 | 子句 | 状态 | 说明 |
 |---|---|---|
-| `PICTURE` / `PIC [IS]` | ✅ | 数字、字母、字母数字、 NATIONAL、编辑型全类别；大小写不敏感 |
-| `USAGE [IS]` | ✅ | `DISPLAY`、`COMP`/`COMP-4`/`BINARY`、`COMP-3`/`PACKED-DECIMAL`、`COMP-5`、`COMP-1/2`；组级继承 |
+| `PICTURE` / `PIC [IS]` | ✅ | 数字、字母、字母数字、 NATIONAL、编辑型全类别；大小写不敏感。**COMP-1 / COMP-2 基本项不得带 PIC**（IBM《Computational items》；0.1.41 起解析期拒绝） |
+| `USAGE [IS]` | ✅ | `DISPLAY`、`COMP`/`COMP-4`/`BINARY`、`COMP-3`/`PACKED-DECIMAL`、`COMP-5`、`COMP-1/2`；组级继承（含 COMP-1/2）。无 PIC 叶子继承 `COMP`/`COMP-3` 解析期报错（无宽度），不再静默丢弃（0.1.41） |
 | `VALUE` / `VALUES` | ✅ | 引号串、数值/小数、符号、`SPACE/ZERO/HIGH-VALUE/LOW-VALUE/QUOTE/NULL/ALL`；解析保留、不参与布局 |
 | `OCCURS n [TIMES]` | ✅ | 组级/叶级/嵌套；下界 0 支持；展开与字节偏移正确 |
 | `OCCURS min TO max [DEPENDING ON]` | ✅ | 静态上界/运行期按对象值重编译；目标存在性、唯一性、不可变址、整数类型、表区间相交等校验 |
 | `OCCURS ... INDEXED BY` | ✅ | **0.1.35 起解析接受**；`INDEXED BY index-name...`；要求依附 OCCURS、至少一个索引名、重复子句报错；索引元数据不改变字节布局 |
 | `OCCURS ... ASCENDING KEY` / `DESCENDING KEY` | ✅ | **0.1.35 起解析接受**；`KEY [IS] data-name...`；要求依附 OCCURS、至少一个键名、重复子句报错；键元数据不改变字节布局 |
 | `REDEFINES` | ✅ | 同父限定、IBM 允许不同层号、视图可长短于目标、隐式重定义与字节覆盖规则 |
-| `SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]` | ✅ | PICTURE 含 `S` 的项、组级继承、zoned/COMP 族表示语义 |
+| `SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]` | ✅ | 仅 PIC 含 `S` 的 DISPLAY/NATIONAL 数值基本项（或至少含一个的组项）；组级继承只作用于 DISPLAY 数值叶子；COMP/COMP-3/COMP-5/COMP-1/2 上写 SIGN 解析期拒绝（0.1.41） |
 | `JUSTIFIED / JUSTIFIED LEFT/RIGHT` | ✅ | 字符类右/左对齐语义与空白规则 |
 | `BLANK WHEN ZERO` | ✅ | DISPLAY 数值零→全 `0x40`，其他类别按 IBM no-op/边界处理 |
 | `SYNC / SYNCHRONIZED [LEFT|RIGHT]` | ✅ | 半字/全字/双字对齐、组级继承、OCCURS 尾部 slack |
@@ -55,7 +55,7 @@
 | `COMP-3` / `PACKED-DECIMAL` | **1..31**（ARITH(EXTEND)） | `ceil((n+1)/2)` 字节 |
 | `COMP` / `COMP-4` / `BINARY` | 1..18（8 字节二进制容器） | 2/4/8 字节 |
 | `COMP-5` | 1..18（容器满量程） | 2/4/8 字节 |
-| `COMP-1` / `COMP-2` | 固定 4 / 8 字节 | IBM HFP（默认）或 IEEE 754 |
+| `COMP-1` / `COMP-2` | 固定 4 / 8 字节，**不得写 PIC** | IBM HFP（默认）或 IEEE 754；裸项与组级继承均支持 |
 | numeric-edited | digit position 1..31 | 按 IBM 符号表宽度 |
 | 字母数字 `X` / 字母 `A` / 国家 `N` | 布局 Int32 上限内 | 1/1/2 字节每字符 |
 
@@ -74,7 +74,7 @@
 
 ## 3. 标准兼容性验证
 
-- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1547）。
+- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1553）。
 - **数值入口**：HFP/IEEE 精确一次舍入，COMP-3/DISPLAY 31 位宽十进制，随机往返对照。
 - **布局**：`layout` 子命令与编译布局对 OCCURS/REDEFINES/SYNC/ODO/77/66/88 的判定；所有合法
   布局 `decode → JSONL → encode` 逐字节恒等（`verify`）。

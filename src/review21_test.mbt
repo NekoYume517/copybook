@@ -4,9 +4,7 @@
 
 ///|
 test "review21: long decimal with trailing zeros keeps exact HFP rounding" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 D PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 D COMP-2.\n"))
   let short = r19_encode_json(layout, "{\"R.D\":\"6.908934844075556e-77\"}").unwrap()
   let long = r19_encode_json(
     layout,
@@ -18,9 +16,7 @@ test "review21: long decimal with trailing zeros keeps exact HFP rounding" {
 
 ///|
 test "review21: HFP COMP-2 consistent precise text keeps original in render" {
-  let layout = compile_layout(
-    parse_copybook("01 R.\n  05 D PIC S9(3) COMP-2.\n"),
-  )
+  let layout = compile_layout(parse_copybook("01 R.\n  05 D COMP-2.\n"))
   let text = "8.000000000000000943689570931383059360086917877197265625"
   let line = "{\"R.D\":\"" +
     text +
@@ -58,7 +54,7 @@ test "review21: render_jsonl omits negative nibble on unsigned non-zero Decimal"
 ///|
 test "review21: Text NaN uses canonical bits for IEEE COMP-1/COMP-2" {
   let l2 = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 D PIC S9(3) COMP-2.\n"),
+    parse_copybook("01 R.\n  05 D COMP-2.\n"),
     Ieee754,
   )
   let r2 : Map[String, CellValue] = Map([])
@@ -68,7 +64,7 @@ test "review21: Text NaN uses canonical bits for IEEE COMP-1/COMP-2" {
     b'\x7F', b'\xF8', b'\x00', b'\x00', b'\x00', b'\x00', b'\x00', b'\x00',
   ])
   let l1 = compile_layout_with_float_mode(
-    parse_copybook("01 R.\n  05 D PIC S9(3) COMP-1.\n"),
+    parse_copybook("01 R.\n  05 D COMP-1.\n"),
     Ieee754,
   )
   let r1 : Map[String, CellValue] = Map([])

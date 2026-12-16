@@ -396,13 +396,17 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 > | 普通数值（`9(n)` / `9(n)V9(m)`） | `storage_digits == digits + scale` |
 > | 尾随 `P`（`scale < 0`） | `storage_digits >= digits`（多出的是 `V` 之后的小数位） |
 > | 前导 `P`（`digits == 0 && scale > 0`） | `1 <= storage_digits <= scale` |
-> | `COMP-1` / `COMP-2` | `digits` / `storage_digits` 是全 0 哨兵，跳过判据 |
+> | `COMP-1` / `COMP-2` | 不得带 PIC：`digits` / `scale` / `storage_digits` 必须全 0（parser 与组级继承构造的哨兵），否则 `compile_layout` 拒绝 |
 >
 > 例：`{category: Numeric, digits: 5, scale: 0, storage_digits: 0}` 旧实现接受成
 > 0 字节（COMP-3 算 1 字节），现在被拒，消息给出 `digits 5`、`scale 0`、
 > `storage_digits 0`、`expected 5`。`Alphanumeric` / `Alphabetic` / `Edited` /
 > `National` 的负宽度走同一条 `checked_pic_width`（旧实现给 `-1` 字节）。
-> 回归：`src/review16_l3_manual_pic_width_test.mbt`。
+> 回归：`src/review16_l3_manual_pic_width_test.mbt`、`src/review34_cobol_semantics_test.mbt`。
+>
+> **PIC 与 COMP-1/2 互斥（0.1.41）**：IBM《Computational items》规定 COMP-1/2 基本项
+> 不得写 `PICTURE`；`PIC 9(4) COMP-1` 以前被接受但位数/scale 全被忽略，现在解析期拒绝。
+> 组级 `USAGE COMP-1/2` 合法，子项无 PIC 并继承固定 4/8 字节宽度。
 
 字节数计算规则（**必须精确，这是全项目最容易错的地方**）：
 
@@ -417,17 +421,19 @@ pub fn layout_sync_inert_warning(paths : Array[String]) -> String
 | `S9(n)V9(m)` | COMP-3 | ceil((n + m + 1) / 2) |
 | `N(n)` | NATIONAL (UTF-16BE) | n * 2（n 个 UTF-16 码元） |
 | 数值（DISPLAY / zoned） | `SIGN ... SEPARATE` | +1 |
-| `COMP` / `COMP-3` / `COMP-1` / `COMP-2` | `SIGN ... SEPARATE` | +0（符号在表示内部，照 IBM 忽略该子句） |
+| `COMP` / `COMP-3` / `COMP-1` / `COMP-2` | `SIGN` 任意写法 | **解析期拒绝**（0.1.41，IBM 只允许 DISPLAY/NATIONAL 的带 S 数值基本项；旧的「忽略」口径让声明白白消失） |
 | 字符（`X` / `A` / `N`） | `SIGN` 任意写法 | **解析期拒绝**（字符项没有符号位置） |
 | 编辑型（`ZZ9.99` / `$9,999.99` / `9(5)CR`） | DISPLAY | 模式串展开后的**字符位置数**：`V` / `P` / `S` 不占（IBM PICTURE 符号表）；插入字符 `$ , . + - / B 0 *` 各占 1，`CR` / `DB` **各占 2**（IBM Enterprise COBOL 6.5.0《PICTURE clause》符号表：*"The symbols CR and DB each occupy two character positions."*），故 `9(5)CR` / `9(5)DB` 都是 7 字节 |
 
-> `SIGN` 子句的适用范围（2026-11-13 审计）：IBM 的 SIGN 子句只用于**数值项**。
-> 只有 zoned（DISPLAY 数值）会因此多出一个独立符号字节；`COMP` 族把符号
-> 编在表示内部，子句不产生字节。字符项（`X` / `A` / `N`）上写 SIGN 在解析期
-> 报 `SyntaxError` —— 旧实现给 `PIC X(5) SIGN IS TRAILING SEPARATE` 白加了一个字节
+> `SIGN` 子句的适用范围（2026-11-13 审计；0.1.41 按 IBM 收紧）：IBM 的 SIGN 子句只用于
+> **PIC 含 S 的 DISPLAY/NATIONAL 数值基本项**，或至少包含一个这种基本项的组项。
+> 只有 zoned（DISPLAY 数值）会因此多出一个独立符号字节；**COMP / COMP-3 / COMP-5 /
+> COMP-1 / COMP-2 上写 SIGN 在解析期拒绝**（内部表示自带符号，标准不允许写，不是忽略）。
+> 字符项（`X` / `A` / `N`）上写 SIGN 同样报 `SyntaxError` —— 旧实现给
+> `PIC X(5) SIGN IS TRAILING SEPARATE` 白加了一个字节
 > （报成 6 字节、其后的字段整体错位、exit 0），这是**凭空发明存储**。
-> 回归：`src/sign_on_char_item_test.mbt`。编辑型上**任何** `SIGN` 写法都拒绝
-> （0.1.18 从「只拒 `SEPARATE`」扩成「写了就拒」，CB-B12 + PA7）。
+> 回归：`src/sign_on_char_item_test.mbt`、`src/sign_separate_non_display_test.mbt`。
+> 编辑型上**任何** `SIGN` 写法都拒绝（0.1.18 从「只拒 `SEPARATE`」扩成「写了就拒」，CB-B12 + PA7）。
 >
 > **`SIGN` 的语法按 IBM 收窄（0.1.18）**：`SIGN [IS] {LEADING|TRAILING}
 > [SEPARATE [CHARACTER]]`。`LEADING` / `TRAILING` 是必需词，裸 `SIGN SEPARATE`

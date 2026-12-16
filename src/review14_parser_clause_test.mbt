@@ -142,9 +142,14 @@ test "P5: 组级 USAGE 继承到 numeric-edited 叶子同样报错" {
 
 ///|
 test "P5: 其余数值 USAGE 变体（COMP / COMP-5 / COMP-1）一并拒绝" {
-  for u in ["COMP", "COMP-5", "COMP-2"] {
+  for u in ["COMP", "COMP-5"] {
     let msg = r14p_clause_err("01 R.\n  05 A PIC 9(3)CR \{u}.\n")
     assert_true(msg.contains("不能配 USAGE"))
+  }
+  // COMP-1/2 的 PIC 组合在更前面就按「内部浮点不得带 PICTURE」拒绝。
+  for u in ["COMP-1", "COMP-2"] {
+    let msg = r14p_clause_err("01 R.\n  05 A PIC 9(3)CR \{u}.\n")
+    assert_true(msg.contains("PIC") && msg.contains(u))
   }
 }
 

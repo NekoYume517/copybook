@@ -14,7 +14,7 @@
 
 ///|
 fn comp2_layout() -> RecordLayout raise ParseError {
-  compile_layout(parse_copybook("01  R.\n    05  D   PIC 9(3) COMP-2.\n"))
+  compile_layout(parse_copybook("01  R.\n    05  D   COMP-2.\n"))
 }
 
 ///|
