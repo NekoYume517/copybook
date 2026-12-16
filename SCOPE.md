@@ -81,7 +81,7 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | `JUSTIFIED RIGHT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项、数值项、编辑型、`COMP-1`/`COMP-2` 上解析期报错。**`JUSTIFIED LEFT` 不是 IBM 语法**（0.1.42：IBM《JUSTIFIED clause》格式只有 `JUSTIFIED [RIGHT]`，LEFT 是省略子句时的默认对齐），在任何类别上都解析期拒绝；左对齐请省略子句。**重复出现解析期拒绝**（0.1.17） |
 | `VALUE` / `VALUES` 写在组项上 | ❌ 解析期拒绝（0.1.18） | `05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项，不能用在组项 'G' 上」—— 组项不占存储，没有位置承载这个值，编解码路径也不会读它（与组项上的 `JUSTIFIED` / `BLANK WHEN ZERO` 同一判据） |
 | `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1）；**组项与字符项（`X`/`A`/`N`）上解析期拒绝**（0.1.16：字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受并静默不生效）。**残缺写法与重复写法解析期拒绝**（0.1.17：`BLANK.` / `BLANK WHEN.` 报「BLANK 子句不完整」，重复两次报「有重复的 BLANK WHEN ZERO 子句」；旧实现把残缺形态当成完整子句，零值落盘从 `F0 F0 F0` 变全空格） |
-| `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
+| `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与。**同一项重复写 SYNC 解析期拒绝**（0.1.43） |
 | `EXTERNAL` / `GLOBAL` | ✅ 仅 level-01 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标）。**0.1.42**：level-02..49 上写、或同一项重复写，解析期拒绝（IBM《EXTERNAL clause》《GLOBAL clause》只允许 level-01） |
 | `FILLER` | ✅ | 按 PIC 占宽、不进数据面；其字节由 `__filler_hex` / `__tail_hex` 旁路携带，缺失时 `encode` 报 `InvalidBypass` 而非静默补 `0x40` |
 | 固定格式列 7 指示符（`*` 注释、`-` 续行、`/` 换页注释、`D` 调试行）、列 1-6 序号区、列 73-80 标识区 | ✅ | 固定格式静态判定见 `src/lexer.mbt`（某行 1-6 列全数字且第 7 列是合法指示符、代码区像数据项 / 列 7 为 `-`）。**序号区只识别 1-6 列数字或空白**（内容忽略；5 位或右对齐序号合法，0.1.16；含字母的序号区不在判定范围）；列 7 的 `/` 按注释、`D`/`d` 默认（NODEBUG）按注释整行忽略（0.1.22）。其余两类靠**失败兜底**：自由格式解析失败且形态吻合时按定长重读一次 —— `unnumbered_fixed_plausible`（无序号 + 有标识区 + 无续行）、`numbered_fixed_plausible`（1-6 列只含数字/空格 + 列 7 合法指示符）、`slash_comment_fixed_plausible`（列 7 为 `/`）。自由格式无续行符。成功路径不受影响：73 列起是字母的文件不会被翻转，>72 列的自由格式长行不会被截断。**分隔符 `,` / `;`（后跟空白或行尾）在字符串与 PIC 之外等价于空格**（0.1.22） |
@@ -216,7 +216,8 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | `BLANK WHEN ZERO` on numeric-edited | 接受但无效果（见 3.2） |
 | `BLANK WHEN ZERO` on 组项 / 字符项（`X`/`A`/`N`） | 解析期报错（0.1.16）：组项没有「零」的语义，字符项的存储就是文本本身 —— 接受一个永不生效的声明等于谎报 |
 | `CR`/`DB` 重复或不在最右端（`9(5)CRCR`、`9(3)BD`） | 解析期报错（0.1.16）：IBM 规定各一次且必须在模式串最右端，旧实现把多写的 `CR` 算成 2 字节存储宽度 |
-| 重复子句（`JUSTIFIED` / `BLANK WHEN ZERO`，与 `PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE` 同一判据） | 解析期报错（0.1.17）：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者 —— `JUSTIFIED RIGHT JUSTIFIED LEFT` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（右对齐应为 `40 40 40 C1 C2`），`exit 0` |
+| 重复子句（`JUSTIFIED` / `BLANK WHEN ZERO` / `SYNC`，与 `PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE` 同一判据） | 解析期报错（0.1.17；`SYNC` 0.1.43 补齐）：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者 —— `JUSTIFIED RIGHT JUSTIFIED LEFT` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（右对齐应为 `40 40 40 C1 C2`），`exit 0` |
+| `VALUE` 字面量与 PIC 容量不一致（`PIC 9(3) VALUE 12345`、`PIC X(2) VALUE "ABCDE"`、`PIC 9(2) VALUE 1.5`） | 解析期报错（0.1.43）：初值装不进字段，编码路径会截断或写错字节；数值按整数位与有效小数位（尾随零不计）、字符按字符数、`N` 按 UTF-16 码元校验，比喻常量与 `ALL` 不受影响 |
 | 残缺的 `BLANK` / `BLANK WHEN`（缺 `ZERO`） | 解析期报错（0.1.17）：不能被当成完整 `BLANK WHEN ZERO`，否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
 | numeric-edited `PIC` 配数值 `USAGE`（`PIC Z(3) COMP-3`） | 解析期报错（0.1.17）：编辑型的宽度由模式串固定，没有数字位可编码成二进制/打包格式；旧实现静默忽略 USAGE，报告 TYPE 列却印 `COMP-3` |
 | 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | 解析期报错（0.1.17）：字符类没有符号位、隐含小数点与缩放位；旧实现静默丢弃，字段变窄、其后偏移整体前移 |

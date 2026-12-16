@@ -274,7 +274,8 @@ copybook 数据描述与字节布局，不伪装成已实现。
 | 组级 `USAGE` | ✅ 子项继承；`COMP-1` / `COMP-2` 也可作为组级继承源。无 PIC 的叶子继承 `COMP` / `COMP-3` 时解析期报错（宽度由 PIC 决定，不能靠继承猜），不再静默变成零宽度空组（0.1.41） |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
 | `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 仅基本字符项（`X` / `A` / `N`）：`X` / `A` 左补 `0x40`、`N` 左补 `00 20` 表示右对齐；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致。**全空白例外**：整个字段都是 `0x40` / `00 20` 时 decode 归一为 `""`（decode 有意为之）。**`JUSTIFIED LEFT` 不是 IBM 语法**（格式只有 `JUSTIFIED [RIGHT]`，0.1.42 起解析期拒绝；左对齐就是省略子句）。数值项、编辑型、`COMP-1` / `COMP-2`、组项上写 `JUSTIFIED` 解析期拒绝 |
-| 重复子句（`PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`，以及 0.1.17 补齐的 `JUSTIFIED` / `BLANK WHEN ZERO`） | ❌ 解析期拒绝：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者：`05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0、零提示 |
+| 重复子句（`PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`，以及 0.1.17 补齐的 `JUSTIFIED` / `BLANK WHEN ZERO`、0.1.43 补齐的 `SYNC` / `SYNCHRONIZED`） | ❌ 解析期拒绝：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者：`05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0、零提示 |
+| `VALUE` 字面量与 PIC 容量不一致（`PIC 9(3) VALUE 12345`、`PIC X(2) VALUE "ABCDE"`、`PIC 9(2) VALUE 1.5`） | ❌ 解析期拒绝（0.1.43）：初值装不进字段，编码路径会截断或写错字节。数值按整数位与有效小数位（尾随零不计）校验，字符按字符数、`N` 按 UTF-16 码元；比喻常量与 `ALL` 形式不受影响 |
 | 残缺的 `BLANK` / `BLANK WHEN` | ❌ 解析期拒绝（0.1.17）：`BLANK` 少写 `WHEN ZERO` 不能被当成完整子句 —— 否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
 | 数值 `USAGE` 配 numeric-edited `PIC`（`PIC Z(3) COMP-3`） | ❌ 解析期拒绝（0.1.17）：编辑型的宽度是「模式串占多少位」，没有数字位可编码成二进制/打包格式。旧实现静默忽略 `USAGE`，而报告的 TYPE 列照印 `COMP-3` |
 | 字符类 PIC（`A` / `X` / `N`）里的 `S` / `V` / `P`（`PIC A(2)P(3)`、`PIC X(3)V`、`PIC SX(2)`） | ❌ 解析期拒绝（0.1.17）：字符类没有符号位、隐含小数点与缩放位。旧实现静默丢弃，字段变窄、其后每个字段偏移整体前移 |

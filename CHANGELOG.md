@@ -6,6 +6,29 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.43] — 2026-12-17（VALUE 容量校验 + SYNC 重复检测）
+
+评审者视角第三轮：解析层仍把 VALUE 字面量与 PIC 声明分开处理，重复 SYNC 也被
+静默覆盖。按 IBM《VALUE clause》《SYNCHRONIZED clause》补齐，测试 1559 → 1564
+（新增 `src/review36_value_and_sync_syntax_test.mbt` 5 条）。
+
+### Fixed
+
+- **VALUE 字面量与 PIC 容量不一致被接受**（parser）：`PIC 9(3) VALUE 12345`、
+  `PIC X(2) VALUE "ABCDE"`、`PIC 9(2) VALUE 1.5` 此前 exit 0，声明了一个编码路径
+  写不进去的初值。现在解析期按类别校验容量（数值按整数位/有效小数位，字符按字符数，
+  N 按 UTF-16 码元），超限即拒绝，不截断、不四舍五入；比喻常量与 ALL 形式不受影响。
+- **同一数据项重复写 SYNC / SYNCHRONIZED 被静默接受**（parser）：与 PIC / USAGE /
+  SIGN / OCCURS / REDEFINES / VALUE / JUSTIFIED / BLANK WHEN ZERO 同一判据，现在解析期拒绝。
+
+### Changed
+
+- `FieldSpec` 新增 `value_line` / `value_col`（诊断定位，不参与布局）；手建 FieldSpec
+  的测试补这两个字段。
+- 既有测试中 3 处「VALUE 小数位超过 PIC」的夹具改为 PIC 带对应小数位（语义不变）。
+- 文档同步：`README.md` / `SCOPE.md` / `STANDARD.md` / `API.md` / `docs/implementation.md` /
+  `PLAN.md` / `SUBMISSION-NOTES.md` / `docs/DEMO.md` 版本 `0.1.43`、测试数 `1564`。
+
 ## [0.1.42] — 2026-12-17（数据描述子句的 IBM 语法约束）
 
 评审者视角第二轮：解析 / 布局层仍把若干 IBM 语法约束当「布局透明」照收。本轮按

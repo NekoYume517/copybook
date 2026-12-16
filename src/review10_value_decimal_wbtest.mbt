@@ -42,15 +42,18 @@ test "review10: VALUE 0.00（无符号小数）不再被拆成「整数 + 语句
 ///|
 test "review10: VALUE 1.01 不再把后续字段塞进另一个 01 的隐式重定义" {
   // 修复前：LENGTH 4、`B` 变成 `FILLER.B@0`（覆盖 A），exit 0 零提示
+  // PIC 带 2 位小数，VALUE 1.01 与声明相容（0.1.43 起 VALUE 容量按 PIC 校验）。
   let layout = r10_layout(
-    "01 R.\n  05 A PIC 9(3) VALUE 1.01.\n  05 B PIC X(4).\n",
+    "01 R.\n  05 A PIC 9(3)V99 VALUE 1.01.\n  05 B PIC X(4).\n",
   )
-  inspect(layout.byte_length, content="7")
+  inspect(layout.byte_length, content="9")
   inspect(layout.fields.length(), content="2")
   inspect(layout.fields[1].path, content="R.B")
-  inspect(layout.fields[1].offset, content="3")
+  inspect(layout.fields[1].offset, content="5")
   // 等价写法（整数）必须得到同一份布局 —— 判据是「小数位不改变字节布局」
-  let same = r10_layout("01 R.\n  05 A PIC 9(3) VALUE 101.\n  05 B PIC X(4).\n")
+  let same = r10_layout(
+    "01 R.\n  05 A PIC 9(3)V99 VALUE 101.00.\n  05 B PIC X(4).\n",
+  )
   inspect(same.byte_length, content=layout.byte_length.to_string())
   inspect(same.fields[1].offset, content=layout.fields[1].offset.to_string())
 }
@@ -71,10 +74,10 @@ test "review10: 小数 VALUE 的原文不被数值化（精度不在词法层丢
 test "review10: 88 条件名的 decimal VALUE 走同一条路（不再吃掉后续 05 项）" {
   // 修复前：`88 T1 VALUE 1.01.` 之后的 `05 B` 变成 `FILLER.B@0`，长度 3
   let layout = r10_layout(
-    "01 R.\n  05 A PIC 9(3) VALUE 1.01.\n     88 T1 VALUE 1.01.\n  05 B PIC X(4).\n",
+    "01 R.\n  05 A PIC 9(3)V99 VALUE 1.01.\n     88 T1 VALUE 1.01.\n  05 B PIC X(4).\n",
   )
-  inspect(layout.byte_length, content="7")
-  inspect(layout.find("R.B").unwrap().offset, content="3")
+  inspect(layout.byte_length, content="9")
+  inspect(layout.find("R.B").unwrap().offset, content="5")
 }
 
 ///|

@@ -174,6 +174,9 @@ pub(all) struct FieldSpec {
   has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
+  /// VALUE 子句所在行/列（诊断定位用，不参与布局）。
+  value_line : Int32
+  value_col : Int32
   children : Array[FieldSpec]
   line : Int32
   group_usage : Usage? // 组项上写的 USAGE，供子项继承
@@ -223,6 +226,9 @@ priv struct RawEntry {
   has_occurs : Bool
   occurs_depending_on : String?
   value_literal : String?
+  /// VALUE 子句所在的行/列（诊断定位用，不参与布局）。
+  value_line : Int32
+  value_col : Int32
   /// 是否写了 JUSTIFIED / BLANK WHEN ZERO。无 PIC 的 COMP-1/2 既可能是
   /// 浮动基本项、也可能是组项，解析单条时无法判定；建树确认它有下级项后，
   /// 再按「组项专属子句」拒绝，避免把声明静默吞掉。
@@ -610,6 +616,8 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
       has_occurs: entry.saw_occurs,
       occurs_depending_on: entry.occurs_depending_on,
       value_literal: entry.value_literal,
+      value_line: entry.value_line,
+      value_col: entry.value_col,
       justified_declared: entry.justified_declared,
       blank_when_zero: entry.blank_when_zero,
       group_usage: entry.group_usage,
@@ -1649,6 +1657,19 @@ fn build_children(
         }
       None => ()
     }
+    // **VALUE 字面量必须与 PIC 声明相容**（IBM《VALUE clause》Format 1：
+    // 初始值按数据项的类型与长度解释）。旧实现只把字面量原样存进
+    // `value_literal`，`PIC 9(3) VALUE 12345`（5 位进 3 位）、
+    // `PIC X(2) VALUE "ABCDE"`（5 字符进 2 字符）都 exit 0 —— 声明了一个
+    // 编码路径根本写不进去的初值，`decode` 时按 PIC 读回的是别的字节。
+    // 这里在解析期按类别检查容量与小数位，超限即拒绝（不截断、不四舍五入）。
+    if leaf_pic is Some(pc) {
+      match e.value_literal {
+        Some(lit) =>
+          check_value_fits_pic(lit, pc, e.name, e.value_line, e.value_col)
+        None => ()
+      }
+    }
     out.push({
       level: e.level,
       name: e.name,
@@ -1659,6 +1680,8 @@ fn build_children(
       has_occurs: e.has_occurs,
       occurs_depending_on: e.occurs_depending_on,
       value_literal: e.value_literal,
+      value_line: e.value_line,
+      value_col: e.value_col,
       children: kids,
       line: e.line,
       // 只有组项才对外暴露继承源；无 PIC 的 COMP-1/2 叶子在解析期曾被
@@ -1689,6 +1712,8 @@ priv struct EntryClauses {
   occurs_min : Int32
   occurs_depending_on : String?
   value_literal : String?
+  value_line : Int32
+  value_col : Int32
   justified_declared : Bool
   blank_when_zero : Bool
   group_usage : Usage?
@@ -1727,6 +1752,124 @@ fn reject_duplicate_clause(
     col,
     "数据项 '\{name}' 有重复的 \{clause} 子句（第 \{first_line} 行已声明）：同一个数据项上每个子句只允许出现一次；静默采用后者会让前一份声明凭空消失，其后所有字段的偏移整体错位",
   )
+}
+
+///|
+/// VALUE 字面量能否装进 PIC 声明（IBM《VALUE clause》Format 1）。
+///
+/// 只做**容量**检查，不做数值转换：字面量原样保留在 `value_literal` 上，
+/// 由调用方按需解释。判据：
+///   - 字符类（X / A / N）：去掉引号后的字符数不得超过 PIC 的字符数
+///     （N 按 UTF-16 码元计）；
+///   - 数值类（Numeric）：整数位不得超过 PIC 的整数位，小数位不得超过
+///     PIC 的 scale；带小数点的字面量写进整数 PIC 直接拒绝；
+///   - 编辑型：按字符位置数比较（编辑型走文本往返，不做数值解释）。
+/// 比喻常量（SPACE / ZERO / HIGH-VALUE …）与 ALL 形式不做容量检查。
+fn check_value_fits_pic(
+  lit : String,
+  pic : PicClause,
+  name : String,
+  line : Int32,
+  col : Int32,
+) -> Unit raise ParseError {
+  // 比喻常量与 ALL 形式：容量由 PIC 决定，字面量本身没有长度含义。
+  let upper = lit.to_upper()
+  let is_figurative = upper.contains("SPACE") ||
+    upper.contains("ZERO") ||
+    upper.contains("HIGH-VALUE") ||
+    upper.contains("LOW-VALUE") ||
+    upper.contains("QUOTE") ||
+    upper.contains("NULL") ||
+    upper.contains("ALL ")
+  if is_figurative {
+    return
+  }
+  // 去掉引号（解析层把字符串字面量存成带引号的原文）。
+  let unquoted = if lit.length() >= 2 &&
+    (lit.has_prefix("'") || lit.has_prefix("\"")) {
+    lit[1:lit.length() - 1]
+  } else {
+    lit
+  }
+  match pic.category {
+    Alphabetic | Alphanumeric => {
+      let chars = unquoted.to_array()
+      if chars.length() > pic.digits {
+        raise SyntaxError(
+          line,
+          col,
+          "项 '\{name}' 的 VALUE 字面量 '\{lit}' 有 \{chars.length()} 个字符，超过 PIC '\{pic.pic_text}' 的 \{pic.digits} 个字符位置：初值装不进字段，编码路径会截断或写错字节（IBM《VALUE clause》要求初值与数据项长度相容）",
+        )
+      }
+    }
+    National => {
+      // N(n) 按 UTF-16 码元计；用字符数做下界检查（代理对占 2 个码元）。
+      let chars = unquoted.to_array()
+      let mut units = 0
+      for c in chars {
+        units = units + (if c.to_int() > 0xFFFF { 2 } else { 1 })
+      }
+      if units > pic.digits {
+        raise SyntaxError(
+          line,
+          col,
+          "项 '\{name}' 的 VALUE 字面量 '\{lit}' 有 \{units} 个 UTF-16 码元，超过 PIC '\{pic.pic_text}' 的 \{pic.digits} 个码元位置",
+        )
+      }
+    }
+    Edited => {
+      let chars = unquoted.to_array()
+      if chars.length() > pic.storage_digits {
+        raise SyntaxError(
+          line,
+          col,
+          "项 '\{name}' 的 VALUE 字面量 '\{lit}' 有 \{chars.length()} 个字符，超过编辑型 PIC '\{pic.pic_text}' 的 \{pic.storage_digits} 个存储位置",
+        )
+      }
+    }
+    Numeric => {
+      // 数值字面量：拆整数位/小数位（去掉前导符号）。
+      let body = if unquoted.has_prefix("-") || unquoted.has_prefix("+") {
+        unquoted[1:unquoted.length()]
+      } else {
+        unquoted
+      }
+      let dot = body.find(".")
+      let (int_part, frac_part) = match dot {
+        Some(i) => (body[:i], body[i + 1:])
+        None => (body, "")
+      }
+      // 去掉前导零后计整数位（`000123` 是 3 位）。
+      let int_digits = {
+        let mut k = 0
+        while k < int_part.length() && int_part[k] == '0' {
+          k = k + 1
+        }
+        int_part.length() - k
+      }
+      // 去掉尾随零后计小数位（`1.50` 是 1 位有效小数，`1.00` 是 0 位）。
+      let mut frac_end = frac_part.length()
+      while frac_end > 0 && frac_part[frac_end - 1] == '0' {
+        frac_end = frac_end - 1
+      }
+      let frac_digits = frac_end
+      let pic_scale = if pic.scale < 0 { 0 } else { pic.scale }
+      if int_digits > pic.digits {
+        raise SyntaxError(
+          line,
+          col,
+          "项 '\{name}' 的 VALUE 字面量 '\{lit}' 有 \{int_digits} 位整数，超过 PIC '\{pic.pic_text}' 的 \{pic.digits} 位整数位：初值装不进字段（IBM《VALUE clause》要求初值与数据项长度相容，不截断）",
+        )
+      }
+      if frac_digits > pic_scale {
+        raise SyntaxError(
+          line,
+          col,
+          "项 '\{name}' 的 VALUE 字面量 '\{lit}' 有 \{frac_digits} 位小数，超过 PIC '\{pic.pic_text}' 声明的 \{pic_scale} 位小数：初值装不进字段（IBM《VALUE clause》要求初值与数据项长度相容，不四舍五入）",
+        )
+      }
+    }
+  }
 }
 
 ///|
@@ -1772,6 +1915,8 @@ fn parse_entry_clauses(
   let mut sign_leading = false
   // 是否声明了 SYNC / SYNCHRONIZED（NEW-4：布局层据此补 slack 并给诊断）
   let mut is_synced = false
+  // SYNC 子句首次出现的行（重复检测用）。
+  let mut sync_line = 0
   // 是否写出了 OCCURS 子句（01/77 层校验约束子句本身，见 parse_program）
   let mut saw_occurs = false
   // OCCURS 的表处理子句（INDEXED BY / ASCENDING KEY / DESCENDING KEY）：
@@ -2301,13 +2446,19 @@ fn parse_entry_clauses(
       continue
     }
     if p.at_keyword("SYNC") || p.at_keyword("SYNCHRONIZED") {
+      if is_synced {
+        reject_duplicate_clause(name, "SYNC", tok.line, tok.column, sync_line)
+      }
+      sync_line = tok.line
       let _ = p.advance()
       // 记录标志：布局层按 IBM 的半字/全字/双字边界为基本项补 slack
       // （组级声明向下继承，见 FieldLayout.is_synced 与 SyncSummary）。
       // 静默丢弃是本轮审计的 P1：真实 IBM copybook 的 COMP 字段会全部错位，
       // 而布局自洽、verify 也抓不到。这里至少让 layout 输出能警告使用者。
       is_synced = true
-      // 可选的 LEFT / RIGHT
+      // 可选的 LEFT / RIGHT（IBM：syntax-checked，无执行效果）。写错成别的词
+      // （`SYNC MIDDLE`）时，那个标识符会落到「意料之外的标识符」—— 这里
+      // 只接受这两个词，其余留待统一诊断。
       match p.ident_here() {
         Some(w) => if w == "RIGHT" || w == "LEFT" { let _ = p.advance() }
         None => ()
@@ -2686,6 +2837,8 @@ fn parse_entry_clauses(
     occurs_min,
     occurs_depending_on,
     value_literal,
+    value_line,
+    value_col,
     justified_declared,
     blank_when_zero: is_blank_when_zero,
     group_usage,

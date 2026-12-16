@@ -75,7 +75,7 @@ test "review13 P1: 同一数值的带符号 / 小数 / 引号 / VALUE IS 写法�
   let signed = parse_copybook("01 R.\n  05 A PIC 9(10) VALUE +1000000000.\n")
   inspect(signed[0].children[0].value_literal, content="Some(+1000000000)")
   let decimal = parse_copybook(
-    "01 R.\n  05 A PIC 9(8)V99 VALUE 1000000000.00.\n",
+    "01 R.\n  05 A PIC 9(10)V99 VALUE 1000000000.00.\n",
   )
   inspect(decimal[0].children[0].value_literal, content="Some(1000000000.00)")
   let quoted = parse_copybook("01 R.\n  05 A PIC X(10) VALUE '1000000000'.\n")

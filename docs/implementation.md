@@ -625,3 +625,13 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | EXTERNAL / GLOBAL | 仅 level-01；重复写拒绝 | 所有层级静默吞掉 |
 
 回归：`src/review35_data_description_syntax_test.mbt`（6 条），总计 1559。
+
+## 34. 第三十六轮（2026-12-17）：VALUE 容量校验与 SYNC 重复检测
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| VALUE 数值容量 | 整数位超过 PIC 整数位、或有效小数位（尾随零不计）超过 PIC scale，解析期拒绝 | `PIC 9(3) VALUE 12345` / `PIC 9(2) VALUE 1.5` 照收，初值装不进字段 |
+| VALUE 字符容量 | 字符数超过 PIC 字符数（N 按 UTF-16 码元），解析期拒绝 | `PIC X(2) VALUE "ABCDE"` 照收 |
+| 重复 SYNC | 同一项重复写 `SYNC` / `SYNCHRONIZED` 解析期拒绝 | 后者静默覆盖前者 |
+
+回归：`src/review36_value_and_sync_syntax_test.mbt`（5 条），总计 1564。
