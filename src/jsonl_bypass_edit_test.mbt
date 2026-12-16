@@ -66,7 +66,7 @@ test "editing a Null view over a tail gap must not be blocked by __tail_hex" {
 
 ///|
 test "editing a Null view over a FILLER gap must not be blocked by __filler_hex" {
-  let cb = "01 R.\n  05 A PIC X(2).\n  05 FILLER PIC X(2).\n  05 V REDEFINES A PIC X(4).\n  05 B PIC X(2).\n"
+  let cb = "01 R.\n  05 A PIC X(2).\n  05 V REDEFINES A PIC X(4).\n  05 FILLER PIC X(2).\n  05 B PIC X(2).\n"
   let layout = compile_layout(parse_copybook(cb))
   let rec = jbe_bs([0xC1, 0xC2, 0x00, 0x01, 0xC5, 0xC6])
   let row = decode_record(layout, rec).unwrap()

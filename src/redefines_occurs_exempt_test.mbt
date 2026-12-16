@@ -98,7 +98,7 @@ test "D3 reverse lock: a view may span a later sibling (IBM, 2026-12-04)" {
   // 另一种描述。旧实现把它误判成 InvalidLayout；修复后记录长度取
   // max(目标+后续=4, 视图末端=6) = 6。
   let plain = roe_compile(
-    "01 R.\n  05 M.\n    10 A PIC X(2).\n  05 W PIC X(2).\n  05 V REDEFINES M PIC X(6).\n",
+    "01 R.\n  05 M.\n    10 A PIC X(2).\n  05 V REDEFINES M PIC X(6).\n  05 W PIC X(2).\n",
   )
   match plain {
     Ok(l) => assert_eq(l.byte_length, 6)
@@ -107,7 +107,7 @@ test "D3 reverse lock: a view may span a later sibling (IBM, 2026-12-04)" {
   // 组级 OCCURS 下同一形态：元素尺寸取 max(目标跨度 4, 视图末端 6) = 6；
   // 最后一个元素的视图末端 6+6 = 12 是高水位。
   let occ = roe_compile(
-    "01 R.\n  05 G OCCURS 2.\n    10 M.\n      15 A PIC X(2).\n    10 W PIC X(2).\n    10 V REDEFINES M PIC X(6).\n",
+    "01 R.\n  05 G OCCURS 2.\n    10 M.\n      15 A PIC X(2).\n    10 V REDEFINES M PIC X(6).\n    10 W PIC X(2).\n",
   )
   match occ {
     Ok(l) => assert_eq(l.byte_length, 12)

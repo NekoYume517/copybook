@@ -83,10 +83,10 @@ test "review32: render_jsonl 载体比几何长时不再静默截断" {
 test "review32: 乱序 __tail_gap 在解析期被拒绝" {
   let layout = compile_layout(
     parse_copybook(
-      "01 R.\n  05 M PIC X(1) OCCURS 2 TIMES.\n  05 V REDEFINES M OCCURS 3 TIMES.\n    10 A PIC X(1).\n    10 B PIC 9(1).\n",
+      "01 R.\n  05 G.\n    10 M PIC X(1) OCCURS 2 TIMES.\n  05 V REDEFINES G OCCURS 3 TIMES.\n    10 A PIC X(1).\n    10 B PIC 9(1).\n",
     ),
   )
-  let line = "{\"R.M(1)\":\"A\",\"R.M(2)\":\"B\",\"R.V.A(1)\":\"A\",\"R.V.B(1)\":2,\"R.V.A(2)\":\"C\",\"R.V.B(2)\":null,\"R.V.A(3)\":\"E\",\"R.V.B(3)\":null,\"__tail_hex\":\"ffee\",\"__tail_gap\":[[5,6],[3,4]]}"
+  let line = "{\"R.G.M(1)\":\"A\",\"R.G.M(2)\":\"B\",\"R.V.A(1)\":\"A\",\"R.V.B(1)\":2,\"R.V.A(2)\":\"C\",\"R.V.B(2)\":null,\"R.V.A(3)\":\"E\",\"R.V.B(3)\":null,\"__tail_hex\":\"ffee\",\"__tail_gap\":[[5,6],[3,4]]}"
   match parse_jsonl_row(layout, line) {
     Ok(_) => fail("out-of-order __tail_gap must be rejected at parse time")
     Err(e) => assert_true(e.to_display().contains("ascending"))

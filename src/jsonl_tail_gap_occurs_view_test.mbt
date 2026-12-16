@@ -6,10 +6,11 @@
 // 最小复现（6 字节记录）：
 //
 //     01 REC.
-//        05 M PIC X(1) OCCURS 2 TIMES.
-//        05 V REDEFINES M OCCURS 3 TIMES.
-//            10 A PIC X(1).
-//            10 B PIC 9(1).
+//        05 G.
+//           10 M PIC X(1) OCCURS 2 TIMES.
+//        05 V REDEFINES G OCCURS 3 TIMES.
+//           10 A PIC X(1).
+//           10 B PIC 9(1).
 //
 //     $ copybook decode ... --format jsonl
 //     {"REC.M(1)":"A",...,"__tail_gap":[[3,4],[5,6]]}     <- 两个区间
@@ -32,6 +33,8 @@
 //     `M` 的元素**之间**留洞：`V(1)` 覆盖 0..2、`V(2)` 覆盖 2..4、`V(3)`
 //     覆盖 4..6，而主视图只覆盖 0..2。于是尾部区间 [2,6) 里 3 和 5 两个字节
 //     无人写入 —— **两个**区间，正是 decode 自己产出的形态。
+//     （目标 `G` 自身没有 OCCURS，带 OCCURS 的是它的子项 `M` 与视图 `V`，
+//     满足 IBM 对被重定义项 data-name-2 的约束。）
 //
 // 后果不是"少保真几个字节"，而是 `decode → JSONL → encode` 这条 README /
 // API.md 明文承诺的往返**在 parser 接受的合法 copybook 上直接不可用**
@@ -50,7 +53,7 @@
 fn tail_gap_occurs_view_layout() -> RecordLayout raise ParseError {
   compile_layout(
     parse_copybook(
-      "01 REC.\n  05 M PIC X(1) OCCURS 2 TIMES.\n  05 V REDEFINES M OCCURS 3 TIMES.\n    10 A PIC X(1).\n    10 B PIC 9(1).\n",
+      "01 REC.\n  05 G.\n    10 M PIC X(1) OCCURS 2 TIMES.\n  05 V REDEFINES G OCCURS 3 TIMES.\n    10 A PIC X(1).\n    10 B PIC 9(1).\n",
     ),
   )
 }
@@ -86,7 +89,7 @@ test "多区间带中洞的 __tail_gap 仍然必须被拒绝（B3 判据不退�
   // [3,4) 与 [5,6) 是真实空洞；[2,3) 是 V(2).A 写着的字节，不在空洞里。
   // 把它塞进几何就是"中洞"形态，必须继续报错 —— 放宽判据不能把这条放走。
   let layout = tail_gap_occurs_view_layout()
-  let line = "{\"REC.M(1)\":\"A\",\"REC.V.A(1)\":\"A\",\"REC.M(2)\":\"\",\"REC.V.B(1)\":null,\"REC.V.A(2)\":\"B\",\"REC.V.B(2)\":null,\"REC.V.A(3)\":\"C\",\"REC.V.B(3)\":null,\"__tail_hex\":\"404040\",\"__tail_gap\":[[2,3],[3,4],[5,6]]}"
+  let line = "{\"REC.G.M(1)\":\"A\",\"REC.V.A(1)\":\"A\",\"REC.G.M(2)\":\"\",\"REC.V.B(1)\":null,\"REC.V.A(2)\":\"B\",\"REC.V.B(2)\":null,\"REC.V.A(3)\":\"C\",\"REC.V.B(3)\":null,\"__tail_hex\":\"404040\",\"__tail_gap\":[[2,3],[3,4],[5,6]]}"
   let parsed = parse_jsonl_row(layout, line).unwrap()
   match encode_record(layout, parsed) {
     Ok(b) =>

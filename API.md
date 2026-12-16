@@ -144,10 +144,21 @@ pub fn parse_pic_clause(text : String, line : Int32, column : Int32) -> PicClaus
 > 「子项显式 Display」与「默认 Display」，所以手建时请把实际使用的 `USAGE` 直接写在
 > 各叶子的 `pic.usage` 上。回归：`src/review17_l1_sync_inherit_test.mbt`。
 
-> **第五轮评审：`JUSTIFIED LEFT` 在非字符项上也解析期拒绝**：数值项、编辑型、
-> `COMP-1` / `COMP-2` 与组项上写 `JUSTIFIED LEFT` 现在与 `JUSTIFIED RIGHT` 同族报错
-> （旧实现接受 LEFT 且静默忽略）；`X` / `A` / `N` 的 LEFT / RIGHT 仍接受。
-> 回归：`src/review17_p2_justified_left_test.mbt`。
+> **`JUSTIFIED LEFT` 不是 IBM 语法（0.1.42）**：IBM《JUSTIFIED clause》的格式只有
+> `JUSTIFIED [RIGHT]` / `JUST [RIGHT]`，LEFT 是省略子句时的默认对齐。因此
+> `JUSTIFIED LEFT` 在**任何**类别上都解析期拒绝（数值项、编辑型、`COMP-1` / `COMP-2`、
+> 组项、字符项 `X` / `A` / `N` 一律拒绝）；左对齐请省略子句，右对齐写 `JUSTIFIED RIGHT`。
+> 回归：`src/review35_data_description_syntax_test.mbt`、`src/review17_p2_justified_left_test.mbt`。
+
+> **REDEFINES 的四条 IBM 语法约束（0.1.42）**：`REDEFINES` 必须是名字后的第一个子句；
+> 重定义项必须紧邻被重定义存储（中间不得插入定义新存储的兄弟；多个连续视图与
+> `C REDEFINES B` 链式写法仍合法）；被重定义项自身不得含 `OCCURS`（可以有带 `OCCURS`
+> 的子项，此时重定义该组）；重定义项及其从属项不得含 `VALUE`。
+> 回归：`src/review35_data_description_syntax_test.mbt`。
+
+> **`EXTERNAL` / `GLOBAL` 只允许 level-01（0.1.42）**：两者不改变记录内字节布局，
+> 但 IBM 只允许写在 level-01 数据项上；level-02..49 上写、或同一项重复写，解析期拒绝。
+> 回归：`src/review35_data_description_syntax_test.mbt`。
 
 > **解析期拒绝的五类形态（0.1.17，第十四轮评审）**：这几条的旧行为都是
 > 「静默取一个值」，而坏掉的是**布局**或**字节**，`verify` 这种自洽判据照样绿，

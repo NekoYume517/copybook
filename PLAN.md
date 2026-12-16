@@ -2,7 +2,7 @@
 
 > 仓库：<https://github.com/NekoYume517/copybook>
 > 赛事：MoonBit Hackathon 2026
-> 状态：已交付（`moon check` 0 错误 · 1553 测试全绿 · 本地四门全绿 · wasm 构建通过）
+> 状态：已交付（`moon check` 0 错误 · 1559 测试全绿 · 本地四门全绿 · wasm 构建通过）
 
 ---
 
@@ -57,7 +57,7 @@ lexer → parser → layout → decode/encode → output
 
 ## 5. 质量保障
 
-- **1553 个测试**（当前）。2026-12-16 第三十四轮（评审 + 语义修正 + 遗留清理）：新增
+- **1559 个测试**（当前）。2026-12-17 第三十五轮（评审 + 数据描述语法约束）：新增 `src/review35_data_description_syntax_test.mbt` 6 条，修复 REDEFINES 子句位置/相邻性/被重定义项含 OCCURS/子树含 VALUE、JUSTIFIED LEFT 非 IBM 语法、EXTERNAL/GLOBAL 仅 level-01。2026-12-16 第三十四轮（评审 + 语义修正 + 遗留清理）：新增
   `src/review34_cobol_semantics_test.mbt` 6 条，并改写既有用例中约 50 处非法
   `PIC ... COMP-1/2` 写法。修复：COMP-1/2 基本项不得带 PIC（解析期拒绝，手建
   `PicClause` 也在布局层拒绝）；`SIGN` 子句在 COMP 族上不再「照收后忽略」（IBM 只允许

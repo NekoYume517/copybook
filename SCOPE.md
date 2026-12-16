@@ -78,11 +78,11 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | `REDEFINES` | ✅ | 必须**同父（同一层级）**（跨组/跨 `01` 报 `InvalidLayout`）；IBM Enterprise COBOL 允许两者的层号数字不同（0.1.22 撤回 0.1.21 的层号相等要求）；视图可短于或长于目标；编码按存储顺序写，后写覆盖先写。目标接受**限定名**（0.1.18：`REDEFINES R.LIM`；解析层按尾段写回 `FieldSpec.redefines`） |
 | 限定名（`R.G.A` 形式） | ✅ | `REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `66 C RENAMES R.G.A` 都接受点分名（0.1.18）。词法判据：只有**紧贴名字**的 `.`（同一行、列号连续）续接成限定名，语句终止句点仍然必须后跟空白或行尾 —— 旧实现把限定名里的 `.` 一律当终止符，报「期望数据描述项」并把列号指到名的中间 |
 | `VALUE` / `VALUES` | ✅ 解析并保留 | 字面量：引号串、数字（含**无符号小数** `0.00` / `1.5` / `12.50` —— COBOL 的语句终止符 `.` 后必须跟空白，紧跟数字的点是小数点；含 10..18 位整数，0.1.16 之前 >9 位被词法层误按「级别号安全上限」拒收）、带符号数、`SPACE(S)`/`ZERO(S)`/`HIGH-VALUE(S)`/`LOW-VALUE(S)`/`QUOTE(S)`/`NULL(S)`、`ALL`；不影响布局。**自由格式里行首的负数 `VALUE` 字面量合法**（0.1.17：`05 A PIC S9(3) VALUE` 换行 `-5.` → `exit 0`；`-` 后面跟空格或行尾仍是续行标记错误，报「续行符 '-' 只在固定格式的列 7 有效」） |
-| `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项、数值项、编辑型、`COMP-1`/`COMP-2` 上解析期报错（LEFT 与 RIGHT 同判据，第五轮评审补齐 LEFT；旧实现接受 LEFT 且静默忽略）。**重复出现解析期拒绝**（0.1.17：`JUSTIFIED RIGHT JUSTIFIED LEFT` 报「数据项 'B' 有重复的 JUSTIFIED 子句」；旧实现后者覆盖前者，右对齐字段静默变左对齐） |
+| `JUSTIFIED RIGHT` / `JUST` | ✅ | 仅基本字符项（`X`/`A`/`N`）；组项、数值项、编辑型、`COMP-1`/`COMP-2` 上解析期报错。**`JUSTIFIED LEFT` 不是 IBM 语法**（0.1.42：IBM《JUSTIFIED clause》格式只有 `JUSTIFIED [RIGHT]`，LEFT 是省略子句时的默认对齐），在任何类别上都解析期拒绝；左对齐请省略子句。**重复出现解析期拒绝**（0.1.17） |
 | `VALUE` / `VALUES` 写在组项上 | ❌ 解析期拒绝（0.1.18） | `05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项，不能用在组项 'G' 上」—— 组项不占存储，没有位置承载这个值，编解码路径也不会读它（与组项上的 `JUSTIFIED` / `BLANK WHEN ZERO` 同一判据） |
 | `BLANK WHEN ZERO` | ⚠️ 部分 | 仅 `DISPLAY` 数值项（zoned）生效（零 → 全 `0x40`）；`COMP` 族为 IBM no-op；numeric-edited 上接受但无效果（编辑型走纯文本往返，改写零形文本会破坏 L1）；**组项与字符项（`X`/`A`/`N`）上解析期拒绝**（0.1.16：字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受并静默不生效）。**残缺写法与重复写法解析期拒绝**（0.1.17：`BLANK.` / `BLANK WHEN.` 报「BLANK 子句不完整」，重复两次报「有重复的 BLANK WHEN ZERO 子句」；旧实现把残缺形态当成完整子句，零值落盘从 `F0 F0 F0` 变全空格） |
 | `SYNC` / `SYNCHRONIZED` | ✅ | IBM slack bytes：`COMP`/`COMP-5`/`COMP-1`/`COMP-2` 按半字/字/双字对齐；组级向下继承；含 SYNC 项的组带 `OCCURS` 时每元素末尾补 slack；`DISPLAY`/`COMP-3` 不参与 |
-| `EXTERNAL` / `GLOBAL` | ⚠️ 接受并忽略 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标） |
+| `EXTERNAL` / `GLOBAL` | ✅ 仅 level-01 | 两者不影响记录内字节布局；`REDEFINES` 的长度约束按非 EXTERNAL 处理（视图可长于目标）。**0.1.42**：level-02..49 上写、或同一项重复写，解析期拒绝（IBM《EXTERNAL clause》《GLOBAL clause》只允许 level-01） |
 | `FILLER` | ✅ | 按 PIC 占宽、不进数据面；其字节由 `__filler_hex` / `__tail_hex` 旁路携带，缺失时 `encode` 报 `InvalidBypass` 而非静默补 `0x40` |
 | 固定格式列 7 指示符（`*` 注释、`-` 续行、`/` 换页注释、`D` 调试行）、列 1-6 序号区、列 73-80 标识区 | ✅ | 固定格式静态判定见 `src/lexer.mbt`（某行 1-6 列全数字且第 7 列是合法指示符、代码区像数据项 / 列 7 为 `-`）。**序号区只识别 1-6 列数字或空白**（内容忽略；5 位或右对齐序号合法，0.1.16；含字母的序号区不在判定范围）；列 7 的 `/` 按注释、`D`/`d` 默认（NODEBUG）按注释整行忽略（0.1.22）。其余两类靠**失败兜底**：自由格式解析失败且形态吻合时按定长重读一次 —— `unnumbered_fixed_plausible`（无序号 + 有标识区 + 无续行）、`numbered_fixed_plausible`（1-6 列只含数字/空格 + 列 7 合法指示符）、`slash_comment_fixed_plausible`（列 7 为 `/`）。自由格式无续行符。成功路径不受影响：73 列起是字母的文件不会被翻转，>72 列的自由格式长行不会被截断。**分隔符 `,` / `;`（后跟空白或行尾）在字符串与 PIC 之外等价于空格**（0.1.22） |
 | `RENAMES ... THRU` | ✅ 解析并保留 | 同 `66`，不参与布局 |
@@ -212,7 +212,7 @@ IBM Enterprise COBOL ARITH(EXTEND)）。过程部语义（`PROCEDURE DIVISION`�
 | `INDEXED BY` / `ASCENDING KEY` / `DESCENDING KEY` | ✅ 解析接受（表处理元数据，不参与布局；运行期索引/排序属过程部） |
 | RDW/BDW、RECFM=V/VB | 不支持，需先剥离头部 |
 | ASCII 记录 / 非 cp037 码表 | 不支持：按 cp037 解释不报错但字符错误，应先转码 |
-| `EXTERNAL` / `GLOBAL` 语义 | 接受并忽略（不影响记录内布局） |
+| `EXTERNAL` / `GLOBAL` 语义 | 接受并保持布局透明（不影响记录内布局） |
 | `BLANK WHEN ZERO` on numeric-edited | 接受但无效果（见 3.2） |
 | `BLANK WHEN ZERO` on 组项 / 字符项（`X`/`A`/`N`） | 解析期报错（0.1.16）：组项没有「零」的语义，字符项的存储就是文本本身 —— 接受一个永不生效的声明等于谎报 |
 | `CR`/`DB` 重复或不在最右端（`9(5)CRCR`、`9(3)BD`） | 解析期报错（0.1.16）：IBM 规定各一次且必须在模式串最右端，旧实现把多写的 `CR` 算成 2 字节存储宽度 |

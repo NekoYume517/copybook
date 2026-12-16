@@ -858,32 +858,52 @@ pub fn pic_type_name(pic : PicClause) -> String {
 fn check_redefine_parentage(
   siblings : Array[FieldSpec],
 ) -> Unit raise ParseError {
-  let lower_count : Map[String, Int32] = Map([])
-  let raw_count : Map[String, Int32] = Map([])
-  for other in siblings {
-    let low = other.name.to_lower()
-    lower_count[low] = lower_count.get(low).unwrap_or(0) + 1
-    raw_count[other.name] = raw_count.get(other.name).unwrap_or(0) + 1
-  }
+  // 相邻性与同父性用同一次线性扫描完成（O(n)）：
+  //   - 每个非 REDEFINES 兄弟开启一个新的 storage block（block 递增）；
+  //   - REDEFINES 只能指向**当前 block** 中的名字；指向旧 block = 中间
+  //     夹了定义新字符位置的项，指向父外/不存在 = 不同父项；
+  //   - REDEFINES 自身也登记进当前 block，所以 C REDEFINES B 的链式写法
+  //     与多个视图连续重定义 A 都是合法的；
+  //   - 被重定义项自己的描述项不得包含 OCCURS（它可以有带 OCCURS 的子项）。
+  let block_of : Map[String, Int32] = Map([])
+  let spec_of : Map[String, FieldSpec] = Map([])
+  let mut block = 0
   for spec in siblings {
     match spec.redefines {
       Some(target_name) => {
         let want = target_name.to_lower()
-        let hits = lower_count.get(want).unwrap_or(0)
-        // 原实现用 `other.name != spec.name` 排掉「本项自己」（以及任何
-        // 原始名完全相同的兄弟），这里减掉同样的量。
-        let self_and_twins = if spec.name.to_lower() == want {
-          raw_count.get(spec.name).unwrap_or(0)
-        } else {
-          0
-        }
-        if hits - self_and_twins <= 0 {
-          raise InvalidLayout(
-            "'\{spec.name}' REDEFINES '\{target_name}', but '\{target_name}' is not a sibling under the same parent item (line \{spec.line}): COBOL requires the redefined item to be in the same group (same level, same parent); cross-01 and cross-group REDEFINES are invalid",
-          )
+        match block_of.get(want) {
+          Some(target_block) =>
+            if target_block != block {
+              raise InvalidLayout(
+                "'\{spec.name}' REDEFINES '\{target_name}', but the redefining entry must immediately follow the redefined storage without intervening entries that define new character positions (line \{spec.line}): COBOL requires contiguous REDEFINES views of the same storage area",
+              )
+            } else {
+              match spec_of.get(want) {
+                Some(target) =>
+                  if target.has_occurs {
+                    raise InvalidLayout(
+                      "'\{spec.name}' REDEFINES '\{target_name}', but '\{target_name}' itself contains an OCCURS clause (line \{target.line}): IBM requires the redefined item's data description entry to be free of OCCURS; a redefining item may have OCCURS. Wrap the table in a group and redefine the group instead",
+                    )
+                  }
+                None => ()
+              }
+              let low = spec.name.to_lower()
+              block_of[low] = block
+              spec_of[low] = spec
+            }
+          None =>
+            raise InvalidLayout(
+              "'\{spec.name}' REDEFINES '\{target_name}', but '\{target_name}' is not a sibling under the same parent item (line \{spec.line}): COBOL requires the redefined item to be in the same group (same level, same parent); cross-01 and cross-group REDEFINES are invalid",
+            )
         }
       }
-      None => ()
+      None => {
+        block = block + 1
+        let low = spec.name.to_lower()
+        block_of[low] = block
+        spec_of[low] = spec
+      }
     }
     check_redefine_parentage(spec.children)
   }

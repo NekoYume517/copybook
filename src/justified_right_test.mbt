@@ -39,9 +39,8 @@ test "CB-B5: 解析期记录 JUSTIFIED RIGHT（p02）" {
   assert_true(abbrev.find("R.A").unwrap().pic.justified_right)
   let bare = just_layout("01 R.\n    05 A PIC X(5) JUSTIFIED.\n")
   assert_true(bare.find("R.A").unwrap().pic.justified_right)
-  // LEFT（默认）不置标志
-  let left = just_layout("01 R.\n    05 A PIC X(5) JUSTIFIED LEFT.\n")
-  assert_false(left.find("R.A").unwrap().pic.justified_right)
+  // `JUSTIFIED LEFT` 不是 IBM 语法（格式只有 `JUSTIFIED [RIGHT]`），
+  // 解析期拒绝；left 对齐用省略子句表达。回归见 review34。
   let plain = just_layout("01 R.\n    05 A PIC X(5).\n")
   assert_false(plain.find("R.A").unwrap().pic.justified_right)
 }

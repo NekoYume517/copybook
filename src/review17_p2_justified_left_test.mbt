@@ -40,32 +40,31 @@ test "review17 P2: 组级 JUSTIFIED RIGHT / LEFT 都拒绝" {
 }
 
 ///|
-test "review17 P2: 字符类 JUSTIFIED LEFT 仍成功且左对齐，RIGHT 仍右对齐" {
-  let left = compile_layout(
-    parse_copybook("01 R.\n  05 A PIC X(5) JUSTIFIED LEFT.\n"),
-  )
-  assert_false(left.find("R.A").unwrap().pic.justified_right)
-  let row : Map[String, CellValue] = Map([])
-  row["R.A"] = Text("AB")
-  match encode_record(left, row) {
-    Ok(bs) => assert_eq(bs, b"\xC1\xC2\x40\x40\x40")
-    Err(e) => fail("encode must succeed: \{e.to_display()}")
+test "review17 P2 / 第三十四轮: 字符类 JUSTIFIED LEFT 也拒绝；RIGHT 与省略均正常" {
+  // IBM《JUSTIFIED clause》只有 `JUSTIFIED [RIGHT]`，LEFT 不是可写选项。
+  for
+    src in [
+      "01 R.\n  05 A PIC X(5) JUSTIFIED LEFT.\n", "01 R.\n  05 A PIC A(5) JUSTIFIED LEFT.\n",
+      "01 R.\n  05 A PIC N(5) JUSTIFIED LEFT.\n",
+    ] {
+    let msg = r17_p2_err(src)
+    assert_true(msg != "<无错误>" && msg.contains("JUSTIFIED"))
   }
   let right = compile_layout(
     parse_copybook("01 R.\n  05 A PIC X(5) JUSTIFIED RIGHT.\n"),
   )
   assert_true(right.find("R.A").unwrap().pic.justified_right)
+  let row : Map[String, CellValue] = Map([])
+  row["R.A"] = Text("AB")
   match encode_record(right, row) {
     Ok(bs) => assert_eq(bs, b"\x40\x40\x40\xC1\xC2")
     Err(e) => fail("encode must succeed: \{e.to_display()}")
   }
-  // A / N 的 LEFT 与 RIGHT 都接受
-  for
-    src in [
-      "01 R.\n  05 A PIC A(5) JUSTIFIED LEFT.\n", "01 R.\n  05 A PIC A(5) JUSTIFIED RIGHT.\n",
-      "01 R.\n  05 A PIC N(5) JUSTIFIED LEFT.\n", "01 R.\n  05 A PIC N(5) JUSTIFIED RIGHT.\n",
-    ] {
-    let msg = r17_p2_err(src)
-    assert_eq(msg, "<无错误>")
+  // 省略 JUSTIFIED 就是左对齐。
+  let default_left = compile_layout(parse_copybook("01 R.\n  05 A PIC X(5).\n"))
+  assert_false(default_left.find("R.A").unwrap().pic.justified_right)
+  match encode_record(default_left, row) {
+    Ok(bs) => assert_eq(bs, b"\xC1\xC2\x40\x40\x40")
+    Err(e) => fail("encode must succeed: \{e.to_display()}")
   }
 }

@@ -37,12 +37,12 @@
 | `OCCURS min TO max [DEPENDING ON]` | ✅ | 静态上界/运行期按对象值重编译；目标存在性、唯一性、不可变址、整数类型、表区间相交等校验 |
 | `OCCURS ... INDEXED BY` | ✅ | **0.1.35 起解析接受**；`INDEXED BY index-name...`；要求依附 OCCURS、至少一个索引名、重复子句报错；索引元数据不改变字节布局 |
 | `OCCURS ... ASCENDING KEY` / `DESCENDING KEY` | ✅ | **0.1.35 起解析接受**；`KEY [IS] data-name...`；要求依附 OCCURS、至少一个键名、重复子句报错；键元数据不改变字节布局 |
-| `REDEFINES` | ✅ | 同父限定、IBM 允许不同层号、视图可长短于目标、隐式重定义与字节覆盖规则 |
+| `REDEFINES` | ✅ | 同父同层、IBM 允许不同层号、视图可长短于目标、隐式重定义与字节覆盖规则；**0.1.42**：必须是名字后第一个子句、紧邻被重定义存储、被重定义项自身不得含 OCCURS、重定义项及其从属项不得含 VALUE |
 | `SIGN [IS] {LEADING|TRAILING} [SEPARATE [CHARACTER]]` | ✅ | 仅 PIC 含 `S` 的 DISPLAY/NATIONAL 数值基本项（或至少含一个的组项）；组级继承只作用于 DISPLAY 数值叶子；COMP/COMP-3/COMP-5/COMP-1/2 上写 SIGN 解析期拒绝（0.1.41） |
-| `JUSTIFIED / JUSTIFIED LEFT/RIGHT` | ✅ | 字符类右/左对齐语义与空白规则 |
+| `JUSTIFIED / JUST [RIGHT]` | ✅ | 仅基本字符项（X/A/N）右对齐；**`JUSTIFIED LEFT` 不是 IBM 语法，解析期拒绝**（0.1.42） |
 | `BLANK WHEN ZERO` | ✅ | DISPLAY 数值零→全 `0x40`，其他类别按 IBM no-op/边界处理 |
 | `SYNC / SYNCHRONIZED [LEFT|RIGHT]` | ✅ | 半字/全字/双字对齐、组级继承、OCCURS 尾部 slack |
-| `EXTERNAL` / `GLOBAL` | ✅ | 接受并保持布局透明（与 IBM 非 EXTERNAL 记录语义一致） |
+| `EXTERNAL` / `GLOBAL` | ✅ | 仅 level-01（0.1.42 起其他层级解析期拒绝），布局透明 |
 | `FILLER` | ✅ | 占宽不进数据面，空洞由 `__filler_hex` / `__tail_hex` 旁路保真 |
 | 限定名（`R.G.A`） | ✅ | REDEFINES / DEPENDING ON / RENAMES / 其他数据引用消歧 |
 | 固定格式列 7 指示符、序号区、73-80、自由格式 | ✅ | 定长/自由格式识别、续行、注释、调试行、分隔符 |
@@ -74,7 +74,7 @@
 
 ## 3. 标准兼容性验证
 
-- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1553）。
+- **总数**：`moon test`（wasm/wasm-gc/js 三目标）全绿；当前测试数由 `PLAN.md`/`docs/DEMO.md` 锁定（1559）。
 - **数值入口**：HFP/IEEE 精确一次舍入，COMP-3/DISPLAY 31 位宽十进制，随机往返对照。
 - **布局**：`layout` 子命令与编译布局对 OCCURS/REDEFINES/SYNC/ODO/77/66/88 的判定；所有合法
   布局 `decode → JSONL → encode` 逐字节恒等（`verify`）。

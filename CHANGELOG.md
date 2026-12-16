@@ -6,6 +6,35 @@
 `0.1.0`～`0.1.8` 的逐轮修复记录不随包发布（历史留在五仓合并的上级工作区，不进
 `copybook` 这个单独仓）。本文件从 `0.1.9` 起逐版追加。
 
+## [0.1.42] — 2026-12-17（数据描述子句的 IBM 语法约束）
+
+评审者视角第二轮：解析 / 布局层仍把若干 IBM 语法约束当「布局透明」照收。本轮按
+IBM《REDEFINES clause》《JUSTIFIED clause》《EXTERNAL clause》《GLOBAL clause》
+补齐，测试 1553 → 1559（新增 `src/review35_data_description_syntax_test.mbt` 6 条）。
+
+### Fixed
+
+- **REDEFINES 子句位置**（parser）：`05 B PIC X(2) REDEFINES A.` 此前照收；IBM 要求
+  REDEFINES 是名字后的第一个子句，现在解析期拒绝。
+- **REDEFINES 相邻性**（layout）：重定义项必须紧邻被重定义存储，中间插入定义新存储的
+  兄弟此前照收。改为线性 block 扫描（O(n)），多个连续视图与 `C REDEFINES B` 链式写法
+  仍合法。
+- **被重定义项自身含 OCCURS**（layout）：`05 M OCCURS 2 ... 05 V REDEFINES M` 此前照收；
+  IBM 禁止被重定义项的数据描述项含 OCCURS（它可以有带 OCCURS 的子项），现在布局期拒绝。
+- **REDEFINES 子树含 VALUE**（parser）：重定义项及其从属项不得含 VALUE，此前照收。
+- **JUSTIFIED LEFT**（parser）：IBM《JUSTIFIED clause》格式只有 `JUSTIFIED [RIGHT]`，
+  LEFT 是省略子句时的默认对齐。此前字符类上接受并当作“显式默认”，现在任何类别都解析期拒绝。
+- **EXTERNAL / GLOBAL**（parser）：IBM 只允许 level-01；此前所有层级静默吞掉，现在
+  level-02..49 上写、或同一项重复写都解析期拒绝。
+
+### Changed
+
+- 既有测试中 9 处「视图跨过中间兄弟」的夹具改为「视图紧邻目标、被覆盖的兄弟放在视图
+  之后」，语义（视图长于目标、覆盖后续字节）保持不变；`JUSTIFIED LEFT` 相关旧契约改为
+  验证解析期拒绝。
+- 文档同步：`README.md` / `SCOPE.md` / `STANDARD.md` / `API.md` / `docs/implementation.md` /
+  `PLAN.md` / `SUBMISSION-NOTES.md` / `docs/DEMO.md` 版本 `0.1.42`、测试数 `1559`。
+
 ## [0.1.41] — 2026-12-16（COBOL 数据描述语义修正 + 遗留清理）
 
 评审者视角审查 parser / layout / 文档契约，修复 5 类会把声明语义静默改写的缺陷，

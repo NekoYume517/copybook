@@ -26,7 +26,7 @@ test "redefines path: a view may extend past its target onto a later sibling (D3
   // 路径解析仍是「同父同层」。
   let layout = compile_layout(
     parse_copybook(
-      "01 R.\n  05 A PIC X(2).\n  05 G.\n    10 Y PIC X(2).\n  05 Y REDEFINES A PIC X(6).\n",
+      "01 R.\n  05 A PIC X(2).\n  05 Y REDEFINES A PIC X(6).\n  05 G.\n    10 Y PIC X(2).\n",
     ),
   )
   inspect(layout.find("R.Y").unwrap().offset, content="0")
@@ -60,7 +60,7 @@ test "redefines path: two unrelated groups with the same leaf name stay separate
 test "redefines path: target is the sibling, not a nested same-named item" {
   // `B` 里也有一个 `A`。COBOL 的 REDEFINES 目标是**同一父项下的兄弟**，
   // 所以 C 必须落在 R.G.A（offset 0），不是 R.G.B.A（offset 2）。
-  let src = "01 R.\n  05 G.\n    10 A PIC X(2).\n    10 B.\n      15 A PIC X(2).\n    10 C REDEFINES A PIC X(2).\n"
+  let src = "01 R.\n  05 G.\n    10 A PIC X(2).\n    10 C REDEFINES A PIC X(2).\n    10 B.\n      15 A PIC X(2).\n"
   let layout = compile_layout(parse_copybook(src))
   assert_eq(layout.find("R.G.A").unwrap().offset, 0)
   assert_eq(layout.find("R.G.B.A").unwrap().offset, 2)
@@ -72,7 +72,7 @@ test "redefines path: target is the sibling, not a nested same-named item" {
 test "redefines path: top-level target is not a later same-named child" {
   // 顶层 A 在 offset 0；G.A 在 offset 2。B 的裸名查询若命中后者的偏移，
   // 这个完全合法的 copybook 会被布局层自己判成"视图重叠"而拒绝。
-  let src = "01 R.\n  05 A PIC X(2).\n  05 G.\n    10 A PIC X(2).\n  05 B REDEFINES A PIC X(2).\n"
+  let src = "01 R.\n  05 A PIC X(2).\n  05 B REDEFINES A PIC X(2).\n  05 G.\n    10 A PIC X(2).\n"
   let layout = compile_layout(parse_copybook(src))
   assert_eq(layout.find("R.A").unwrap().offset, 0)
   assert_eq(layout.find("R.B").unwrap().offset, 0)

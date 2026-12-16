@@ -270,9 +270,10 @@ copybook 数据描述与字节布局，不伪装成已实现。
 | 限定名（`REDEFINES R.G.A` / `DEPENDING ON R.G.CNT` / `RENAMES`） | ✅ 接受点分名（0.1.18）；旧实现报「期望数据描述项」并把列号指到名的中间 |
 | `OCCURS DEPENDING ON` | ✅ 静态报告按上界；`decode` / `encode` / `render_jsonl` 按运行时对象值重新编译，实际元素数与后续字段偏移按当前 count；越出声明范围显式报错。**count=0 时该表不占存储、也不产出任何键**（声明上界是 1 也一样）；`--record-length` 显式给出时按它切分，只有不给时才用首条记录的实际长度。**重编译保留 `--float-mode`（2026-12-14）**：含 ODO 的 copybook 上 `ieee` 不再被悄悄换回 HFP。**目标必须唯一解析且不可变址（0.1.18）；第十八轮补齐：目标必须是不带 OCCURS 的无小数数值基本项**（表项自身、表项内部、`PIC X`、编辑型、带小数位或 COMP-1/2 都在解析期拒绝）：目标上溯路径里有 `OCCURS n>1` 的祖先、或目标在声明序上位于同一条 `01` 内「含 ODO 的项」之后，都解析期拒绝；同名对象无法唯一解析时报歧义并要求写限定名。**第十九轮补齐：对象的存储区间不得与表区间相交**（跨 `01` 的隐式重定义也按绝对偏移判，否则 encode 写 n 个元素、decode 读回 m 个） |
 | 多个 `01` 层级 | **IBM 隐式重定义**：所有 01 从同一存储起点开始，记录长度取各 01 的最大值（见下方说明）；**level-77 是独立顶层项**，同样从 0 开始，但**不属于记录**：有 01 时记录长度只由 01 决定，77 不进 decode/encode 的数据面（`layout` 报告用一行 `NOTE:` 列出它们，`RecordLayout::find` 仍可查）；只有「全 77 的 copybook」才把 77 当作记录本身，**多个 77 按声明顺序连续分配**（互不覆盖，0.1.41） |
+| `EXTERNAL` / `GLOBAL` | ✅ 仅 **level-01** 数据项（0.1.42 起 level-02..49 上写解析期拒绝，重复出现也拒绝）；两者不改变记录内字节布局，`REDEFINES` 长度约束按非 EXTERNAL 处理 |
 | 组级 `USAGE` | ✅ 子项继承；`COMP-1` / `COMP-2` 也可作为组级继承源。无 PIC 的叶子继承 `COMP` / `COMP-3` 时解析期报错（宽度由 PIC 决定，不能靠继承猜），不再静默变成零宽度空组（0.1.41） |
 | 组级 `SIGN`（`LEADING` / `SEPARATE`） | ✅ 子项继承（只作用于带符号数值项；叶子上显式写的 SIGN 优先） |
-| `JUSTIFIED RIGHT` / `JUSTIFIED LEFT` / `JUST RIGHT` | ✅ 仅基本字符项（`X` / `A` / `N`）：`X` / `A` 左补 `0x40`、`N` 左补 `00 20` 表示右对齐，`JUSTIFIED LEFT` 接受且按左对齐；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致。**全空白例外**：整个字段都是 `0x40` / `00 20` 时 decode 归一为 `""`（decode 有意为之）。数值项、编辑型、`COMP-1` / `COMP-2`、组项上写 `JUSTIFIED`（LEFT 或 RIGHT）解析期拒绝（第五轮评审补上 LEFT） |
+| `JUSTIFIED RIGHT` / `JUST RIGHT` | ✅ 仅基本字符项（`X` / `A` / `N`）：`X` / `A` 左补 `0x40`、`N` 左补 `00 20` 表示右对齐；**右对齐字段的尾随空格是数据**（补齐在左侧），decode 不 trim，故 `decode → encode` 仍逐字节一致。**全空白例外**：整个字段都是 `0x40` / `00 20` 时 decode 归一为 `""`（decode 有意为之）。**`JUSTIFIED LEFT` 不是 IBM 语法**（格式只有 `JUSTIFIED [RIGHT]`，0.1.42 起解析期拒绝；左对齐就是省略子句）。数值项、编辑型、`COMP-1` / `COMP-2`、组项上写 `JUSTIFIED` 解析期拒绝 |
 | 重复子句（`PIC` / `USAGE` / `SIGN` / `OCCURS` / `REDEFINES` / `VALUE`，以及 0.1.17 补齐的 `JUSTIFIED` / `BLANK WHEN ZERO`） | ❌ 解析期拒绝：同一个数据项上每种子句只允许出现一次。旧实现后者静默覆盖前者：`05 B PIC X(5) JUSTIFIED RIGHT JUSTIFIED LEFT.` 下 `"AB"` 落成左对齐 `C1 C2 40 40 40`（单个 `JUSTIFIED RIGHT` 是 `40 40 40 C1 C2`），exit 0、零提示 |
 | 残缺的 `BLANK` / `BLANK WHEN` | ❌ 解析期拒绝（0.1.17）：`BLANK` 少写 `WHEN ZERO` 不能被当成完整子句 —— 否则零值落盘从 `F0 F0 F0` 静默变成全空格 `40 40 40` |
 | 数值 `USAGE` 配 numeric-edited `PIC`（`PIC Z(3) COMP-3`） | ❌ 解析期拒绝（0.1.17）：编辑型的宽度是「模式串占多少位」，没有数字位可编码成二进制/打包格式。旧实现静默忽略 `USAGE`，而报告的 TYPE 列照印 `COMP-3` |
@@ -378,10 +379,11 @@ IBM「Symbols used in the PICTURE clause」计算 —— `V` / `P` / `S` 不占
 BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、声明不生效。
 组级 `USAGE` / `SIGN` 是合法继承，行为不变。`VALUE` / `VALUES` 同理只允许
 出现在基本项上（0.1.18：`05 G VALUE 'ABC'.` 报「VALUE 只能用于基本项」——
-组项不占存储，没有位置承载这个值，编解码路径也都不会读它）。**第五轮评审补齐
-`JUSTIFIED LEFT`**：数值项、编辑型、`COMP-1` / `COMP-2` 与组项上写 `JUSTIFIED LEFT`
-现在与 `JUSTIFIED RIGHT` 同族解析期拒绝（旧实现接受且静默忽略）；`X` / `A` / `N`
-的 LEFT / RIGHT 都接受。
+组项不占存储，没有位置承载这个值，编解码路径也都不会读它）。**`JUSTIFIED LEFT`
+不是 IBM 语法**（0.1.42）：IBM《JUSTIFIED clause》的格式只有 `JUSTIFIED [RIGHT]`，
+LEFT 是省略子句时的默认对齐，所以 `JUSTIFIED LEFT` 在**任何**类别上都解析期拒绝
+（数值项、编辑型、`COMP-1` / `COMP-2`、组项、字符项 `X` / `A` / `N` 一律拒绝）；
+要左对齐就省略子句，要右对齐写 `JUSTIFIED RIGHT`。
 **字符项（`X`/`A`/`N`）上写 `BLANK WHEN ZERO` 同样解析期报错**（0.1.16）：
 字符项的存储就是文本本身，没有「零 → 全空格」的数值语义，旧实现接受之后
 一个字节都不改 —— 正是上面那句「接受了一个永远不会生效的声明」。
@@ -417,7 +419,7 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 
 ### 已声明的简化
 
-**`REDEFINES` 的形态限制**（CB-B10 + D3，2026-11-10 / 2026-12-04）：
+**`REDEFINES` 的形态限制**（CB-B10 + D3 + 0.1.42，2026-11-10 / 2026-12-04 / 2026-12-17）：
 重定义项必须与被重定义项**同层同父**（跨 `01`、跨组一律拒绝），违反时在
 布局阶段报 `InvalidLayout`。视图**短于**目标（部分重定义）与**长于**目标
 都合法：IBM 对非 EXTERNAL 的被重定义项没有长度上限，超出部分可以与后续
@@ -425,8 +427,12 @@ BLANK WHEN ZERO 用于基本数值/编辑数值项）；旧实现静默丢弃、
 后写覆盖先写——所以同时编辑重叠字段时，后者胜出。视图单独覆盖、没有字段
 解释的尾部空洞仍由 `__tail_hex` / `__filler_hex` 携带（区间为 `__tail_gap`
 / `__filler_gap`，见 [FIDELITY.md](FIDELITY.md) 第 3 节）。
-不做「必须紧邻前项」的校验：重定义链（`D REDEFINES A REDEFINES B`）合法且
-复杂，收益小于风险。
+
+按 IBM《REDEFINES clause》另有四条语法约束（0.1.42 起解析/布局期拒绝）：
+`REDEFINES` 必须是名字后的**第一个子句**；重定义项必须**紧邻**被重定义存储
+（中间不得插入定义新存储的兄弟，多个连续视图与 `C REDEFINES B` 链式写法仍合法）；
+**被重定义项自身不得含 `OCCURS`**（它可以有带 `OCCURS` 的子项，此时重定义该组）；
+重定义项及其从属项**不得含 `VALUE`**。
 
 **旁路键不能「丢一半」（CB-20-3）**：那几段空洞的字节由 `__tail_hex` /
 `__filler_hex` 携带。如果一行里空洞还在、三把载体（含单条入口的

@@ -388,7 +388,7 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 | COMP-2 有限字面量上溢 | `{"R.A":1e309}` 报 `value overflows COMP-2 (… IEEE binary64): the literal is finite but exceeds the exponent range`；string 同 | `cannot parse '1e309' as a float` |
 | 编辑型输入 | 只接受文本单元格；数值单元格报 `TextNotEncodable`（`field 'R.A' is numeric-edited and accepts only a text cell…`）；`{"R.A":" 123"}` → `40 F1 F2 F3` | `123` 当普通字符串左对齐写成 `F1 F2 F3 40` |
 | BWZ 负零 | `{"R.A":-0}`（`PIC S9(3) BLANK WHEN ZERO`）→ `40 40 40`；decode 的非空格零形态（`F0 F0 D0` / `F0 F0 F0 60`）仍原样写回 | 带符号字段的 `-0` 写 `F0 F0 D0` |
-| JUSTIFIED LEFT | 数值 / 编辑型 / COMP-1/2 / 组项上解析期拒绝；X/A/N 的 LEFT/RIGHT 接受 | LEFT 被接受且静默忽略 |
+| JUSTIFIED LEFT | 任何类别都解析期拒绝（IBM 只有 `JUSTIFIED [RIGHT]`）；左对齐省略子句，RIGHT 右对齐 | LEFT 被接受并当作“显式默认” |
 | 手建 FieldSpec 组级 SYNC | `compile_layout` 从顶向下下传（parse 产物幂等）；`group_usage` 仍不被 `compile_layout` 读 | 手建树组级 `is_synced` 被吞，长度/偏移与 parse 树不同 |
 | 过期索引 `find` | 查表全 miss 后 `find_linear` 兜底 | 中间字段改名后返回假 `None` |
 | render 越界字段 | `render_jsonl` 无键、`render_table` 无列；五条 codec 入口仍 `FieldOutOfBounds` | render 照常输出越界字段 |
@@ -612,3 +612,16 @@ JSONL、静态布局与运行期布局、`decode_record` 与 `decode_records`。
 同时删除内部遗留脚本 `scripts/commit-with-date.ps1`；测试中的约 50 处
 `PIC ... COMP-1/2` 非法写法改为裸 `COMP-1/2`。回归：`src/review34_cobol_semantics_test.mbt`
 （6 条），总计 1553。
+
+## 33. 第三十五轮（2026-12-17）：数据描述子句的 IBM 语法约束
+
+| 项 | 现在 | 旧行为 |
+|---|---|---|
+| REDEFINES 子句位置 | 必须是名字后的第一个子句（`p.pos == clause_start`） | `05 B PIC X(2) REDEFINES A.` 照收 |
+| REDEFINES 相邻性 | 重定义项必须紧邻被重定义存储；线性 block 扫描，多个连续视图与链式 `C REDEFINES B` 仍合法 | 只查同名兄弟，中间插入新存储的项也照收 |
+| 被重定义项含 OCCURS | 布局期拒绝（可重定义带 OCCURS 子项的组） | `05 M OCCURS 2 ... 05 V REDEFINES M` 照收 |
+| REDEFINES 子树含 VALUE | 解析期拒绝 | 照收，VALUE 对视图无意义 |
+| JUSTIFIED LEFT | 任何类别解析期拒绝（IBM 只有 `JUSTIFIED [RIGHT]`） | 字符类上接受并当作“显式默认” |
+| EXTERNAL / GLOBAL | 仅 level-01；重复写拒绝 | 所有层级静默吞掉 |
+
+回归：`src/review35_data_description_syntax_test.mbt`（6 条），总计 1559。

@@ -69,11 +69,16 @@ test "重复 USAGE 子句（含裸 COMP 族混写）报错" {
 }
 
 ///|
-test "重复 REDEFINES / VALUE 子句报错" {
+test "重复 REDEFINES 与非首位 REDEFINES 均报错；VALUE 重复报错" {
   let a = dupc_err(
     "01 R.\n  05 A PIC X(2).\n  05 B REDEFINES A PIC X(2) REDEFINES A.\n",
   )
-  assert_true(a.contains("重复的 REDEFINES 子句"))
+  // 第二个 REDEFINES 既重复、又不在名字后的首位；解析器在更早的位置按
+  // 「REDEFINES 必须是第一个子句」拒绝，信息仍须点出 REDEFINES。
+  assert_true(a.contains("REDEFINES"))
+  assert_true(
+    a.contains("第一个子句") || a.contains("重复的 REDEFINES"),
+  )
   let b = dupc_err("01 R.\n  05 A PIC X(2) VALUE \"AB\" VALUE \"CD\".\n")
   assert_true(b.contains("重复的 VALUE 子句"))
 }

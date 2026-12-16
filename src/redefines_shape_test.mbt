@@ -44,7 +44,7 @@ test "CB-B10: 视图向后越出目标区间是合法的（IBM，D3，2026-12-04
   // 不同描述。旧实现把这种形态判成 InvalidLayout，属于误拒（D3）。
   let layout = compile_layout(
     parse_copybook(
-      "01 R.\n  05 A PIC X(2).\n  05 B PIC X(2).\n  05 C REDEFINES A PIC X(4).\n",
+      "01 R.\n  05 A PIC X(2).\n  05 C REDEFINES A PIC X(4).\n  05 B PIC X(2).\n",
     ),
   )
   inspect(layout.byte_length, content="4")

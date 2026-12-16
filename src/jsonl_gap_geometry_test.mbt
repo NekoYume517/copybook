@@ -48,7 +48,7 @@ fn gg_short_layout() -> RecordLayout raise ParseError {
 fn gg_filler_layout() -> RecordLayout raise ParseError {
   compile_layout(
     parse_copybook(
-      "01 R.\n  05 M PIC X(2).\n  05 FILLER PIC X(2).\n  05 B PIC X(2).\n  05 V REDEFINES M PIC X(3).\n",
+      "01 R.\n  05 M PIC X(2).\n  05 V REDEFINES M PIC X(3).\n  05 FILLER PIC X(2).\n  05 B PIC X(2).\n",
     ),
   )
 }

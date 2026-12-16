@@ -566,6 +566,18 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
     }
 
     let entry = parse_entry_clauses(p, name)
+    // IBM《EXTERNAL clause》《GLOBAL clause》：两者都只能写在 level-01 的
+    // 数据描述项上。旧实现把关键字在所有层级直接吃掉（不存储、不报错），
+    // 05/07/10 项上的 EXTERNAL/GLOBAL 因此被静默接受。它们不改变记录布局，
+    // 但仍是语法约束，不能靠「布局透明」掩盖层级错误。
+    if (entry.is_external || entry.is_global) && lvl != 1 {
+      let clause_name = if entry.is_external { "EXTERNAL" } else { "GLOBAL" }
+      raise SyntaxError(
+        start.line,
+        start.column,
+        "数据项 '\{name}' 的 \{clause_name} 子句只能用于 level-01 数据项（IBM《EXTERNAL clause》《GLOBAL clause》），level-\{lvl} 上不允许",
+      )
+    }
     // **OCCURS 不允许出现在 01 / 77 层**（2026-11-15 审计）：IBM Enterprise
     // COBOL 明确规定 OCCURS 不能用于 level-01（IGYDS1063-E「An "OCCURS"
     // clause was found in the definition of a level-1 item」），level-77
@@ -635,6 +647,7 @@ fn parse_program(p : ParserState) -> Array[FieldSpec] raise ParseError {
   // 优先级：自身显式声明 > 上层继承；无法区分「显式 USAGE DISPLAY」与
   // 「默认 DISPLAY」时按 IBM 编译器的行为，组声明优先。
   let (roots, _) = build_children(flat, 0, 0, None, None, false)
+  check_redefine_no_value(roots)
   roots
 }
 
@@ -1320,6 +1333,42 @@ fn usage_same(a : Usage, b : Usage) -> Bool {
 }
 
 ///|
+/// 在数据项及其后代里找第一个带 VALUE 字面量的项（用于 REDEFINES 子树检查）。
+fn find_value_spec(spec : FieldSpec) -> FieldSpec? {
+  if spec.value_literal is Some(_) {
+    return Some(spec)
+  }
+  for child in spec.children {
+    match find_value_spec(child) {
+      Some(v) => return Some(v)
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// IBM《REDEFINES clause》：重定义项（data-name-1）及其所有从属项都不得包含
+/// VALUE 子句。VALUE 在 REDEFINES 视图上不会影响存储/默认值语义，却会被
+/// 解析器照收；这属于 accepted-invalid，应当在解析期拒绝。
+fn check_redefine_no_value(specs : Array[FieldSpec]) -> Unit raise ParseError {
+  for spec in specs {
+    if spec.redefines is Some(_) {
+      match find_value_spec(spec) {
+        Some(v) =>
+          raise SyntaxError(
+            v.line,
+            1,
+            "REDEFINES 项 '\{spec.name}' 及其从属项不得包含 VALUE 子句，但 '\{v.name}' 写了 VALUE（IBM《REDEFINES clause》）；请删掉该 VALUE",
+          )
+        None => ()
+      }
+    }
+    check_redefine_no_value(spec.children)
+  }
+}
+
+///|
 /// 组级 SIGN 的语法前提：组内至少有一个带 `S` 的 DISPLAY 数值基本项
 /// （IBM《SIGN clause》）。否则 SIGN 是一个没有任何作用对象的声明，
 /// 旧实现照收并静默忽略。
@@ -1649,6 +1698,8 @@ priv struct EntryClauses {
   sign_declared : Bool
   explicit_usage : Usage?
   is_synced : Bool
+  is_external : Bool
+  is_global : Bool
   /// 是否写出了 OCCURS 子句（2026-11-15 审计）：默认值 occurs=1 与
   /// 「显式 OCCURS 1 TIMES」在数值上不可区分，而 01/77 层的 OCCURS
   /// 校验约束的是**子句本身**（IBM IGYDS1063-E），不是次数，所以需要
@@ -1766,6 +1817,13 @@ fn parse_entry_clauses(
   let mut is_blank_when_zero = false
   let mut blank_line = 0
   let mut blank_col = 0
+  // EXTERNAL / GLOBAL 只影响程序间存储属性，不改变记录布局；但它们是合法
+  // 的 level-01 子句，不能在任何层级都静默吞掉（IBM 只允许 level 01）。
+  let mut is_external = false
+  let mut is_global = false
+  // 解析器当前 token 下标（名字之后）。IBM：REDEFINES 必须是数据项名后的
+  // **第一个子句**；用位置比较判定，避免每个分支都维护一个 seen 标志。
+  let clause_start = p.pos
 
   while !p.at_eof() && !p.at_dot() {
     let tok = p.peek()
@@ -1954,6 +2012,13 @@ fn parse_entry_clauses(
 
     // ---- REDEFINES ----
     if p.at_keyword("REDEFINES") {
+      if p.pos != clause_start {
+        raise SyntaxError(
+          tok.line,
+          tok.column,
+          "数据项 '\{name}' 的 REDEFINES 必须是名字后的第一个子句（IBM《REDEFINES clause》）：请把它写在 PIC / USAGE / VALUE / OCCURS 等任何其他子句之前，例如 `05 B REDEFINES A PIC X(2).`",
+        )
+      }
       match redefines {
         Some(_) =>
           reject_duplicate_clause(
@@ -2210,22 +2275,27 @@ fn parse_entry_clauses(
       }
       justified_declared = true
       let _ = p.advance()
-      // `JUSTIFIED` 单独出现时 COBOL 的隐含值是 RIGHT；`JUSTIFIED LEFT`
-      // 是显式的默认行为。RIGHT / LEFT 在词法层是普通标识符。
-      let mut right = true
+      // IBM《JUSTIFIED clause》的语法是 `JUSTIFIED [RIGHT]`（缩写字 JUST），
+      // 没有 LEFT；left 对齐就是省略该子句的默认行为。旧实现接受
+      // `JUSTIFIED LEFT` 并把它当作“显式默认”，属于 accepted-invalid ——
+      // 目标标准是 IBM Enterprise COBOL，不能把方言扩展当标准语法。
       match p.ident_here() {
         Some(w) =>
           if w == "RIGHT" {
             let _ = p.advance()
           } else if w == "LEFT" {
-            let _ = p.advance()
-            right = false
+            let left_tok = p.peek()
+            raise SyntaxError(
+              left_tok.line,
+              left_tok.column,
+              "JUSTIFIED LEFT 不是 IBM 语法：IBM《JUSTIFIED clause》的格式是 `JUSTIFIED [RIGHT]` / `JUST [RIGHT]`，LEFT 是默认对齐行为，省略 JUSTIFIED 即可。请删掉 LEFT（要右对齐则写 `JUSTIFIED RIGHT`）",
+            )
           }
         None => ()
       }
       // 记录标志（CB-B5）：旧实现整段吃掉、编码恒左对齐，IBM 的右对齐
       // 语义因此完全失效（详见 PicClause.justified_right）。
-      is_justified_right = right
+      is_justified_right = true
       justified_line = tok.line
       justified_col = tok.column
       continue
@@ -2245,7 +2315,27 @@ fn parse_entry_clauses(
       continue
     }
     if p.at_keyword("EXTERNAL") || p.at_keyword("GLOBAL") {
-      let _ = p.advance()
+      let is_ext = p.at_keyword("EXTERNAL")
+      let kw_tok = p.advance()
+      if is_ext {
+        if is_external {
+          raise SyntaxError(
+            kw_tok.line,
+            kw_tok.column,
+            "数据项 '\{name}' 有重复的 EXTERNAL 子句：每个数据描述项至多写一次",
+          )
+        }
+        is_external = true
+      } else {
+        if is_global {
+          raise SyntaxError(
+            kw_tok.line,
+            kw_tok.column,
+            "数据项 '\{name}' 有重复的 GLOBAL 子句：每个数据描述项至多写一次",
+          )
+        }
+        is_global = true
+      }
       continue
     }
     if p.at_keyword("BLANK") {
@@ -2600,6 +2690,8 @@ fn parse_entry_clauses(
     blank_when_zero: is_blank_when_zero,
     group_usage,
     group_sign,
+    is_external,
+    is_global,
     sign_declared,
     explicit_usage,
     is_synced,

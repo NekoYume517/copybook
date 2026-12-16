@@ -151,9 +151,11 @@ test "CB-B6: 叶子级 SIGN 优先于组级（既有 p15 组合不回归）" {
   let d = dec_of(layout, b"\xF1\xF2\xC3", "R.G.A")
   assert_eq(d.coefficient, 123L)
 
-  // p15_sepl.cpy 原样：组 OCCURS 内叶子 SIGN IS LEADING SEPARATE
+  // p15_sepl.cpy 的等价形态：表 OCCURS 放在组 G 内，再由 H 重定义外层
+  // 包装组 W（IBM 禁止被重定义项自身含 OCCURS；被重定义项可以是带 OCCURS
+  // 子项的组）。
   let p15 = gsign_layout(
-    "01 R.\n    05 G OCCURS 2 TIMES.\n        10 A PIC S9(3) SIGN IS LEADING SEPARATE.\n    05 H REDEFINES G.\n        10 B OCCURS 2 TIMES PIC 9(2).\n",
+    "01 R.\n    05 W.\n        10 G OCCURS 2 TIMES.\n            15 A PIC S9(3) SIGN IS LEADING SEPARATE.\n    05 H REDEFINES W.\n        10 B OCCURS 2 TIMES PIC 9(2).\n",
   )
   // 2 元素 × (1 符号 + 3 数字) = 8 字节
   inspect(p15.byte_length, content="8")

@@ -48,10 +48,10 @@ test "CB-20-2: COMP-1 / COMP-2 上的 JUSTIFIED 在解析期拒绝" {
 }
 
 ///|
-/// 第十七轮评审 P2：`JUSTIFIED LEFT` 同样是一次声明，COMP-1 上必须拒绝
-/// （与 RIGHT 同口径；LEFT 在数值/编辑型/组项上同样没有可生效的填充方向）。
-/// 字符类上的 LEFT 是默认行为，继续接受。
-test "CB-20-2: JUSTIFIED LEFT 在 COMP-1 上拒绝，在字符类上接受" {
+/// 第十七轮评审 P2 / 第三十四轮修正：IBM《JUSTIFIED clause》的格式只有
+/// `JUSTIFIED [RIGHT]`，`JUSTIFIED LEFT` 本身非法（LEFT 是省略子句时的默认
+/// 行为）。所以它在 COMP-1 和字符类上都应在解析期拒绝；left 对齐用省略表达。
+test "CB-20-2: JUSTIFIED LEFT 在 COMP-1 与字符类上都拒绝" {
   let comp1_left = try {
     let _ = parse_copybook("01 R.\n    05 A COMP-1 JUSTIFIED LEFT.\n")
     "ok"
@@ -62,15 +62,16 @@ test "CB-20-2: JUSTIFIED LEFT 在 COMP-1 上拒绝，在字符类上接受" {
   }
   assert_true(comp1_left != "ok")
   assert_true(comp1_left.contains("JUSTIFIED"))
-  let ok2 = try {
+  let char_left = try {
     let _ = parse_copybook("01 R.\n    05 A PIC X(4) JUSTIFIED LEFT.\n")
-    true
+    "ok"
   } catch {
-    _ => false
+    e => e.to_display()
   } noraise {
-    _ => true
+    _ => "ok"
   }
-  assert_true(ok2)
+  assert_true(char_left != "ok")
+  assert_true(char_left.contains("JUSTIFIED"))
 }
 
 ///|

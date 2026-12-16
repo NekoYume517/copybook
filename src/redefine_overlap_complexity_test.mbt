@@ -81,7 +81,7 @@ test "CB-2026-11-24-1: 两个视图各 50000 条（旧实现 20478ms）" {
 test "D3: 视图溢出到后续字段是合法的（非 external 无长度约束）" {
   let layout = compile_layout(
     parse_copybook(
-      "01 R.\n  05 A PIC X(4).\n  05 B PIC X(2).\n  05 V REDEFINES A PIC X(5).\n",
+      "01 R.\n  05 A PIC X(4).\n  05 V REDEFINES A PIC X(5).\n  05 B PIC X(2).\n",
     ),
   )
   assert_eq(layout.byte_length, 6)
